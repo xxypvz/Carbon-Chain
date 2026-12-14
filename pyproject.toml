@@ -1,0 +1,27 @@
+[project]
+name = "snake-game"
+version = "1.1.0"
+description = "《碳链》Carbon Chain：化学主题贪吃蛇小游戏（Python + pygame-ce）"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = ["pygame-ce>=2.5.8,<3"]
+
+[project.optional-dependencies]
+dev = ["black>=24.0", "ruff>=0.6", "pytest>=8.0"]
+
+[tool.black]
+line-length = 88
+target-version = ["py310"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py310"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
