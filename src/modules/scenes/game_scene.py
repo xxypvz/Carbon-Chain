@@ -9,6 +9,12 @@ import pygame
 
 from .. import chemistry as chem
 from .. import ui
+from ..config_store import (
+    CONTROL_MODES,
+    DIFFICULTY_CHOICES,
+    MODES,
+    sanitize_custom,
+)
 from ..core.game_model import GameModel
 from ..sprites import (
     draw_bond,
@@ -20,8 +26,24 @@ from .base import Scene
 
 RGB = tuple[int, int, int]
 
-KEY_CONFIRM = (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE)
 KEY_PAUSE = (pygame.K_SPACE, pygame.K_p, pygame.K_ESCAPE)
+KEY_DIRECTIONS_ARROWS: dict[int, tuple[int, int]] = {
+    pygame.K_UP: (0, -1),
+    pygame.K_DOWN: (0, 1),
+    pygame.K_LEFT: (-1, 0),
+    pygame.K_RIGHT: (1, 0),
+}
+KEY_DIRECTIONS_WASD: dict[int, tuple[int, int]] = {
+    pygame.K_w: (0, -1),
+    pygame.K_s: (0, 1),
+    pygame.K_a: (-1, 0),
+    pygame.K_d: (1, 0),
+}
+KEY_DIRECTION_SCHEMES: dict[str, dict[int, tuple[int, int]]] = {
+    "arrows": KEY_DIRECTIONS_ARROWS,
+    "wasd": KEY_DIRECTIONS_WASD,
+}
+MILESTONE_TOAST_TIME = 2.2
 
 EXPLODE_TEXT: dict[str, tuple[str, RGB]] = {
     "hf": ("ev.explode", (255, 150, 90)),
@@ -31,6 +53,11 @@ EXPLODE_TEXT: dict[str, tuple[str, RGB]] = {
     "alkali": ("ev.explode_alkali", (255, 176, 90)),
     "ng": ("ev.explode_ng", (255, 120, 80)),
     "mn2o7": ("ev.explode_mn2o7", (160, 235, 160)),
+    "he": ("ev.explode_he", (255, 206, 110)),
+    "volatile": ("ev.explode_volatile", (255, 168, 110)),
+    "peroxide": ("ev.explode_peroxide", (255, 178, 96)),
+    "azide": ("ev.explode_azide", (255, 120, 90)),
+    "fuel": ("ev.explode_fuel", (255, 196, 110)),
 }
 
 EXPLOSION_COLORS: dict[str, RGB] = {
@@ -41,12 +68,35 @@ EXPLOSION_COLORS: dict[str, RGB] = {
     "alkali": (255, 168, 84),
     "ng": (255, 132, 90),
     "mn2o7": (150, 240, 170),
+    "he": (255, 196, 104),
+    "volatile": (255, 146, 96),
+    "peroxide": (255, 170, 92),
+    "azide": (255, 118, 88),
+    "fuel": (255, 188, 100),
 }
 
 GAS_TEXT: dict[str, tuple[str, RGB]] = {
     "cl2": ("ev.gas_cl2", (190, 232, 110)),
     "smoke": ("ev.gas_smoke", (238, 242, 250)),
     "o2": ("ev.gas_o2", (130, 222, 255)),
+    "co2": ("ev.gas_co2", (206, 238, 252)),
+    "fuel": ("ev.gas_fuel", (255, 206, 132)),
+    "br2": ("ev.gas_br2", (226, 112, 64)),
+    "so2": ("ev.gas_so2", (238, 220, 120)),
+    "h2s": ("ev.gas_h2s", (214, 228, 150)),
+    "co": ("ev.gas_co", (200, 212, 224)),
+}
+
+# 气云配色：(外团, 内团, 描边, 外透明度, 内透明度, 描边透明度)
+CLOUD_STYLES: dict[str, tuple[RGB, RGB, RGB, int, int, int]] = {
+    "smoke": ((230, 236, 246), (255, 255, 255), (246, 250, 255), 70, 52, 150),
+    "cl2": ((178, 218, 72), (224, 244, 124), (208, 242, 112), 74, 58, 180),
+    "co2": ((186, 224, 248), (232, 246, 255), (206, 238, 255), 82, 62, 175),
+    "fuel": ((236, 202, 136), (255, 236, 180), (255, 214, 130), 60, 44, 165),
+    "br2": ((170, 66, 36), (226, 118, 66), (240, 140, 84), 82, 62, 190),
+    "so2": ((214, 196, 84), (244, 230, 130), (238, 220, 120), 72, 54, 175),
+    "h2s": ((196, 214, 120), (230, 240, 170), (214, 228, 150), 68, 52, 170),
+    "co": ((176, 186, 198), (212, 220, 230), (200, 210, 220), 60, 44, 150),
 }
 
 HAZARD_LABELS: dict[str, str] = {
@@ -60,6 +110,13 @@ HAZARD_LABELS: dict[str, str] = {
     "Mn2O7": "Mn₂O₇",
     "CrO3": "CrO₃",
     "NG": "NG",
+    "HE": "HE",
+    "CO2": "CO₂",
+    "BR2": "Br₂",
+    "FUEL": "燃气",
+    "SO2": "SO₂",
+    "H2S": "H₂S",
+    "CO": "CO",
 }
 
 FORMULA_LABELS: dict[str, str] = {
@@ -81,6 +138,8 @@ SPECIAL_EAT_GROUPS = {
     "IPR",
     "TBU",
     "PO3H2",
+    "PEROX",
+    "AZIDO",
 }
 
 PRETTY_GROUP_LABELS: dict[str, str] = {
@@ -139,8 +198,15 @@ class GameScene(Scene):
         self.flash = 0.0
         self.flash_total = 0.0
         self.result_delay = 0.65
+        self.win_delay = 0.9
         self._finish_timer = 0.0
         self._mouse_active = 0.0
+        self.mode = "goal"
+        self.difficulty = "normal"
+        self.control_mode = "arrows"
+        self.custom = sanitize_custom(None)
+        self._milestone_timer = 0.0
+        self._milestone_text = ""
 
         cx = self.width // 2
         self.pause_buttons = [
@@ -186,10 +252,25 @@ class GameScene(Scene):
             injected_group = profile.get("injected_group", "none")
         if kwargs.get("result_delay") is not None:
             self.result_delay = float(kwargs["result_delay"])
+        mode = kwargs.get("mode") or profile.get("mode", "goal")
+        self.mode = mode if mode in MODES else "goal"
+        difficulty = kwargs.get("difficulty") or profile.get("difficulty", "normal")
+        self.difficulty = difficulty if difficulty in DIFFICULTY_CHOICES else "normal"
+        control_mode = kwargs.get("control_mode") or profile.get(
+            "control_mode", "arrows"
+        )
+        self.control_mode = control_mode if control_mode in CONTROL_MODES else "arrows"
+        custom = kwargs.get("custom")
+        if custom is None:
+            custom = profile.get("custom")
+        self.custom = sanitize_custom(custom)
         self.model = GameModel(
             settings,
             initial_length=int(initial_length),
             injected_group=str(injected_group),
+            mode=self.mode,
+            difficulty=self.difficulty,
+            custom=self.custom if self.difficulty == "custom" else None,
         )
         self.paused = False
         self.floats = []
@@ -198,7 +279,10 @@ class GameScene(Scene):
         self.flash_total = 0.0
         self._finish_timer = 0.0
         self._mouse_active = 0.0
+        self._milestone_timer = 0.0
+        self._milestone_text = ""
         self.app.bg_temp = self.model.temp
+        self.app.bg_sat = 0.0
         for button in self.pause_buttons:
             button.hovered = False
 
@@ -208,7 +292,12 @@ class GameScene(Scene):
 
     def _restart(self) -> None:
         self.app.audio.play("click")
-        self.app.start_game()
+        self.app.start_game(
+            mode=self.mode,
+            control_mode=self.control_mode,
+            difficulty=self.difficulty,
+            custom=dict(self.custom),
+        )
 
     def _settle_now(self) -> None:
         self.app.audio.play("click")
@@ -221,6 +310,7 @@ class GameScene(Scene):
 
     def _toggle_pause(self) -> None:
         self.paused = not self.paused
+        self._mouse_active = 0.0
         self.app.audio.play("pause")
 
     # ------------------------------------------------------------------ 事件
@@ -242,21 +332,11 @@ class GameScene(Scene):
                     self._settle_now()
                 return
             if model.state == "win_pending":
-                if event.key in KEY_CONFIRM:
-                    model.continue_endless()
-                    self.app.audio.play("click")
-                elif event.key == pygame.K_e:
-                    self._settle_now()
+                # 达标横幅展示完毕后自动结算，期间不接受操控
                 return
-            # running
-            if event.key in (pygame.K_UP, pygame.K_w):
-                model.queue_direction(0, -1)
-            elif event.key in (pygame.K_DOWN, pygame.K_s):
-                model.queue_direction(0, 1)
-            elif event.key in (pygame.K_LEFT, pygame.K_a):
-                model.queue_direction(-1, 0)
-            elif event.key in (pygame.K_RIGHT, pygame.K_d):
-                model.queue_direction(1, 0)
+            direction = KEY_DIRECTION_SCHEMES.get(self.control_mode, {}).get(event.key)
+            if direction is not None:
+                model.queue_direction(*direction)
             elif event.key in KEY_PAUSE:
                 self._toggle_pause()
             return
@@ -265,8 +345,8 @@ class GameScene(Scene):
             if self.paused:
                 for button in self.pause_buttons:
                     button.handle_event(event)
-            elif event.rel != (0, 0):
-                self._mouse_active = 1.6
+            elif self.control_mode == "mouse" and event.rel != (0, 0):
+                self._mouse_active = 1.0
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and self.paused:
             for button in self.pause_buttons:
                 if button.handle_event(event):
@@ -294,18 +374,25 @@ class GameScene(Scene):
         self.shake = max(0.0, self.shake - dt * 1.8)
         self.flash = max(0.0, self.flash - dt)
         self._update_floats(dt)
+        if self._milestone_timer > 0.0:
+            self._milestone_timer = max(0.0, self._milestone_timer - dt)
+        if state == "win_pending":
+            self._finish_timer -= dt
+            if self._finish_timer <= 0.0:
+                self.app.settle_game(model, save=True)
+            return
         if state == "running":
-            self._mouse_active = max(0.0, self._mouse_active - dt)
             self._poll_continuous_input()
             model.update(dt)
             self._handle_events(model.pop_events())
             self.app.bg_temp = model.temp
+            self.app.bg_sat = model.saturation_fraction
 
     def _poll_continuous_input(self) -> None:
         model = self.model
         if model is None:
             return
-        if self._mouse_active > 0.0:
+        if self.control_mode == "mouse" and self._mouse_active > 0.0:
             mx, my = pygame.mouse.get_pos()
             head_px = self.field_x + (model.head.x + 0.5) * self.cell
             head_py = self.field_y + (model.head.y + 0.5) * self.cell
@@ -386,6 +473,16 @@ class GameScene(Scene):
                 self._add_float(text, ev["x"], ev["y"], color, size=22)
                 special = group in SPECIAL_EAT_GROUPS or int(gdef.get("score", 1)) >= 2
                 audio.play("eat_special" if special else "eat")
+            elif kind == "eat_drop":
+                ion_id = str(ev.get("ion", "Na"))
+                idef = chem.OPPONENT_IONS.get(ion_id, chem.OPPONENT_IONS["Na"])
+                drop_col: RGB = tuple(idef["color"])  # type: ignore[assignment]
+                if ev.get("volatile"):
+                    drop_col = chem.lerp_color(drop_col, (255, 140, 100), 0.45)
+                text = tr.t("ev.eat_drop", ion=str(idef["symbol"]), score=ev["score"])
+                self._add_float(text, ev["x"], ev["y"], drop_col, size=21)
+                special = bool(ev.get("volatile")) or int(ev.get("score", 1)) >= 2
+                audio.play("eat_special" if special else "eat")
             elif kind == "speed_up":
                 self._add_float(
                     tr.t("ev.speed_up"), head.x, head.y, (255, 230, 130), size=20
@@ -446,6 +543,151 @@ class GameScene(Scene):
                     tr.t("ev.node"), head.x, head.y, (140, 225, 255), size=22
                 )
                 audio.play("node")
+            elif kind == "combo":
+                rid = str(ev.get("id", "kcl"))
+                self._add_float(
+                    tr.t(f"combo.{rid}", score=ev.get("score", 0)),
+                    ev["x"],
+                    ev["y"],
+                    (255, 226, 130),
+                    size=23,
+                )
+                audio.play("eat_special")
+                self.shake = max(self.shake, 0.10)
+                if rid == "nitrobenzene":
+                    self._add_float(
+                        tr.t("ev.bitter_almond"),
+                        ev["x"],
+                        float(ev["y"]) - 0.45,
+                        (214, 188, 255),
+                        size=18,
+                        dy=-26.0,
+                    )
+            elif kind == "boil":
+                self._add_float(
+                    tr.t("ev.boil", amount=ev.get("amount", 0)),
+                    ev["x"],
+                    ev["y"],
+                    (255, 150, 96),
+                    size=22,
+                )
+                audio.play("truncate")
+                self.shake = max(self.shake, 0.22)
+            elif kind == "redox":
+                self._add_float(
+                    tr.t("ev.redox"), ev["x"], ev["y"], (190, 236, 255), size=21
+                )
+                audio.play("catalyst")
+            elif kind == "poison":
+                level = int(ev.get("level", 1))
+                key = "ev.poison_severe" if level >= 2 else "ev.poison_mild"
+                color = (196, 132, 250) if level >= 2 else (170, 222, 128)
+                self._add_float(
+                    tr.t(key),
+                    ev.get("x", head.x),
+                    ev.get("y", head.y),
+                    color,
+                    size=22,
+                )
+                audio.play("truncate")
+                self.shake = max(self.shake, 0.16 if level >= 2 else 0.08)
+            elif kind == "poison_tick":
+                self._add_float(
+                    tr.t("ev.poison_tick", amount=ev.get("amount", 0)),
+                    ev["x"],
+                    ev["y"],
+                    (196, 150, 250),
+                    size=20,
+                )
+                audio.play("truncate")
+                self.shake = max(self.shake, 0.12)
+            elif kind == "fuse_start":
+                fuse = str(ev.get("fuse", "peroxide"))
+                text = tr.t(
+                    "ev.fuse_start",
+                    name=tr.t(f"fuse.{fuse}"),
+                    sec=f"{float(ev.get('seconds', 0.0)):.1f}",
+                )
+                self._add_float(text, ev["x"], ev["y"], (255, 156, 96), size=21)
+                audio.play("eat_special")
+            elif kind == "fuse_disarm":
+                self._add_float(
+                    tr.t("ev.fuse_disarm"),
+                    ev["x"],
+                    ev["y"],
+                    (150, 240, 180),
+                    size=20,
+                )
+                audio.play("shield")
+            elif kind == "chain":
+                self._add_float(
+                    tr.t("ev.chain", score=ev.get("score", 0)),
+                    ev["x"],
+                    ev["y"],
+                    (255, 214, 120),
+                    size=21,
+                )
+            elif kind == "ignite":
+                self._add_float(
+                    tr.t("ev.ignite"), ev["x"], ev["y"], (255, 130, 70), size=24
+                )
+                audio.play("explode")
+                self.shake = max(self.shake, 0.24)
+            elif kind == "extinguish":
+                self._add_float(
+                    tr.t("ev.extinguish"),
+                    ev["x"],
+                    ev["y"],
+                    (160, 220, 255),
+                    size=20,
+                )
+            elif kind == "sublimate":
+                self._add_float(
+                    tr.t("ev.sublimate"),
+                    ev["x"],
+                    ev["y"],
+                    (206, 238, 252),
+                    size=21,
+                )
+                audio.play("click")
+            elif kind == "pool":
+                self._add_float(
+                    tr.t("ev.pool"), ev["x"], ev["y"], (240, 122, 74), size=22
+                )
+                audio.play("truncate")
+                self.shake = max(self.shake, 0.16)
+            elif kind == "corrode":
+                self._add_float(
+                    tr.t("ev.corrode", amount=ev.get("amount", 0)),
+                    ev["x"],
+                    ev["y"],
+                    (255, 140, 100),
+                    size=20,
+                )
+                audio.play("truncate")
+                self.shake = max(self.shake, 0.12)
+            elif kind == "crystal":
+                self._add_float(
+                    tr.t("ev.crystal"), ev["x"], ev["y"], (232, 246, 255), size=20
+                )
+                audio.play("catalyst")
+            elif kind == "dissolve":
+                self._add_float(
+                    tr.t("ev.dissolve", count=ev.get("count", 0)),
+                    ev["x"],
+                    ev["y"],
+                    (190, 222, 244),
+                    size=20,
+                )
+            elif kind == "eat_crystal":
+                self._add_float(
+                    tr.t("ev.eat_crystal", score=ev.get("score", 0)),
+                    ev["x"],
+                    ev["y"],
+                    (232, 246, 255),
+                    size=22,
+                )
+                audio.play("eat_special")
             elif kind == "explode":
                 source = str(ev.get("source", "hf"))
                 key, color = EXPLODE_TEXT.get(source, EXPLODE_TEXT["hf"])
@@ -509,6 +751,45 @@ class GameScene(Scene):
                     (255, 160, 120),
                     size=20,
                 )
+            elif kind == "shatter":
+                text = tr.t("ev.shatter", count=ev.get("count", 0))
+                if int(ev.get("volatile", 0)) > 0:
+                    text += " " + tr.t("ev.shatter_volatile", count=int(ev["volatile"]))
+                self._add_float(
+                    text,
+                    ev.get("x", head.x),
+                    ev.get("y", head.y),
+                    (190, 236, 255),
+                    size=21,
+                )
+                audio.play("truncate")
+            elif kind == "impurity":
+                self._add_float(
+                    tr.t("ev.impurity"),
+                    ev.get("x", head.x),
+                    ev.get("y", head.y),
+                    (202, 164, 255),
+                    size=22,
+                )
+                audio.play("truncate")
+                self.shake = max(self.shake, 0.20)
+            elif kind == "impurity_slow":
+                self._add_float(
+                    tr.t("ev.impurity_slow"),
+                    head.x,
+                    head.y,
+                    (202, 164, 255),
+                    size=20,
+                )
+            elif kind == "catalyst_blocked":
+                self._add_float(
+                    tr.t("ev.catalyst_blocked"),
+                    head.x,
+                    head.y,
+                    (255, 150, 160),
+                    size=22,
+                )
+                audio.play("truncate")
             elif kind == "steric":
                 self._add_float(
                     tr.t("ev.steric", amount=ev["amount"]),
@@ -529,6 +810,20 @@ class GameScene(Scene):
                 audio.play("pause")
             elif kind == "win":
                 audio.play("win")
+                self._finish_timer = self.win_delay
+            elif kind == "milestone":
+                audio.play("win")
+                self._milestone_text = tr.t(
+                    "toast.milestone", score=model.score, length=model.length
+                )
+                self._milestone_timer = MILESTONE_TOAST_TIME
+                self._add_float(
+                    tr.t("ev.milestone"),
+                    head.x,
+                    head.y,
+                    (255, 226, 130),
+                    size=24,
+                )
             elif kind == "game_over":
                 audio.play("lose")
                 self.shake = 0.5
@@ -608,17 +903,110 @@ class GameScene(Scene):
         )
 
         self._draw_fires(field, model)
+        self._draw_pools(field, model)
         self._draw_node(field, model)
         self._draw_strongs(field, model, settings)
         self._draw_foods(field, model, settings)
+        self._draw_drops(field, model)
+        self._draw_crystals(field, model)
         self._draw_fh_pairs(field, model, settings)
         self._draw_hazards(field, model)
         self._draw_opponents(field, model)
+        self._draw_impurities(field, model)
         self._draw_snake(field, model, settings)
         self._draw_clouds(field, model)
         self._draw_explosions(field, model)
 
     # ------------------------------------------------------------ 节点 / 食物 / 强基团
+
+    def _draw_pools(self, field: pygame.Surface, model: GameModel) -> None:
+        """液溴池：橙红色透明液洼，随时间扩散并在末段淡出。"""
+        for pool in model.pools:
+            fade = max(0.0, min(1.0, pool.ttl / 0.8))
+            cx, cy = self._cc(pool.x, pool.y)
+            radius_px = max(8.0, pool.radius * self.cell)
+            side = int(radius_px * 2) + 16
+            layer = pygame.Surface((side, side), pygame.SRCALPHA)
+            c = side // 2
+            pygame.draw.circle(
+                layer, (176, 52, 28, int(112 * fade)), (c, c), int(radius_px)
+            )
+            pygame.draw.circle(
+                layer, (236, 104, 54, int(96 * fade)), (c, c), int(radius_px * 0.72)
+            )
+            pygame.draw.circle(
+                layer, (255, 176, 96, int(150 * fade)), (c, c), int(radius_px * 0.34)
+            )
+            for j in range(5):
+                ang = j * math.tau / 5 + pool.x * 1.3 + self.fx_time * 0.6
+                dist = radius_px * (0.2 + 0.52 * (((j * 13) % 5) / 4.0))
+                bx = c + math.cos(ang) * dist
+                by = c + math.sin(ang) * dist
+                br = max(2, int(radius_px * 0.10))
+                pygame.draw.circle(
+                    layer, (255, 214, 160, int(160 * fade)), (int(bx), int(by)), br, 1
+                )
+            pygame.draw.circle(
+                layer, (255, 150, 96, int(190 * fade)), (c, c), int(radius_px), 2
+            )
+            field.blit(layer, (int(cx) - c, int(cy) - c))
+
+    def _draw_crystals(self, field: pygame.Surface, model: GameModel) -> None:
+        """过饱和析出的盐晶：浅蓝白色棱形晶体 + 脉冲光晕与高光。"""
+        pulse = 0.5 + 0.5 * math.sin(self.fx_time * 6.0)
+        label = self.app.tr.t("crystal.label")
+        for crystal in model.crystals:
+            cx, cy = self._cc(crystal.x, crystal.y)
+            r = self.cell * 0.36
+            pts = [
+                (cx, cy - r),
+                (cx + r * 0.78, cy),
+                (cx, cy + r),
+                (cx - r * 0.78, cy),
+            ]
+            halo_r = r + 5 + 2 * pulse
+            halo = [
+                (cx, cy - halo_r),
+                (cx + halo_r * 0.78, cy),
+                (cx, cy + halo_r),
+                (cx - halo_r * 0.78, cy),
+            ]
+            pygame.draw.polygon(field, (214, 240, 255, 48), halo)
+            outer = [
+                (cx, cy - r - 2),
+                (cx + r * 0.78 + 2, cy),
+                (cx, cy + r + 2),
+                (cx - r * 0.78 - 2, cy),
+            ]
+            pygame.draw.polygon(field, (58, 108, 150), outer)
+            fill = chem.lerp_color((196, 232, 252), (255, 255, 255), pulse)
+            pygame.draw.polygon(field, fill, pts)
+            pygame.draw.polygon(field, (120, 178, 222), pts, 2)
+            cx_i, cy_i = int(round(cx)), int(round(cy))
+            pygame.draw.line(
+                field,
+                (255, 255, 255),
+                (cx_i, int(round(cy - r * 0.6))),
+                (cx_i, int(round(cy + r * 0.6))),
+                1,
+            )
+            pygame.draw.line(
+                field,
+                (255, 255, 255),
+                (int(round(cx - r * 0.5)), cy_i),
+                (int(round(cx + r * 0.5)), cy_i),
+                1,
+            )
+            ui.draw_text(
+                field,
+                label,
+                10 if len(label) <= 2 else 8,
+                (22, 50, 82),
+                (cx_i, cy_i),
+                anchor="center",
+                bold=True,
+                shadow=False,
+            )
 
     def _draw_node(self, field: pygame.Surface, model: GameModel) -> None:
         if model.node is None:
@@ -675,6 +1063,42 @@ class GameScene(Scene):
                 bold=True,
                 shadow=False,
             )
+            # 强基团危险角标：所有强基团统一带红色 “!”
+            self._draw_badge(field, rect.right - 2, rect.top + 2, "alert", radius=6)
+
+    @staticmethod
+    def _draw_badge(
+        field: pygame.Surface, cx: int, cy: int, kind: str, radius: int = 6
+    ) -> None:
+        """食物/掉落物类别角标：plus=直接增长，down=减压/降温，up=升温，alert=危险。"""
+        if kind == "plus":
+            pygame.draw.circle(field, (8, 22, 16, 225), (cx, cy), radius + 2)
+            pygame.draw.circle(field, (52, 208, 122), (cx, cy), radius)
+            pygame.draw.line(field, (255, 255, 255), (cx - 4, cy), (cx + 4, cy), 2)
+            pygame.draw.line(field, (255, 255, 255), (cx, cy - 4), (cx, cy + 4), 2)
+        elif kind == "down":
+            pygame.draw.circle(field, (8, 18, 30, 225), (cx, cy), radius + 2)
+            pygame.draw.circle(field, (72, 152, 255), (cx, cy), radius)
+            pygame.draw.line(field, (255, 255, 255), (cx, cy - 4), (cx, cy + 2), 2)
+            pygame.draw.polygon(
+                field,
+                (255, 255, 255),
+                [(cx - 4, cy), (cx + 4, cy), (cx, cy + 5)],
+            )
+        elif kind == "up":
+            pygame.draw.circle(field, (30, 14, 6, 225), (cx, cy), radius + 2)
+            pygame.draw.circle(field, (255, 136, 62), (cx, cy), radius)
+            pygame.draw.line(field, (255, 255, 255), (cx, cy + 4), (cx, cy - 2), 2)
+            pygame.draw.polygon(
+                field,
+                (255, 255, 255),
+                [(cx - 4, cy), (cx + 4, cy), (cx, cy - 5)],
+            )
+        else:  # alert
+            pygame.draw.circle(field, (30, 8, 8, 235), (cx, cy), radius + 2)
+            pygame.draw.circle(field, (236, 66, 54), (cx, cy), radius)
+            pygame.draw.line(field, (255, 250, 240), (cx, cy - 4), (cx, cy + 1), 2)
+            pygame.draw.circle(field, (255, 250, 240), (cx, cy + 4), 1)
 
     def _draw_foods(
         self, field: pygame.Surface, model: GameModel, settings: dict[str, Any]
@@ -726,6 +1150,23 @@ class GameScene(Scene):
             else:
                 radius = self.cell * 0.45
                 r = int(round(radius))
+                pressure_delta = float(gdef.get("pressure", 0.0) or 0.0)
+                temp_delta = float(gdef.get("temp", 0.0) or 0.0)
+                if pressure_delta < 0:
+                    badge_kind = "down"
+                    ring_col = chem.lerp_color((84, 164, 255), (196, 228, 255), pulse)
+                elif temp_delta > 0:
+                    badge_kind = "up"
+                    ring_col = chem.lerp_color((255, 132, 62), (255, 226, 178), pulse)
+                elif temp_delta < 0:
+                    badge_kind = "down"
+                    ring_col = chem.lerp_color((96, 200, 250), (210, 244, 255), pulse)
+                else:
+                    badge_kind = "plus"
+                    ring_col = None
+                if ring_col is not None:
+                    # 调节型基团：脉冲外环 + 上下箭头角标（与纯增长基团的 “+” 角标区分）
+                    pygame.draw.circle(field, (*ring_col, 190), (cx_i, cy_i), r + 4, 2)
                 # 柔光垫底
                 pygame.draw.circle(
                     field, (*chem.lighten(color, 0.25), 42), (cx_i, cy_i), r + 4
@@ -734,6 +1175,7 @@ class GameScene(Scene):
                 pygame.draw.circle(
                     field, chem.lighten(color, 0.55), (cx_i, cy_i), r + 1, 2
                 )
+                self._draw_badge(field, cx_i + r - 3, cy_i - r + 3, badge_kind)
                 label = PRETTY_GROUP_LABELS.get(label, label)
                 if len(label) <= 2:
                     font_size = 13
@@ -753,6 +1195,108 @@ class GameScene(Scene):
                     bold=True,
                     shadow=False,
                 )
+
+    def _draw_drops(self, field: pygame.Surface, model: GameModel) -> None:
+        """对手蛇解体后的离子掉落：安全离子（绿虚线环 + “+”）与易爆强离子
+        （倒计时弧 + “!”）。"""
+        pulse = 0.5 + 0.5 * math.sin(self.fx_time * 9.0)
+        drop_cfg = model.cfg["opponent"].get("drop", {})
+        fuse_max = max(1e-6, float(drop_cfg.get("volatile_fuse", 1.8)))
+        for drop in model.drops:
+            idef = chem.OPPONENT_IONS.get(drop.ion, chem.OPPONENT_IONS["Na"])
+            color: RGB = tuple(idef["color"])  # type: ignore[assignment]
+            cx, cy = self._cc(drop.x, drop.y)
+            cx_i, cy_i = int(round(cx)), int(round(cy))
+            r = int(round(self.cell * 0.34))
+            if drop.fuse >= 0.0:
+                ratio = max(0.0, min(1.0, drop.fuse / fuse_max))
+                glow = pygame.Surface((r * 2 + 28, r * 2 + 28), pygame.SRCALPHA)
+                gc = glow.get_width() // 2
+                pygame.draw.circle(
+                    glow, (255, 96, 70, int(56 + 36 * pulse)), (gc, gc), r + 9
+                )
+                field.blit(glow, (cx_i - gc, cy_i - gc))
+                ring_col = chem.lerp_color((255, 86, 66), (255, 232, 150), pulse)
+                pygame.draw.circle(field, ring_col, (cx_i, cy_i), r + 6, 3)
+                arc_r = r + 10
+                rect = pygame.Rect(cx_i - arc_r, cy_i - arc_r, 2 * arc_r, 2 * arc_r)
+                start = -math.pi / 2
+                pygame.draw.arc(
+                    field,
+                    (255, 240, 168),
+                    rect,
+                    start,
+                    max(start + 0.02, start + math.tau * ratio),
+                    3,
+                )
+                self._draw_badge(field, cx_i + r, cy_i - r, "alert")
+            else:
+                ring_r = r + 6
+                for j in range(8):
+                    a0 = j * math.tau / 8 + self.fx_time * 0.6
+                    a1 = a0 + math.tau / 8 * 0.55
+                    pygame.draw.arc(
+                        field,
+                        (150, 245, 185),
+                        pygame.Rect(
+                            cx_i - ring_r, cy_i - ring_r, ring_r * 2, ring_r * 2
+                        ),
+                        a0,
+                        a1,
+                        2,
+                    )
+                self._draw_badge(field, cx_i + r, cy_i - r, "plus")
+            draw_sphere(field, (cx, cy), float(r), color)
+            pygame.draw.circle(field, chem.lighten(color, 0.5), (cx_i, cy_i), r + 1, 2)
+            symbol = str(idef["symbol"])
+            ui.draw_text(
+                field,
+                symbol,
+                12 if len(symbol) <= 2 else 10,
+                label_color(color),
+                (cx_i, cy_i),
+                anchor="center",
+                bold=True,
+                shadow=False,
+            )
+
+    def _draw_impurities(self, field: pygame.Surface, model: GameModel) -> None:
+        """高能结合生成的杂质区：紫灰色冒泡污渍，随时间消散。"""
+        pulse = 0.5 + 0.5 * math.sin(self.fx_time * 5.0)
+        for impurity in model.impurities:
+            fade = max(0.0, min(1.0, impurity.ttl / max(0.4, impurity.total * 0.35)))
+            if fade <= 0.02:
+                continue
+            cx, cy = self._cc(impurity.x, impurity.y)
+            cx_i, cy_i = int(round(cx)), int(round(cy))
+            radius_px = max(8.0, impurity.radius * self.cell)
+            side = int(radius_px * 2) + 14
+            layer = pygame.Surface((side, side), pygame.SRCALPHA)
+            c = side // 2
+            pygame.draw.circle(
+                layer, (122, 84, 184, int(88 * fade)), (c, c), int(radius_px)
+            )
+            for j in range(5):
+                ang = j * math.tau / 5 + impurity.x * 0.9 + self.fx_time * 0.5
+                dist = radius_px * (0.25 + 0.34 * (((j * 3) % 4) / 3.0))
+                bx = c + math.cos(ang) * dist
+                by = c + math.sin(ang) * dist - 2.0 * math.sin(self.fx_time * 3.0 + j)
+                br = max(2, int(radius_px * (0.20 + 0.05 * pulse)))
+                pygame.draw.circle(
+                    layer, (182, 138, 240, int(150 * fade)), (int(bx), int(by)), br
+                )
+                pygame.draw.circle(
+                    layer, (234, 216, 255, int(196 * fade)), (int(bx), int(by)), br, 1
+                )
+            pygame.draw.circle(
+                layer,
+                (200, 162, 252, int(190 * fade)),
+                (c, c),
+                int(radius_px),
+                2,
+            )
+            layer.set_alpha(int(255 * fade))
+            field.blit(layer, (cx_i - c, cy_i - c))
 
     # ------------------------------------------------------------ 成对反应物
 
@@ -815,8 +1359,7 @@ class GameScene(Scene):
 
     # ------------------------------------------------------------ 危险品
 
-    def _hazard_cycle(self, kind: str) -> float:
-        hz = self.app.settings["hazards"]
+    def _hazard_cycle(self, kind: str, hz: dict[str, Any]) -> float:
         if kind == "alkali":
             return float(hz["alkali"]["warning"])
         if kind == "mg":
@@ -827,10 +1370,17 @@ class GameScene(Scene):
             return float(hz["na2o2"]["warning"])
         if kind == "ng":
             return float(hz["ng"]["fuse"])
+        if kind == "he":
+            return float(hz["he"]["warning"])
+        if kind == "dryice":
+            return float(hz["dryice"]["life"])
+        if kind in ("br2", "fuel", "toxic"):
+            return float(hz[kind]["warning"])
         return 1.0
 
     def _draw_hazards(self, field: pygame.Surface, model: GameModel) -> None:
         pulse = 0.5 + 0.5 * math.sin(self.fx_time * 6.0)
+        hz_cfg = model.cfg["hazards"]
         for hazard in model.hazards:
             color = chem.HAZARD_COLORS.get(hazard.type_id, (222, 228, 238))
             cx, cy = self._cc(hazard.x, hazard.y)
@@ -838,7 +1388,7 @@ class GameScene(Scene):
             label = HAZARD_LABELS.get(hazard.type_id, hazard.type_id)
             badge_r = 17 if len(label) <= 4 else 18
             if hazard.timer >= 0.0:
-                cycle = max(1e-6, self._hazard_cycle(hazard.kind))
+                cycle = max(1e-6, self._hazard_cycle(hazard.kind, hz_cfg))
                 ratio = max(0.0, min(1.0, hazard.timer / cycle))
                 pygame.draw.circle(field, (255, 120, 70), (cx_i, cy_i), badge_r + 6, 2)
                 arc_r = badge_r + 9
@@ -886,7 +1436,7 @@ class GameScene(Scene):
     # ------------------------------------------------------------ 离子对手蛇
 
     def _draw_opponents(self, field: pygame.Surface, model: GameModel) -> None:
-        interval = max(1e-6, float(self.app.settings["opponent"]["move_interval"]))
+        interval = max(1e-6, float(model.cfg["opponent"]["move_interval"]))
         pulse = 0.5 + 0.5 * math.sin(self.fx_time * 8.0)
         for opponent in model.opponents:
             cells = opponent.cells
@@ -988,6 +1538,9 @@ class GameScene(Scene):
         n = len(segments)
         t = max(0.0, min(1.0, float(model.move_acc)))
         dx, dy = model.direction
+        # 下一次移动要执行的转向提前反映到蛇头插值上，避免转向瞬间“跳头”
+        if model.state == "running" and model.pending_dirs:
+            dx, dy = model.pending_dirs[0]
         hx, hy = segments[0].x, segments[0].y
         tx, ty = hx + dx, hy + dy
         if model.state == "game_over" or not (
@@ -1005,7 +1558,7 @@ class GameScene(Scene):
 
     def _atom_radius(self, i: int, n: int) -> float:
         ratio = i / max(1, n - 1)
-        return self.cell * 0.40 * (1.0 - 0.28 * ratio)
+        return self.cell * 0.43 * (1.0 - 0.24 * ratio)
 
     @staticmethod
     def _segment_crowded(
@@ -1045,11 +1598,58 @@ class GameScene(Scene):
         pts = self._snake_points(model)
         consuming = model.consuming_timer > 0.0
         consume_pulse = 0.5 + 0.5 * math.sin(self.fx_time * 10.0)
+        burning = model.burning_timer > 0.0
+        flammable = model.flammable_timer > 0.0
+        burn_pulse = 0.5 + 0.5 * math.sin(self.fx_time * 14.0)
+        toxic_level = model.toxicity_level
 
         def tint(col: RGB, amount: float) -> RGB:
+            if burning:
+                k = min(0.85, amount + 0.35 * burn_pulse)
+                return chem.lerp_color(col, (255, 120, 52), k)
             if consuming:
                 return chem.lerp_color(col, (255, 100, 74), amount)
+            if flammable:
+                return chem.lerp_color(col, (255, 168, 96), amount * 0.45)
+            if toxic_level >= 2:
+                return chem.lerp_color(col, (150, 92, 214), amount * 0.55)
+            if toxic_level == 1:
+                return chem.lerp_color(col, (128, 196, 118), amount * 0.30)
             return col
+
+        head_size = int(round(self.cell * 1.50))
+
+        # 0) 柔和投影：椭圆分层，给球体与蛇头一点落地感
+        for i in range(n - 1, 0, -1):
+            r = self._atom_radius(i, n)
+            sx, sy = pts[i][0], pts[i][1] + self.cell * 0.13
+            for wf, hf, alpha in ((1.02, 1.16, 26), (0.80, 0.90, 44)):
+                w = r * 2.0 * wf
+                h = r * hf
+                pygame.draw.ellipse(
+                    field,
+                    (6, 10, 24, alpha),
+                    pygame.Rect(
+                        int(round(sx - w / 2)),
+                        int(round(sy - h / 2)),
+                        int(round(w)),
+                        int(round(h)),
+                    ),
+                )
+        hx0, hy0 = pts[0][0], pts[0][1] + self.cell * 0.18
+        for scale, alpha in ((1.08, 24), (0.80, 44)):
+            w = head_size * 1.08 * scale
+            h = head_size * 0.56 * scale
+            pygame.draw.ellipse(
+                field,
+                (6, 10, 24, alpha),
+                pygame.Rect(
+                    int(round(hx0 - w / 2)),
+                    int(round(hy0 - h / 2)),
+                    int(round(w)),
+                    int(round(h)),
+                ),
+            )
 
         # 1) 球棍键（连接每一对相邻节段，含头-颈）
         for i in range(n - 2, -1, -1):
@@ -1059,7 +1659,7 @@ class GameScene(Scene):
                 bond_color, chem.darken(bond_color, 0.52), 0.38 * ratio
             )
             bond_color = tint(bond_color, 0.40)
-            width = max(5, int(round(self.cell * (0.28 - 0.09 * ratio))))
+            width = max(6, int(round(self.cell * (0.34 - 0.10 * ratio))))
             draw_bond(field, pts[i], pts[i + 1], bond_color, width=width)
 
         # 2) 身体原子球（由尾至颈绘制，尾端渐细）
@@ -1095,8 +1695,8 @@ class GameScene(Scene):
                         bold=True,
                     )
 
-        # 3) 侧链基团：垂直于链方向向两侧空间外伸的三维球簇
-        group_r = max(6.0, self.cell * 0.24)
+        # 3) 侧链基团：垂直于链方向向两侧空间外伸的三维球簇（贴靠主链原子）
+        group_r = max(5.5, self.cell * 0.21)
         for i in range(1, n):
             seg = segments[i]
             group = seg.group
@@ -1119,7 +1719,7 @@ class GameScene(Scene):
             perp_x, perp_y = -ty, tx
             side_sign = 1 if i % 2 else -1
             base_r = self._atom_radius(i, n)
-            offset = base_r + group_r + 2.0
+            offset = base_r + group_r * 0.72
             ax = pts[i][0] + perp_x * side_sign * offset
             ay = pts[i][1] + perp_y * side_sign * offset
             crowded_here = self._segment_crowded(segments, i, groups, threshold)
@@ -1147,13 +1747,24 @@ class GameScene(Scene):
                 ring, (150, 245, 185, 225), (c, c), int(self.cell * 0.95), 3
             )
             field.blit(ring, (hx_i - c, hy_i - c))
+        if toxic_level >= 1:
+            aura_col = (170, 96, 232) if toxic_level >= 2 else (126, 210, 120)
+            aura_r = int(self.cell * 1.05)
+            aura = pygame.Surface((aura_r * 2 + 4, aura_r * 2 + 4), pygame.SRCALPHA)
+            ac = aura_r + 2
+            pygame.draw.circle(aura, (*aura_col, 84), (ac, ac), aura_r)
+            pygame.draw.circle(aura, (*aura_col, 176), (ac, ac), aura_r, 2)
+            field.blit(aura, (hx_i - ac, hy_i - ac))
         outline: RGB | None = None
-        if model.catalyst_timer > 0.0:
-            pulse = 0.5 + 0.5 * math.sin(self.fx_time * 8.0)
+        pulse = 0.5 + 0.5 * math.sin(self.fx_time * 8.0)
+        if burning:
+            outline = chem.lerp_color((255, 96, 40), (255, 224, 136), burn_pulse)
+        elif flammable:
+            outline = chem.lerp_color((255, 160, 70), (255, 222, 152), pulse)
+        elif model.catalyst_timer > 0.0:
             outline = chem.lerp_color((255, 214, 90), (255, 250, 210), pulse)
         elif consuming:
             outline = (255, 110, 80)
-        head_size = int(round(self.cell * 1.75))
         draw_molecule_head(
             field,
             (head_x, head_y),
@@ -1164,6 +1775,26 @@ class GameScene(Scene):
             outline=outline,
             time=self.fx_time,
         )
+        if model.fuse_kind:
+            ratio = max(0.0, min(1.0, model.fuse_timer / max(1e-6, model.fuse_total)))
+            arc_r = int(self.cell * 1.2)
+            rect = pygame.Rect(hx_i - arc_r, hy_i - arc_r, 2 * arc_r, 2 * arc_r)
+            base_col = (255, 92, 64) if model.fuse_kind == "azide" else (255, 156, 72)
+            blink_rate = 18.0 if model.fuse_kind == "azide" else 12.0
+            blink = 0.5 + 0.5 * math.sin(self.fx_time * blink_rate)
+            start = -math.pi / 2
+            pygame.draw.arc(field, (54, 20, 14), rect, 0.0, math.tau, 4)
+            pygame.draw.arc(
+                field,
+                chem.lerp_color(base_col, (255, 240, 180), blink),
+                rect,
+                start,
+                max(start + 0.03, start + math.tau * ratio),
+                4,
+            )
+            self._draw_badge(
+                field, hx_i + arc_r - 2, hy_i - arc_r + 2, "alert", radius=7
+            )
 
     # ------------------------------------------------------------ 火焰 / 气云 / 爆炸
 
@@ -1259,16 +1890,14 @@ class GameScene(Scene):
                     2,
                 )
             else:
-                if cloud.kind == "smoke":
-                    outer_col = (230, 236, 246)
-                    inner_col = (255, 255, 255)
-                    ring_col = (246, 250, 255)
-                    a_outer, a_inner, a_ring = 70, 52, 150
-                else:  # cl2 黄绿色氯气
-                    outer_col = (178, 218, 72)
-                    inner_col = (224, 244, 124)
-                    ring_col = (208, 242, 112)
-                    a_outer, a_inner, a_ring = 74, 58, 180
+                (
+                    outer_col,
+                    inner_col,
+                    ring_col,
+                    a_outer,
+                    a_inner,
+                    a_ring,
+                ) = CLOUD_STYLES.get(cloud.kind, CLOUD_STYLES["smoke"])
                 for j in range(7):
                     ang = j * math.tau / 7 + cloud.x * 0.7
                     dist = radius_px * (0.16 + 0.24 * (((j * 37) % 5) / 4.0))
@@ -1377,10 +2006,11 @@ class GameScene(Scene):
             bold=True,
         )
         x = rect.right + 20
-        best = max(self.app.highscore, model.score)
+        best = max(self.app.highscores.get(self.mode, 0), model.score)
+        best_key = "hud.best_endless" if self.mode == "endless" else "hud.best_goal"
         rect = ui.draw_text(
             surface,
-            tr.t("hud.best", score=best),
+            tr.t(best_key, score=best),
             18,
             ui.TEXT_DIM,
             (x, cy),
@@ -1388,7 +2018,7 @@ class GameScene(Scene):
         )
 
         # 状态胶囊
-        chip_x = rect.right + 22
+        chip_x = rect.right + 16
         chips: list[tuple[str, RGB]] = []
         if model.catalyst_timer > 0.0:
             chips.append(
@@ -1421,57 +2051,96 @@ class GameScene(Scene):
             chips.append(
                 (tr.t("hud.protect", sec=f"{model.protect_timer:.1f}"), (140, 225, 255))
             )
+        if model.in_impurity:
+            chips.append((tr.t("hud.impurity"), (200, 162, 252)))
+        if model.fuse_kind:
+            chips.append(
+                (tr.t("hud.fuse", sec=f"{model.fuse_timer:.1f}"), (255, 150, 96))
+            )
+        if model.burning_timer > 0.0:
+            chips.append(
+                (tr.t("hud.burning", sec=f"{model.burning_timer:.1f}"), (255, 120, 70))
+            )
+        elif model.flammable_timer > 0.0:
+            chips.append(
+                (
+                    tr.t("hud.flammable", sec=f"{model.flammable_timer:.1f}"),
+                    (255, 186, 110),
+                )
+            )
+        if model.toxicity_level == 1:
+            chips.append((tr.t("hud.poison_mild"), (170, 222, 128)))
+        elif model.toxicity_level >= 2:
+            chips.append((tr.t("hud.poison_severe"), (196, 132, 250)))
+        if model.supersaturated:
+            chips.append((tr.t("hud.crystallizing"), (190, 232, 255)))
         for text, color in chips:
-            font = ui.get_font(14, True)
-            w = font.size(text)[0] + 20
-            if chip_x + w > 800:
+            font = ui.get_font(13, True)
+            w = font.size(text)[0] + 12
+            if chip_x + w > 824:
                 break
-            chip_rect = pygame.Rect(chip_x, cy - 14, w, 28)
+            chip_rect = pygame.Rect(chip_x, cy - 13, w, 26)
             ui.draw_panel(
                 surface,
                 chip_rect,
                 fill=(20, 32, 50),
                 border=color,
-                radius=14,
+                radius=13,
                 alpha=232,
                 border_width=1,
             )
             ui.draw_text(
                 surface,
                 text,
-                14,
+                13,
                 color,
                 chip_rect.center,
                 anchor="center",
                 bold=True,
                 shadow=False,
             )
-            chip_x += w + 8
+            chip_x += w + 6
 
-        # 温度与热应力仪表（右侧）
+        # 温度 / 热应力 / 毒性仪表（右侧三行）
         tcfg = settings["temperature"]
         pcfg = settings["pressure"]
-        label_x, bar_x, bar_w = 820, 900, 240
+        tox_cfg = settings["toxicity"]
+        label_x, bar_x, bar_w = 832, 908, 236
+        row_t, row_p, row_x = 12, 32, 52
+        bar_h = 12
+        label_font = 14
+        value_font = 15
+
         ui.draw_text(
             surface,
             tr.t("hud.temp"),
-            15,
+            label_font,
             ui.TEXT_LIGHT,
-            (label_x, 17),
+            (label_x, row_t),
             anchor="midleft",
             bold=True,
         )
         temp = model.temp
         t_span = max(1e-6, float(tcfg["max"]) - float(tcfg["min"]))
         t_ratio = max(0.0, min(1.0, (temp - float(tcfg["min"])) / t_span))
-        pygame.draw.rect(surface, (26, 38, 56), (bar_x, 9, bar_w, 15), border_radius=6)
+        pygame.draw.rect(
+            surface,
+            (26, 38, 56),
+            (bar_x, row_t - bar_h // 2, bar_w, bar_h),
+            border_radius=6,
+        )
         c0 = bar_x + int(
             bar_w * (float(tcfg["comfort_min"]) - float(tcfg["min"])) / t_span
         )
         c1 = bar_x + int(
             bar_w * (float(tcfg["comfort_max"]) - float(tcfg["min"])) / t_span
         )
-        pygame.draw.rect(surface, (38, 96, 70), (c0, 9, c1 - c0, 15), border_radius=4)
+        pygame.draw.rect(
+            surface,
+            (38, 96, 70),
+            (c0, row_t - bar_h // 2, c1 - c0, bar_h),
+            border_radius=4,
+        )
         if temp < float(tcfg["comfort_min"]):
             t_color: RGB = (110, 185, 255)
         elif temp > float(tcfg["comfort_max"]):
@@ -1480,15 +2149,20 @@ class GameScene(Scene):
             t_color = (95, 210, 155)
         fill_w = int(bar_w * t_ratio)
         if fill_w > 0:
-            pygame.draw.rect(surface, t_color, (bar_x, 9, fill_w, 15), border_radius=6)
+            pygame.draw.rect(
+                surface,
+                t_color,
+                (bar_x, row_t - bar_h // 2, fill_w, bar_h),
+                border_radius=6,
+            )
         mx = bar_x + fill_w
-        pygame.draw.line(surface, (255, 255, 255), (mx, 6), (mx, 27), 2)
+        pygame.draw.line(surface, (255, 255, 255), (mx, row_t - 9), (mx, row_t + 9), 2)
         ui.draw_text(
             surface,
             f"{temp:.0f}°C",
-            16,
+            value_font,
             t_color,
-            (bar_x + bar_w + 12, 17),
+            (bar_x + bar_w + 12, row_t),
             anchor="midleft",
             bold=True,
         )
@@ -1496,9 +2170,9 @@ class GameScene(Scene):
         ui.draw_text(
             surface,
             tr.t("hud.pressure"),
-            15,
+            label_font,
             ui.TEXT_LIGHT,
-            (label_x, 45),
+            (label_x, row_p),
             anchor="midleft",
             bold=True,
         )
@@ -1511,18 +2185,53 @@ class GameScene(Scene):
             p_color = (255, 95, 85)
         ui.draw_bar(
             surface,
-            (bar_x, 37, bar_w, 15),
+            (bar_x, row_p - bar_h // 2, bar_w, bar_h),
             pressure - float(pcfg["min"]),
             float(pcfg["max"]) - float(pcfg["min"]),
             p_color,
-            radius=6,
+            radius=5,
         )
         ui.draw_text(
             surface,
             f"{pressure:.0f}",
-            16,
+            value_font,
             p_color,
-            (bar_x + bar_w + 12, 45),
+            (bar_x + bar_w + 12, row_p),
+            anchor="midleft",
+            bold=True,
+        )
+
+        ui.draw_text(
+            surface,
+            tr.t("hud.toxicity"),
+            label_font,
+            ui.TEXT_LIGHT,
+            (label_x, row_x),
+            anchor="midleft",
+            bold=True,
+        )
+        toxicity = model.toxicity
+        tox_max = max(1e-6, float(tox_cfg["max"]))
+        if model.toxicity_level >= 2:
+            x_color: RGB = (186, 110, 246)
+        elif model.toxicity_level == 1:
+            x_color = (150, 212, 108)
+        else:
+            x_color = (95, 210, 155)
+        ui.draw_bar(
+            surface,
+            (bar_x, row_x - bar_h // 2, bar_w, bar_h),
+            toxicity,
+            tox_max,
+            x_color,
+            radius=5,
+        )
+        ui.draw_text(
+            surface,
+            f"{toxicity:.0f}",
+            value_font,
+            x_color,
+            (bar_x + bar_w + 12, row_x),
             anchor="midleft",
             bold=True,
         )
@@ -1533,7 +2242,7 @@ class GameScene(Scene):
         dim.fill((4, 8, 14, 150))
         surface.blit(dim, (0, 0))
         cx = self.width // 2
-        panel = pygame.Rect(cx - 220, 196, 440, 360)
+        panel = pygame.Rect(cx - 220, 192, 440, 372)
         ui.draw_panel(
             surface,
             panel,
@@ -1554,6 +2263,27 @@ class GameScene(Scene):
         )
         for button in self.pause_buttons:
             button.draw(surface, tr)
+        mode_key = "pause.mode_endless" if self.mode == "endless" else "pause.mode_goal"
+        diff_key = f"pause.diff_{self.difficulty}"
+        control_key = f"pause.control_{self.control_mode}"
+        ui.draw_text(
+            surface,
+            f"{tr.t(mode_key)} · {tr.t(diff_key)}",
+            15,
+            ui.TEXT_DIM,
+            (cx, 526),
+            anchor="center",
+            shadow=False,
+        )
+        ui.draw_text(
+            surface,
+            tr.t(control_key),
+            15,
+            ui.TEXT_DIM,
+            (cx, 546),
+            anchor="center",
+            shadow=False,
+        )
 
     def _render_win(self, surface: pygame.Surface) -> None:
         model = self.model
@@ -1564,7 +2294,7 @@ class GameScene(Scene):
         dim.fill((4, 8, 14, 115))
         surface.blit(dim, (0, 0))
         cx, cy = self.width // 2, self.height // 2
-        panel = pygame.Rect(cx - 260, cy - 160, 520, 320)
+        panel = pygame.Rect(cx - 290, cy - 108, 580, 206)
         ui.draw_panel(
             surface,
             panel,
@@ -1581,7 +2311,7 @@ class GameScene(Scene):
             tr.t("win.title"),
             44,
             title_color,
-            (cx, cy - 96),
+            (cx, cy - 46),
             anchor="center",
             bold=True,
         )
@@ -1590,26 +2320,41 @@ class GameScene(Scene):
             tr.t("win.text", score=model.score, length=model.length),
             24,
             ui.TEXT_LIGHT,
-            (cx, cy - 32),
+            (cx, cy + 10),
             anchor="center",
             bold=True,
         )
         ui.draw_text(
             surface,
-            tr.t("win.continue"),
-            22,
-            (255, 226, 130),
-            (cx, cy + 34),
+            tr.t("win.sub"),
+            18,
+            (214, 226, 240),
+            (cx, cy + 54),
             anchor="center",
-            bold=True,
         )
+
+    def _render_milestone_toast(self, surface: pygame.Surface) -> None:
+        if self._milestone_timer <= 0.0 or not self._milestone_text:
+            return
+        text = self._milestone_text
+        font = ui.get_font(20, True)
+        w = min(self.width - 120, font.size(text)[0] + 68)
+        h = 46
+        cx = self.width // 2
+        cy = self.field_y + 34
+        toast = pygame.Surface((w, h), pygame.SRCALPHA)
+        rect = toast.get_rect()
+        pygame.draw.rect(toast, (36, 30, 12, 228), rect, border_radius=23)
+        pygame.draw.rect(toast, (255, 214, 96, 250), rect, width=2, border_radius=23)
+        surface.blit(toast, (cx - w // 2, cy - h // 2))
         ui.draw_text(
             surface,
-            tr.t("win.settle"),
+            text,
             20,
-            (200, 220, 240),
-            (cx, cy + 78),
+            (255, 232, 150),
+            (cx, cy),
             anchor="center",
+            bold=True,
         )
 
     def render(self, surface: pygame.Surface) -> None:
@@ -1633,9 +2378,43 @@ class GameScene(Scene):
                 flash_surf = pygame.Surface((self.width, self.height), pygame.SRCALPHA)
                 flash_surf.fill((255, 255, 246, alpha))
                 surface.blit(flash_surf, (0, 0))
+        if model.toxicity_level > 0:
+            self._render_toxicity_overlay(surface, model.toxicity_level)
         self._render_floats(surface)
         self._render_hud(surface)
+        if model.state == "running":
+            self._render_milestone_toast(surface)
         if self.paused:
             self._render_pause(surface)
         elif model.state == "win_pending":
             self._render_win(surface)
+
+    def _render_toxicity_overlay(self, surface: pygame.Surface, level: int) -> None:
+        """中毒边缘暗角：轻度泛绿、重度泛紫并随脉动加深。"""
+        if level >= 2:
+            col = (150, 74, 214)
+            base_a = 42
+            pulse_a = 22
+            rate = 3.2
+        else:
+            col = (84, 190, 92)
+            base_a = 28
+            pulse_a = 12
+            rate = 2.0
+        pulse = 0.5 + 0.5 * math.sin(self.fx_time * rate)
+        alpha = int(base_a + pulse_a * pulse)
+        veil = pygame.Surface((self.width, self.height), pygame.SRCALPHA)
+        bands = 8
+        thick = max(8, int(min(self.width, self.height) * 0.022))
+        for i in range(bands):
+            a = int(alpha * ((bands - i) / bands) ** 1.5)
+            if a <= 0:
+                continue
+            rect = pygame.Rect(
+                i * thick,
+                i * thick,
+                self.width - 2 * i * thick,
+                self.height - 2 * i * thick,
+            )
+            pygame.draw.rect(veil, (*col, min(180, a)), rect, width=thick)
+        surface.blit(veil, (0, 0))

@@ -68,13 +68,29 @@ class ResultScene(Scene):
         tr = self.app.tr
         summary = self.summary
         cx = self.width // 2
+        mode = str(summary.get("mode", "goal"))
+        endless = mode == "endless"
         won = bool(summary.get("won"))
+        if endless:
+            badge_key = "result.badge_endless"
+            badge_color: tuple[int, int, int] = (150, 205, 255)
+            badge_fill: tuple[int, int, int] = (18, 30, 52)
+            border: tuple[int, int, int] = (130, 180, 245)
+        elif won:
+            badge_key = "result.badge_win"
+            badge_color = (255, 214, 96)
+            badge_fill = (44, 36, 16)
+            border = (255, 214, 96)
+        else:
+            badge_key = "result.badge_lose"
+            badge_color = (165, 195, 225)
+            badge_fill = (24, 34, 52)
+            border = (110, 170, 225)
         dim = pygame.Surface((self.width, self.height), pygame.SRCALPHA)
         dim.fill((4, 8, 14, 120))
         surface.blit(dim, (0, 0))
 
         panel = pygame.Rect(cx - 280, 150, 560, 470)
-        border = (255, 214, 96) if won else (110, 170, 225)
         ui.draw_panel(
             surface,
             panel,
@@ -94,16 +110,14 @@ class ResultScene(Scene):
             bold=True,
         )
 
-        # 达标 / 未达标徽章
-        badge_key = "result.badge_win" if won else "result.badge_lose"
-        badge_color = (255, 214, 96) if won else (165, 195, 225)
+        # 结算徽章：无尽挑战 / 已达标 / 再接再厉
         font = ui.get_font(20, True)
         badge_w = font.size(tr.t(badge_key))[0] + 46
         badge_rect = pygame.Rect(cx - badge_w // 2, 232, badge_w, 38)
         ui.draw_panel(
             surface,
             badge_rect,
-            fill=(44, 36, 16) if won else (24, 34, 52),
+            fill=badge_fill,
             border=badge_color,
             radius=19,
             alpha=238,
@@ -171,7 +185,12 @@ class ResultScene(Scene):
 
         # 结束原因
         reason = summary.get("reason")
-        reason_text = tr.t(f"reason.{reason}") if reason else tr.t("result.reason_none")
+        if reason:
+            reason_text = tr.t(f"reason.{reason}")
+        elif won and not endless:
+            reason_text = tr.t("result.reason_goal")
+        else:
+            reason_text = tr.t("result.reason_none")
         ui.draw_text(
             surface,
             tr.t("result.reason", reason=reason_text),

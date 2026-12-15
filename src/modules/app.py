@@ -39,10 +39,11 @@ class App:
         self.profile = (
             profile if profile is not None else config_store.load_profile(self.data_dir)
         )
-        self.highscore = config_store.load_highscore(self.data_dir)
+        self.highscores = config_store.load_highscores(self.data_dir)
         self.tr = Translator(str(self.profile.get("language", "zh")))
         self.running = False
         self.bg_temp: float | None = None
+        self.bg_sat: float = 0.0
 
         pygame.init()
         ui.clear_font_cache()
@@ -89,36 +90,56 @@ class App:
         config_store.save_profile(self.profile, self.data_dir)
 
     def switch(self, name: str, **kwargs: Any) -> None:
-        """切换场景；非游戏场景重置背景温度偏移。"""
+        """切换场景；非游戏场景重置背景温度偏移与过饱和浑浊。"""
         self.scene_name = name
         if name in ("menu", "skins", "mixing"):
             self.bg_temp = None
+            self.bg_sat = 0.0
         self.scene = self.scenes[name]
         self.scene.on_enter(**kwargs)
 
     def start_game(
-        self, initial_length: int | None = None, injected_group: str | None = None
+        self,
+        initial_length: int | None = None,
+        injected_group: str | None = None,
+        mode: str | None = None,
+        control_mode: str | None = None,
+        difficulty: str | None = None,
+        custom: dict[str, Any] | None = None,
     ) -> None:
-        self.switch(
-            "game", initial_length=initial_length, injected_group=injected_group
-        )
+        kwargs: dict[str, Any] = {
+            "initial_length": initial_length,
+            "injected_group": injected_group,
+        }
+        if mode is not None:
+            kwargs["mode"] = mode
+        if control_mode is not None:
+            kwargs["control_mode"] = control_mode
+        if difficulty is not None:
+            kwargs["difficulty"] = difficulty
+        if custom is not None:
+            kwargs["custom"] = custom
+        self.switch("game", **kwargs)
 
     def settle_game(self, model: GameModel, save: bool = True) -> None:
-        """结算：写入最高分并切到结算场景。"""
+        """结算：按模式写入最高分并切到结算场景。"""
         score = int(model.score)
-        best_before = self.highscore
+        mode = model.mode if model.mode in config_store.MODES else "goal"
+        best_before = self.highscores.get(mode, 0)
         new_record = False
         if save:
-            best_after = config_store.save_highscore(score, self.data_dir)
+            self.highscores = config_store.save_highscore(
+                score, self.data_dir, mode=mode
+            )
             new_record = score > best_before and score > 0
-            self.highscore = best_after
         summary = {
             "score": score,
             "length": int(model.length),
             "won": bool(model.won),
+            "mode": mode,
             "reason": model.game_over_reason,
             "new_record": new_record,
-            "best": self.highscore,
+            "best": self.highscores.get(mode, 0),
         }
         self.switch("result", summary=summary)
 
@@ -155,7 +176,7 @@ class App:
         self.scene.update(dt)
 
     def render(self) -> None:
-        self.background.render(self.screen, temp=self.bg_temp)
+        self.background.render(self.screen, temp=self.bg_temp, saturation=self.bg_sat)
         self.scene.render(self.screen)
 
     def step(self, dt: float) -> None:

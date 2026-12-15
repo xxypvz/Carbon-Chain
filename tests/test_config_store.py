@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 
@@ -16,14 +17,254 @@ def test_load_settings_creates_default_file(tmp_path: Path) -> None:
     assert settings["gameplay"]["win_score"] == 30
     assert json.loads(path.read_text(encoding="utf-8"))["display"]["fps"] == 60
     # V1.1 新增默认配置
-    assert settings["opponent"]["count"] == 2
-    assert settings["opponent"]["move_interval"] == 0.24
+    assert settings["opponent"]["count"] == 3
+    assert settings["opponent"]["move_interval"] == 0.19
+    assert settings["opponent"]["turn_inertia"] == 2
+    assert settings["gameplay"]["blast_scale"] == 1.0
     assert settings["hazards"]["max_active"] == 2
+    assert settings["hazards"]["weights"]["he"] == 5
+    assert settings["hazards"]["he"]["warning"] == 1.2
+    assert settings["hazards"]["he"]["radius"] == 2.0
+    assert settings["hazards"]["he"]["temp"] == 10.0
+    assert settings["hazards"]["he"]["impurity_count"] == 3
+    drop = settings["opponent"]["drop"]
+    assert drop["safe_score"] == 1 and drop["safe_grow"] == 1
+    assert drop["volatile_score"] == 2 and drop["volatile_fuse"] == 1.8
+    assert drop["volatile_radius"] == 1.3
     assert set(settings["fh"]["kinds"]) == {"hf", "hcl", "hbr", "hi", "cl2"}
     assert set(settings["fh"]["spawn_weights"]) == set(settings["fh"]["kinds"])
-    assert len(settings["groups"]) == 20
     assert len(cs.DEFAULT_RECIPE) == 12
     assert settings["hazards"]["cloud"] == {"cl2_consume": 5.0, "o2_slow": 0.75}
+    # 难度预设：三档齐全，顶层 ai_level 为无预设时的旧版回退
+    assert (
+        set(settings["difficulties"])
+        == set(cs.DIFFICULTIES)
+        == {
+            "easy",
+            "normal",
+            "hard",
+        }
+    )
+    assert "custom" not in settings["difficulties"]
+    assert cs.DIFFICULTY_CHOICES == ("easy", "normal", "hard", "custom")
+    assert settings["opponent"]["ai_level"] == 0
+    assert settings["difficulties"]["normal"]["opponent"]["ai_level"] == 1
+
+
+def test_difficulty_presets_cover_dimensions_and_scale(tmp_path: Path) -> None:
+    settings = cs.load_settings(tmp_path)
+    diffs = settings["difficulties"]
+    for name in cs.DIFFICULTIES:
+        preset = diffs[name]
+        assert set(preset) == {"gameplay", "opponent", "hazards", "fh"}
+        assert set(preset["hazards"]["weights"]) == set(settings["hazards"]["weights"])
+        assert set(preset["fh"]["spawn_weights"]) == set(settings["fh"]["kinds"])
+        assert "ai_level" in preset["opponent"]
+    easy, normal, hard = diffs["easy"], diffs["normal"], diffs["hard"]
+    # 玩家速度：轻松 < 标准 < 挑战
+    assert easy["gameplay"]["base_speed"] < normal["gameplay"]["base_speed"]
+    assert normal["gameplay"]["base_speed"] < hard["gameplay"]["base_speed"]
+    assert easy["gameplay"]["max_speed"] < normal["gameplay"]["max_speed"]
+    assert normal["gameplay"]["max_speed"] < hard["gameplay"]["max_speed"]
+    assert easy["gameplay"]["speed_step_every"] > normal["gameplay"]["speed_step_every"]
+    assert normal["gameplay"]["speed_step_every"] > hard["gameplay"]["speed_step_every"]
+    # 对手蛇：数量轻松 < 标准 < 挑战；移速轻松 < 标准 < 挑战（间隔越大越慢）；
+    # 转向惯性三档一致为正；AI 0 / 1 / 2 级
+    assert [
+        easy["opponent"]["count"],
+        normal["opponent"]["count"],
+        hard["opponent"]["count"],
+    ] == [2, 3, 4]
+    assert [
+        easy["opponent"]["move_interval"],
+        normal["opponent"]["move_interval"],
+        hard["opponent"]["move_interval"],
+    ] == [0.26, 0.19, 0.14]
+    assert [
+        easy["opponent"]["turn_inertia"],
+        normal["opponent"]["turn_inertia"],
+        hard["opponent"]["turn_inertia"],
+    ] == [2, 2, 2]
+    assert [
+        easy["opponent"]["ai_level"],
+        normal["opponent"]["ai_level"],
+        hard["opponent"]["ai_level"],
+    ] == [0, 1, 2]
+    # 高能结合（he）权重：轻松 < 标准 < 挑战
+    assert (
+        easy["hazards"]["weights"]["he"]
+        < normal["hazards"]["weights"]["he"]
+        < hard["hazards"]["weights"]["he"]
+    )
+    # 危险品与成对反应：上限、初始数量递增，刷新间隔递减
+    assert [
+        easy["hazards"]["max_active"],
+        normal["hazards"]["max_active"],
+        hard["hazards"]["max_active"],
+    ] == [1, 2, 3]
+    assert [
+        easy["hazards"]["initial"],
+        normal["hazards"]["initial"],
+        hard["hazards"]["initial"],
+    ] == [0, 1, 2]
+    assert easy["hazards"]["spawn_interval"] > normal["hazards"]["spawn_interval"]
+    assert normal["hazards"]["spawn_interval"] > hard["hazards"]["spawn_interval"]
+    assert [
+        easy["fh"]["initial_pairs"],
+        normal["fh"]["initial_pairs"],
+        hard["fh"]["initial_pairs"],
+    ] == [0, 1, 2]
+    assert easy["fh"]["respawn_delay"] > normal["fh"]["respawn_delay"]
+    assert normal["fh"]["respawn_delay"] > hard["fh"]["respawn_delay"]
+    # 高危危险品权重：轻松减半、挑战 +50%；轻松偏温和（Na2O2 高于 NG）
+    assert easy["hazards"]["weights"]["ng"] == normal["hazards"]["weights"]["ng"] // 2
+    assert easy["hazards"]["weights"]["na2o2"] > easy["hazards"]["weights"]["ng"]
+    assert hard["hazards"]["weights"]["ng"] > normal["hazards"]["weights"]["ng"]
+    assert hard["hazards"]["weights"]["mn2o7"] > normal["hazards"]["weights"]["mn2o7"]
+    assert hard["hazards"]["weights"]["cro3"] > normal["hazards"]["weights"]["cro3"]
+    # 成对反应权重：轻松偏制氯气，挑战偏爆炸类
+    assert easy["fh"]["spawn_weights"]["cl2"] > easy["fh"]["spawn_weights"]["hf"]
+    assert hard["fh"]["spawn_weights"]["hf"] > hard["fh"]["spawn_weights"]["cl2"]
+    assert hard["fh"]["spawn_weights"]["hcl"] > hard["fh"]["spawn_weights"]["cl2"]
+
+
+def test_five_system_defaults_present(tmp_path: Path) -> None:
+    """第三批五套系统（组合反应/中毒/延迟引信/易燃燃烧/三态相变结晶）默认配置齐全。"""
+    settings = cs.load_settings(tmp_path)
+    hazards = settings["hazards"]
+    assert hazards["weights"]["dryice"] == 4
+    assert hazards["weights"]["br2"] == 3
+    assert hazards["weights"]["fuel"] == 4
+    assert hazards["weights"]["toxic"] == 3
+    assert hazards["dryice"]["life"] == 18.0
+    assert hazards["dryice"]["cloud_radius"] == 2.0
+    assert hazards["dryice"]["cloud_ttl"] == 2.5
+    assert hazards["dryice"]["extinguish_radius"] == 2.5
+    assert hazards["dryice"]["melt_temp"] == 60.0
+    assert hazards["br2"]["warning"] == 1.0
+    assert hazards["br2"]["pool_start_radius"] == 0.8
+    assert hazards["br2"]["pool_radius"] == 1.8
+    assert hazards["br2"]["pool_spread_time"] == 1.5
+    assert hazards["br2"]["pool_ttl"] == 8.0
+    assert hazards["br2"]["corrode_interval"] == 0.5
+    assert hazards["br2"]["toxicity_per_sec"] == 8.0
+    assert hazards["br2"]["vapor_radius"] == 2.2
+    assert hazards["br2"]["vapor_ttl"] == 2.8
+    assert hazards["br2"]["vapor_temp"] == 50.0
+    assert hazards["fuel"]["warning"] == 1.0
+    assert hazards["fuel"]["cloud_radius"] == 2.2
+    assert hazards["fuel"]["cloud_ttl"] == 4.0
+    assert hazards["fuel"]["ignite_delay"] == 0.3
+    assert hazards["fuel"]["blast_factor"] == 0.9
+    assert hazards["fuel"]["tier"] == 1
+    assert hazards["fuel"]["temp"] == 6.0
+    assert hazards["fuel"]["fire_radius"] == 1.6
+    assert hazards["fuel"]["fire_ttl"] == 1.8
+    assert hazards["toxic"] == {
+        "warning": 1.0,
+        "cloud_radius": 2.2,
+        "cloud_ttl": 3.2,
+        "drift": 0.25,
+    }
+
+    reactions = settings["reactions"]
+    assert reactions["window"] == 4.0
+    assert reactions["max_recent"] == 24
+    kinds = reactions["kinds"]
+    assert set(kinds) == {
+        "kcl",
+        "nacl",
+        "neutralize",
+        "methanol",
+        "ethanol",
+        "nitrobenzene",
+        "redox",
+    }
+    assert kinds["kcl"]["pairs"] == [["K", "Cl"]]
+    assert kinds["kcl"]["score"] == 5
+    assert kinds["kcl"]["shield"] is True and kinds["kcl"]["shield_bonus"] == 3
+    assert kinds["kcl"]["conc"] == 20.0
+    assert kinds["nacl"]["pairs"] == [["Na", "Cl"]] and kinds["nacl"]["conc"] == 12.0
+    assert kinds["neutralize"]["pairs"] == [
+        ["COOH", "NH2"],
+        ["SO3H", "NH2"],
+        ["PO3H2", "NH2"],
+    ]
+    assert kinds["neutralize"]["temp"] == 4.0
+    assert kinds["neutralize"]["pressure"] == -10.0
+    assert kinds["neutralize"]["conc"] == 10.0
+    assert kinds["neutralize"]["boil_temp"] == 60.0
+    assert kinds["neutralize"]["boil_temp_extra"] == 6.0
+    assert kinds["neutralize"]["boil_tail_loss"] == 1
+    assert kinds["methanol"]["pairs"] == [["CH3", "OH"]]
+    assert kinds["methanol"]["toxicity"] == 20.0
+    assert kinds["ethanol"]["pairs"] == [["C2H5", "OH"]]
+    assert kinds["ethanol"]["flammable"] == 6.0
+    assert kinds["nitrobenzene"]["pairs"] == [["C6H5", "NO2"]]
+    assert kinds["nitrobenzene"]["toxicity"] == 25.0
+    assert kinds["redox"]["pairs"] == [
+        ["CHO", "MnO4"],
+        ["C2H3", "MnO4"],
+        ["SH", "MnO4"],
+    ]
+    assert kinds["redox"]["toxicity"] == -10.0
+
+    tox = settings["toxicity"]
+    assert tox["max"] == 100.0 and tox["start"] == 0.0
+    assert tox["decay_per_sec"] == 1.0
+    assert tox["mild_threshold"] == 40.0 and tox["mild_slow"] == 0.85
+    assert tox["severe_threshold"] == 70.0 and tox["severe_interval"] == 2.0
+    assert tox["severe_tail_loss"] == 1
+    assert tox["cloud_per_sec"] == 8.0 and tox["cloud_slow"] == 0.85
+    assert tox["buf_relief"] == 30.0
+    assert tox["group_deltas"] == {"CN": 12.0, "SH": 10.0, "NO2": 8.0, "C6H5": 10.0}
+    assert set(tox["toxic_gases"]) == {"cl2", "so2", "h2s", "co", "br2"}
+
+    delayed = settings["delayed"]
+    assert delayed["peroxide"] == {
+        "fuse": 3.0,
+        "radius": 2.0,
+        "temp": 4.0,
+        "smoke_radius": 1.6,
+        "smoke_ttl": 1.4,
+    }
+    assert delayed["azide"] == {
+        "fuse": 2.2,
+        "radius": 2.4,
+        "temp": 6.0,
+        "smoke_radius": 2.0,
+        "smoke_ttl": 1.6,
+    }
+    assert delayed["chain_delay"] == 0.3 and delayed["chain_score"] == 2
+
+    assert settings["flammable"] == {
+        "speed_mult": 1.1,
+        "burn_duration": 5.0,
+        "burn_interval": 1.0,
+        "burn_tail_loss": 1,
+        "o2_burn_factor": 0.5,
+    }
+
+    phase = settings["phase"]
+    assert phase["conc_max"] == 100.0 and phase["conc_start"] == 0.0
+    assert phase["decay_per_sec"] == 0.4
+    assert phase["limit_base"] == 30.0 and phase["limit_per_temp"] == 0.7
+    assert phase["crystal_interval"] == 3.0 and phase["crystal_max"] == 4
+    assert phase["crystal_score"] == 3 and phase["crystal_grow"] == 1
+    assert phase["crystal_conc"] == 8.0 and phase["dissolve_margin"] == 8.0
+    assert phase["drop_conc"] == 5.0 and phase["co2_slow"] == 0.8
+
+    groups = settings["groups"]
+    assert len(groups) == 22
+    assert groups["PEROX"]["effect"] == "peroxide" and groups["PEROX"]["grow"] == 0
+    assert groups["AZIDO"]["effect"] == "azide" and groups["AZIDO"]["grow"] == 0
+    assert groups["PEROX"]["score"] == 2 and groups["AZIDO"]["score"] == 4
+    weights = settings["spawn"]["food_weights"]
+    assert weights["PEROX"] == 3 and weights["AZIDO"] == 2
+    # 难度预设同样为新危险品准备了权重（三档齐全）
+    for name in cs.DIFFICULTIES:
+        preset_weights = settings["difficulties"][name]["hazards"]["weights"]
+        assert set(preset_weights) == set(hazards["weights"])
 
 
 def test_load_settings_merges_partial_override(tmp_path: Path) -> None:
@@ -56,6 +297,9 @@ def test_save_and_reload_settings(tmp_path: Path) -> None:
 def test_load_profile_defaults_and_clamping(tmp_path: Path) -> None:
     profile = cs.load_profile(tmp_path)
     assert profile["language"] == "zh"
+    assert profile["mode"] == "goal"
+    assert profile["difficulty"] == "normal"
+    assert profile["control_mode"] == "arrows"
     assert profile["background"]["recipe"] == cs.DEFAULT_RECIPE
     assert profile["background"]["stars"] == 55
 
@@ -114,28 +358,179 @@ def test_profile_migrates_legacy_v10_background(tmp_path: Path) -> None:
     assert cs.load_profile(tmp_path)["background"]["stars"] == 55
 
 
+def test_profile_mode_and_control_validation(tmp_path: Path) -> None:
+    raw = {"mode": "boss", "control_mode": "joystick", "difficulty": "nightmare"}
+    cs.profile_path(tmp_path).write_text(json.dumps(raw), encoding="utf-8")
+    profile = cs.load_profile(tmp_path)
+    assert profile["mode"] == "goal"
+    assert profile["control_mode"] == "arrows"
+    assert profile["difficulty"] == "normal"
+    saved = json.loads(cs.profile_path(tmp_path).read_text(encoding="utf-8"))
+    assert saved["mode"] == "goal" and saved["control_mode"] == "arrows"
+    assert saved["difficulty"] == "normal"
+    # 缺少 custom 时补齐默认自定义参数并写回
+    assert profile["custom"] == cs.CUSTOM_DEFAULTS
+    assert saved["custom"] == cs.CUSTOM_DEFAULTS
+
+    raw = {"mode": "endless", "control_mode": "mouse", "difficulty": "hard"}
+    cs.profile_path(tmp_path).write_text(json.dumps(raw), encoding="utf-8")
+    profile = cs.load_profile(tmp_path)
+    assert profile["mode"] == "endless"
+    assert profile["control_mode"] == "mouse"
+    assert profile["difficulty"] == "hard"
+
+    # 自定义难度是合法选项，越界参数会被收敛后保留
+    raw = {"difficulty": "custom", "custom": {"player_speed": 99, "opponent_count": 0}}
+    cs.profile_path(tmp_path).write_text(json.dumps(raw), encoding="utf-8")
+    profile = cs.load_profile(tmp_path)
+    assert profile["difficulty"] == "custom"
+    assert profile["custom"]["player_speed"] == 12.0
+    assert profile["custom"]["opponent_count"] == 1
+    assert profile["custom"]["opponent_interval"] == 0.19
+
+
+def test_sanitize_custom_clamps_rounds_and_repairs() -> None:
+    defaults = cs.sanitize_custom(None)
+    assert defaults == cs.CUSTOM_DEFAULTS
+    assert cs.sanitize_custom("bad") == cs.CUSTOM_DEFAULTS
+    assert cs.sanitize_custom([]) == cs.CUSTOM_DEFAULTS
+
+    raw = {
+        "player_speed": 100.0,  # 上界 12.0
+        "opponent_interval": 0.019,  # 下界 0.10
+        "opponent_count": 9,  # 上界 6
+        "opponent_inertia": -3,  # 下界 0
+        "opponent_ai": 2.4,  # 取整 2
+        "blast_scale": 0.567,  # 一位小数 0.6
+        "hazard_max": 1,
+        "hazard_initial": 5,  # 不得超过 hazard_max
+        "pair_max": 0,
+        "pair_initial": 3,  # 不得超过 pair_max
+        "food_target": "oops",  # 非数字 → 默认 8
+        "strong_target": float("nan"),  # 非有限数 → 默认 4
+    }
+    clean = cs.sanitize_custom(raw)
+    assert clean["player_speed"] == 12.0
+    assert clean["opponent_interval"] == 0.10
+    assert clean["opponent_count"] == 6
+    assert clean["opponent_inertia"] == 0
+    assert clean["opponent_ai"] == 2
+    assert clean["blast_scale"] == 0.6
+    assert clean["hazard_max"] == 1 and clean["hazard_initial"] == 1
+    assert clean["pair_max"] == 0 and clean["pair_initial"] == 0
+    assert clean["food_target"] == 8
+    assert clean["strong_target"] == 4
+
+    # 全部为整数类型的旋钮输出 int，浮点旋钮保留相应精度
+    assert isinstance(clean["opponent_count"], int)
+    assert isinstance(clean["opponent_interval"], float)
+    assert cs.sanitize_custom({"opponent_interval": 0.187})["opponent_interval"] == 0.19
+    assert cs.sanitize_custom({"player_speed": 7.46})["player_speed"] == 7.5
+
+
+def test_custom_overrides_map_knobs_to_config_sections(tmp_path: Path) -> None:
+    settings = cs.load_settings(tmp_path)
+    base = cs.deep_merge(settings, settings["difficulties"]["normal"])
+    custom = {
+        "player_speed": 9.5,
+        "opponent_interval": 0.12,
+        "opponent_count": 5,
+        "opponent_inertia": 1,
+        "opponent_ai": 2,
+        "blast_scale": 1.6,
+        "hazard_max": 4,
+        "hazard_initial": 3,
+        "pair_max": 3,
+        "pair_initial": 2,
+        "food_target": 10,
+        "strong_target": 6,
+    }
+    override = cs.custom_overrides(custom, base)
+    assert override["gameplay"]["base_speed"] == 9.5
+    assert override["gameplay"]["max_speed"] == 14.0
+    assert override["gameplay"]["blast_scale"] == 1.6
+    assert override["opponent"] == {
+        "count": 5,
+        "move_interval": 0.12,
+        "turn_inertia": 1,
+        "ai_level": 2,
+    }
+    assert override["hazards"] == {"max_active": 4, "initial": 3}
+    assert override["fh"] == {"max_pairs": 3, "initial_pairs": 2}
+    assert override["spawn"] == {"food_target": 10, "strong_target": 6}
+    # 玩家速度高于基础 max_speed 时上限随之抬高，避免被上限截断
+    fast = cs.custom_overrides({"player_speed": 12.0}, base)
+    assert fast["gameplay"]["max_speed"] == 14.0
+    slow_base = copy.deepcopy(base)
+    slow_base["gameplay"]["max_speed"] = 10.0
+    assert (
+        cs.custom_overrides({"player_speed": 12.0}, slow_base)["gameplay"]["max_speed"]
+        == 12.0
+    )
+    # initial 不得超过 max
+    clamped = cs.custom_overrides({"hazard_max": 2, "hazard_initial": 5}, base)
+    assert clamped["hazards"] == {"max_active": 2, "initial": 2}
+    # 不修改传入的 base
+    assert base["gameplay"]["base_speed"] == 6.0
+    assert base["opponent"]["count"] == 3
+
+
+def test_profile_migrates_legacy_without_difficulty(tmp_path: Path) -> None:
+    legacy = {"skin": "cu_aqua", "mode": "endless", "control_mode": "wasd"}
+    cs.profile_path(tmp_path).write_text(json.dumps(legacy), encoding="utf-8")
+    profile = cs.load_profile(tmp_path)
+    assert profile["difficulty"] == "normal"
+    assert profile["mode"] == "endless" and profile["control_mode"] == "wasd"
+    saved = json.loads(cs.profile_path(tmp_path).read_text(encoding="utf-8"))
+    assert saved["difficulty"] == "normal"
+
+
 def test_save_profile_roundtrip(tmp_path: Path) -> None:
     profile = cs.load_profile(tmp_path)
     profile["language"] = "en"
+    profile["mode"] = "endless"
+    profile["difficulty"] = "easy"
+    profile["control_mode"] = "wasd"
     profile["background"]["particles"] = 12
     cs.save_profile(profile, tmp_path)
     loaded = cs.load_profile(tmp_path)
     assert loaded["language"] == "en"
+    assert loaded["mode"] == "endless"
+    assert loaded["difficulty"] == "easy"
+    assert loaded["control_mode"] == "wasd"
     assert loaded["background"]["particles"] == 12
 
 
 def test_highscore_missing_and_corrupt(tmp_path: Path) -> None:
-    assert cs.load_highscore(tmp_path) == 0
+    assert cs.load_highscores(tmp_path) == {"goal": 0, "endless": 0}
     cs.highscore_path(tmp_path).write_text("not json", encoding="utf-8")
-    assert cs.load_highscore(tmp_path) == 0
+    assert cs.load_highscores(tmp_path) == {"goal": 0, "endless": 0}
 
 
-def test_save_highscore_only_increases(tmp_path: Path) -> None:
-    assert cs.save_highscore(14, tmp_path) == 14
-    assert cs.load_highscore(tmp_path) == 14
-    assert cs.save_highscore(9, tmp_path) == 14
-    assert cs.save_highscore(21, tmp_path) == 21
-    assert cs.load_highscore(tmp_path) == 21
+def test_save_highscore_per_mode_only_increases(tmp_path: Path) -> None:
+    assert cs.save_highscore(14, tmp_path) == {"goal": 14, "endless": 0}
+    assert cs.save_highscore(9, tmp_path, mode="goal") == {"goal": 14, "endless": 0}
+    assert cs.save_highscore(21, tmp_path, mode="endless") == {
+        "goal": 14,
+        "endless": 21,
+    }
+    assert cs.save_highscore(30, tmp_path) == {"goal": 30, "endless": 21}
+    assert cs.load_highscores(tmp_path) == {"goal": 30, "endless": 21}
+    saved = json.loads(cs.highscore_path(tmp_path).read_text(encoding="utf-8"))
+    assert saved == {"goal": 30, "endless": 21}
+
+
+def test_highscore_migrates_legacy_single_score(tmp_path: Path) -> None:
+    cs.highscore_path(tmp_path).write_text('{"high_score": 18}', encoding="utf-8")
+    assert cs.load_highscores(tmp_path) == {"goal": 18, "endless": 18}
+    assert cs.save_highscore(25, tmp_path, mode="goal") == {"goal": 25, "endless": 18}
+    saved = json.loads(cs.highscore_path(tmp_path).read_text(encoding="utf-8"))
+    assert saved == {"goal": 25, "endless": 18}
+    # 损坏的单项回退 0，其余保留
+    cs.highscore_path(tmp_path).write_text(
+        '{"goal": "x", "endless": 7}', encoding="utf-8"
+    )
+    assert cs.load_highscores(tmp_path) == {"goal": 0, "endless": 7}
 
 
 def test_deep_merge_does_not_mutate_inputs() -> None:

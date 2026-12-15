@@ -1,4 +1,5 @@
-"""背景渲染：用户调配的溶液底色、晶体切面与柔光层、闪烁星点、珠光颗粒、搅拌。"""
+"""背景渲染：用户调配的溶液底色、晶体切面与柔光层、闪烁星点、珠光颗粒、搅拌，
+以及持续升腾的雾气与气泡（让画面不再空白）。"""
 
 from __future__ import annotations
 
@@ -13,6 +14,9 @@ from . import chemistry as chem
 from .config_store import DEFAULT_PROFILE, DEFAULT_RECIPE
 
 RGB = tuple[int, int, int]
+
+VAPOR_MAX = 28
+VAPOR_INTERVAL = 0.22
 
 
 @dataclass
@@ -42,6 +46,23 @@ class Star:
     color: RGB
 
 
+@dataclass
+class Vapor:
+    """背景中持续升腾的雾气或气泡（纯视觉装饰，不参与玩法）。"""
+
+    kind: str  # "mist" | "bubble"
+    x: float
+    y: float
+    vx: float
+    vy: float
+    radius: float
+    age: float
+    life: float
+    alpha: float
+    phase: float
+    color: RGB
+
+
 class Background:
     """全屏溶液背景：底色 = 蒸馏水 + 药剂加权混色，再按温度连续偏移。"""
 
@@ -60,12 +81,35 @@ class Background:
         self.recipe: dict[str, int] = dict(DEFAULT_RECIPE)
         self.particles: list[Particle] = []
         self.stars: list[Star] = []
+        # 雾气/气泡只在 update 中生成（首帧为空，保证纯渲染的确定性）
+        self.vapors: list[Vapor] = []
+        self._vapor_spawn_acc = VAPOR_INTERVAL
         self.time = 0.0
         self._overlay = pygame.Surface((self.width, self.height), pygame.SRCALPHA)
         self._grad_key: tuple[RGB, RGB, RGB, int, int] | None = None
         self._grad_surface: pygame.Surface | None = None
         self._fx_key: tuple[RGB, int, int] | None = None
         self._fx_surface: pygame.Surface | None = None
+        # 过饱和浑浊层的晶核闪点与雾团：归一化坐标，确定性生成
+        glint_rnd = random.Random(seed ^ 0x5A17)
+        self._glints: list[tuple[float, float, float, float, float]] = [
+            (
+                glint_rnd.uniform(0.0, 1.0),
+                glint_rnd.uniform(0.0, 1.0),
+                glint_rnd.uniform(2.2, 5.5),
+                glint_rnd.uniform(0.0, math.tau),
+                glint_rnd.uniform(0.9, 2.6),
+            )
+            for _ in range(52)
+        ]
+        self._haze_puffs: list[tuple[float, float, float]] = [
+            (
+                glint_rnd.uniform(0.0, 1.0),
+                glint_rnd.uniform(0.0, 1.0),
+                glint_rnd.uniform(0.14, 0.28),
+            )
+            for _ in range(9)
+        ]
         self.apply_profile(profile)
 
     # ------------------------------------------------------------------ 配置同步
@@ -137,6 +181,46 @@ class Background:
 
     # ------------------------------------------------------------------ 动画与搅拌
 
+    def _new_vapor(self) -> Vapor:
+        base = chem.mix_solution_color(self.recipe)
+        palette: tuple[RGB, ...] = (
+            (240, 246, 255),
+            (190, 230, 255),
+            (214, 196, 255),
+            (170, 240, 224),
+            (255, 226, 190),
+        )
+        tint = palette[self.rng.randrange(len(palette))]
+        color: RGB = chem.lerp_color(chem.lighten(base, 0.38), tint, 0.5)
+        bubble = self.rng.random() < 0.32
+        if bubble:
+            radius = self.rng.uniform(4.0, 11.0)
+            life = self.rng.uniform(4.0, 7.5)
+            vy = -self.rng.uniform(26.0, 52.0)
+            vx = self.rng.uniform(-6.0, 6.0)
+            alpha = self.rng.uniform(0.45, 0.85)
+            y = self.rng.uniform(float(self.height) * 0.2, float(self.height) + 24.0)
+        else:
+            radius = self.rng.uniform(26.0, 66.0)
+            life = self.rng.uniform(5.0, 9.0)
+            vy = -self.rng.uniform(6.0, 16.0)
+            vx = self.rng.uniform(-10.0, 10.0)
+            alpha = self.rng.uniform(0.10, 0.20)
+            y = self.rng.uniform(float(self.height) * 0.08, float(self.height) + 30.0)
+        return Vapor(
+            kind="bubble" if bubble else "mist",
+            x=self.rng.uniform(0.0, float(self.width)),
+            y=y,
+            vx=vx,
+            vy=vy,
+            radius=radius,
+            age=0.0,
+            life=life,
+            alpha=alpha,
+            phase=self.rng.uniform(0.0, math.tau),
+            color=color,
+        )
+
     def update(self, dt: float) -> None:
         if dt <= 0.0:
             return
@@ -145,6 +229,32 @@ class Background:
         for p in self.particles:
             p.x = (p.x + p.vx * dt) % w
             p.y = (p.y + p.vy * dt) % h
+        kept: list[Vapor] = []
+        for vapor in self.vapors:
+            vapor.age += dt
+            if vapor.age >= vapor.life:
+                continue
+            vapor.x += vapor.vx * dt
+            vapor.y += vapor.vy * dt
+            if vapor.kind == "bubble":
+                vapor.x += math.sin(self.time * 1.8 + vapor.phase) * 12.0 * dt
+            pad = vapor.radius * 2.0 + 8.0
+            if vapor.x < -pad:
+                vapor.x = w + pad
+            elif vapor.x > w + pad:
+                vapor.x = -pad
+            if vapor.y < -pad and vapor.vy < 0.0:
+                continue
+            kept.append(vapor)
+        self.vapors = kept
+        self._vapor_spawn_acc += dt
+        while self._vapor_spawn_acc >= VAPOR_INTERVAL:
+            self._vapor_spawn_acc -= VAPOR_INTERVAL
+            if len(self.vapors) < VAPOR_MAX:
+                self.vapors.append(self._new_vapor())
+            else:
+                self._vapor_spawn_acc = 0.0
+                break
 
     def stir(
         self,
@@ -306,8 +416,16 @@ class Background:
         self._fx_surface = fx
         return fx
 
-    def render(self, surface: pygame.Surface, temp: float | None = None) -> None:
-        """把背景画到 surface：三段渐变 + 晶体柔光层 + 闪烁星点 + 珠光颗粒。"""
+    def render(
+        self,
+        surface: pygame.Surface,
+        temp: float | None = None,
+        saturation: float = 0.0,
+    ) -> None:
+        """把背景画到 surface：三段渐变 + 晶体柔光层 + 闪烁星点 + 珠光颗粒。
+
+        saturation>0 时叠加过饱和浑浊层（泛白薄雾 + 悬浮晶核闪光）。
+        """
         base = self.base_color(temp)
         top = chem.lerp_color(chem.lighten(base, 0.22), (176, 150, 244), 0.20)
         mid = chem.lerp_color(base, (86, 66, 170), 0.12)
@@ -318,6 +436,70 @@ class Background:
 
         overlay = self._overlay
         overlay.fill((0, 0, 0, 0))
+        sat = max(0.0, min(1.0, float(saturation or 0.0)))
+        if sat > 0.02:
+            # 过饱和：溶液泛白浑浊（薄雾底 + 大团雾絮），后续雾气/星点/颗粒浮在其上
+            haze = chem.lerp_color(base, (226, 238, 252), 0.6)
+            haze_pale = chem.lighten(haze, 0.28)
+            overlay.fill((*haze, int(70 * sat)))
+            span = float(min(self.width, self.height))
+            for hx_n, hy_n, hr_n in self._haze_puffs:
+                r = int(hr_n * span)
+                if r < 2:
+                    continue
+                drift = math.sin(self.time * 0.35 + hx_n * 9.0) * 14.0
+                px = int(hx_n * self.width + drift)
+                py = int(hy_n * self.height - drift * 0.4)
+                pygame.draw.circle(overlay, (*haze, int(52 * sat)), (px, py), r)
+                pygame.draw.circle(
+                    overlay,
+                    (*haze_pale, int(44 * sat)),
+                    (px, py),
+                    max(2, int(r * 0.62)),
+                )
+        # 雾气与气泡：缓慢升腾、淡入淡出（画在最底层，星点与颗粒浮在其上）
+        for vapor in self.vapors:
+            fade_in = min(1.0, vapor.age / 0.8)
+            fade_out = min(
+                1.0, max(0.0, (vapor.life - vapor.age) / max(0.5, vapor.life * 0.35))
+            )
+            k = max(0.0, min(1.0, fade_in * fade_out))
+            if k <= 0.02:
+                continue
+            cx, cy = int(vapor.x), int(vapor.y)
+            if vapor.kind == "mist":
+                a = int(255 * vapor.alpha * k)
+                if a <= 1:
+                    continue
+                r = int(vapor.radius)
+                for factor, lighten, mul in (
+                    (1.0, 0.22, 0.38),
+                    (0.72, 0.32, 0.62),
+                    (0.44, 0.45, 1.0),
+                ):
+                    rr = max(2, int(r * factor))
+                    col = (*chem.lighten(vapor.color, lighten), min(255, int(a * mul)))
+                    pygame.draw.circle(overlay, col, (cx, cy), rr)
+            else:
+                r = max(
+                    2, int(vapor.radius * (0.78 + 0.22 * min(1.0, vapor.age / 1.2)))
+                )
+                a = int(235 * vapor.alpha * k)
+                if a <= 2:
+                    continue
+                pygame.draw.circle(overlay, (*vapor.color, int(a * 0.22)), (cx, cy), r)
+                pygame.draw.circle(
+                    overlay,
+                    (*chem.lighten(vapor.color, 0.4), int(a * 0.85)),
+                    (cx, cy),
+                    r,
+                    1,
+                )
+                hx = max(1, cx - max(1, r // 3))
+                hy = max(1, cy - max(1, r // 3))
+                pygame.draw.circle(
+                    overlay, (255, 255, 255, int(a * 0.85)), (hx, hy), max(1, r // 4)
+                )
         # 星点：闪烁小光点 + 四芒十字星
         for s in self.stars:
             wave = 0.5 + 0.5 * math.sin(self.time * s.speed * 2.0 + s.phase)
@@ -352,6 +534,36 @@ class Background:
                     pygame.draw.circle(
                         overlay, (255, 255, 255, int(a * 0.8)), (x, y), 1
                     )
+
+        # 过饱和析出的晶核闪光：四芒星点，越饱和越亮
+        if sat > 0.02:
+            for gx_n, gy_n, size, phase, speed in self._glints:
+                twinkle = 0.35 + 0.65 * (
+                    0.5 + 0.5 * math.sin(self.time * speed * 2.0 + phase)
+                )
+                a = int(232 * sat * twinkle)
+                if a <= 2:
+                    continue
+                gx = int(gx_n * self.width)
+                gy = int(gy_n * self.height)
+                ray = max(2, int(round(size * (0.7 + 0.6 * twinkle))))
+                ray_col = (236, 246, 255, a)
+                pygame.draw.line(overlay, ray_col, (gx - ray, gy), (gx + ray, gy), 1)
+                pygame.draw.line(overlay, ray_col, (gx, gy - ray), (gx, gy + ray), 1)
+                diag = max(1, ray // 2)
+                dim = (206, 230, 252, int(a * 0.7))
+                pygame.draw.line(
+                    overlay, dim, (gx - diag, gy - diag), (gx + diag, gy + diag), 1
+                )
+                pygame.draw.line(
+                    overlay, dim, (gx - diag, gy + diag), (gx + diag, gy - diag), 1
+                )
+                pygame.draw.circle(
+                    overlay,
+                    (255, 255, 255, a),
+                    (gx, gy),
+                    max(1, int(round(size * 0.45))),
+                )
 
         # 珠光颗粒：外圈柔光 + 主球体 + 偏心高光点
         glow = chem.lighten(base, 0.58)

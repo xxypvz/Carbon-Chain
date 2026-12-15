@@ -50,7 +50,17 @@ def test_data_tables() -> None:
         "NG",
         "Mn2O7",
         "CrO3",
+        "HE",
+        "CO2",
+        "BR2",
+        "FUEL",
+        "SO2",
+        "H2S",
+        "CO",
     }
+    for badge in ("HE", "CO2", "BR2", "FUEL", "SO2", "H2S", "CO"):
+        rgb = chem.HAZARD_COLORS[badge]
+        assert len(rgb) == 3 and all(0 <= c <= 255 for c in rgb)
 
 
 def test_mix_solution_color_pure_water() -> None:

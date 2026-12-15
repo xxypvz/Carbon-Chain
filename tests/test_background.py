@@ -7,7 +7,7 @@ import copy
 import pygame
 import pytest
 from src.modules import chemistry as chem
-from src.modules.background import Background
+from src.modules.background import VAPOR_MAX, Background, Vapor
 from src.modules.config_store import DEFAULT_PROFILE, DEFAULT_RECIPE, DEFAULT_SETTINGS
 
 
@@ -163,6 +163,30 @@ def test_render_draws_gradient_and_particles() -> None:
     assert plain != (0, 0, 0)
 
 
+def test_render_supersaturation_haze_and_crystal_glints() -> None:
+    profile = {
+        "background": {"recipe": dict(DEFAULT_RECIPE), "particles": 0, "stars": 0}
+    }
+    bg = make_background(profile)
+    bg.time = 1.7
+    clear = pygame.Surface((320, 200))
+    bg.render(clear, saturation=0.0)
+    cloudy = pygame.Surface((320, 200))
+    bg.render(cloudy, saturation=0.9)
+    assert pygame.image.tobytes(clear, "RGB") != pygame.image.tobytes(cloudy, "RGB")
+    # 饱和程度越深越浑浊，且与过饱和展示拉满（1.0）不同
+    full = pygame.Surface((320, 200))
+    bg.render(full, saturation=1.0)
+    assert pygame.image.tobytes(full, "RGB") != pygame.image.tobytes(cloudy, "RGB")
+    # 越界值与 None 被夹取为 0，不抛异常
+    clamped = pygame.Surface((320, 200))
+    bg.render(clamped, saturation=-2.0)
+    assert pygame.image.tobytes(clamped, "RGB") == pygame.image.tobytes(clear, "RGB")
+    bg.render(clamped, saturation=5.0)
+    bg.render(clamped, saturation=None)
+    assert pygame.image.tobytes(clamped, "RGB") == pygame.image.tobytes(clear, "RGB")
+
+
 def test_render_draws_twinkling_stars_and_sparkle_rays() -> None:
     from src.modules.background import Star
 
@@ -208,3 +232,138 @@ def test_background_does_not_mutate_profile() -> None:
     bg.set_particles(1)
     bg.set_stars(3)
     assert profile == snapshot
+
+
+def make_vapor(kind: str = "mist", **overrides) -> Vapor:
+    data = {
+        "kind": kind,
+        "x": 150.0,
+        "y": 100.0,
+        "vx": 0.0,
+        "vy": -10.0,
+        "radius": 20.0,
+        "age": 0.0,
+        "life": 5.0,
+        "alpha": 0.5,
+        "phase": 0.0,
+        "color": (230, 240, 255),
+    }
+    data.update(overrides)
+    return Vapor(**data)
+
+
+def test_vapors_start_empty_and_spawn_during_update() -> None:
+    bg = make_background(
+        {"background": {"recipe": dict(DEFAULT_RECIPE), "particles": 0}}
+    )
+    # 首帧无雾气（纯渲染保持确定性），只有 update 才会生成
+    assert bg.vapors == []
+    bg.update(0.0)
+    assert bg.vapors == []
+    # 初始累计 0.22 秒，update(1.0) 内按 0.22 秒间隔生成 5 个
+    bg.update(1.0)
+    assert len(bg.vapors) == 5
+    kinds = {v.kind for v in bg.vapors}
+    assert kinds <= {"mist", "bubble"} and kinds  # 至少一种
+    for v in bg.vapors:
+        assert v.age == 0.0  # 本次 update 补货时新生成
+        assert v.life >= 4.0
+        assert v.alpha > 0.0
+        assert len(v.color) == 3
+        assert -v.radius * 2 - 8 <= v.x <= bg.width + v.radius * 2 + 8
+    # 雾气缓慢上浮、气泡左右摇摆，两者都会在各自寿命内移动
+    before = [(v.x, v.y) for v in bg.vapors]
+    bg.update(0.5)
+    after = [(v.x, v.y) for v in bg.vapors[: len(before)]]
+    assert before != after
+    for (_, y0), (_, y1) in zip(before, after, strict=True):
+        assert y1 < y0
+    assert all(v.age == pytest.approx(0.5) for v in bg.vapors[: len(before)])
+
+
+def test_vapor_expires_after_life_and_wraps_horizontally() -> None:
+    bg = make_background(
+        {"background": {"recipe": dict(DEFAULT_RECIPE), "particles": 0}}
+    )
+    bg._vapor_spawn_acc = -1000.0  # 关闭自动生成，只观察手工放置的雾气
+    bg.vapors = [make_vapor(life=2.0)]
+    bg.update(0.5)
+    assert len(bg.vapors) == 1
+    assert bg.vapors[0].age == pytest.approx(0.5)
+    assert bg.vapors[0].y == pytest.approx(95.0)
+    bg.update(1.6)  # age 2.1 >= life 2.0 → 移除
+    assert bg.vapors == []
+
+    # 向左飘出边界后从右侧回绕
+    bg.vapors = [make_vapor(x=3.0, vx=-100.0, vy=0.0, radius=4.0, life=5.0)]
+    bg._vapor_spawn_acc = -1000.0
+    bg.update(0.2)
+    assert len(bg.vapors) == 1
+    assert bg.vapors[0].x == pytest.approx(float(bg.width) + 4.0 * 2.0 + 8.0)
+
+
+def test_vapors_never_exceed_max_count() -> None:
+    from src.modules.background import VAPOR_INTERVAL
+
+    bg = make_background(
+        {"background": {"recipe": dict(DEFAULT_RECIPE), "particles": 0}}
+    )
+    bg.vapors = [
+        make_vapor(
+            kind="bubble",
+            x=10.0 + i * 6.0,
+            y=120.0,
+            vy=-4.0,
+            radius=5.0,
+            life=999.0,
+            alpha=0.5,
+        )
+        for i in range(VAPOR_MAX)
+    ]
+    bg._vapor_spawn_acc = 0.0
+    # 7 秒内不断尝试补货（7 / 0.22 > VAPOR_MAX），但数量封顶
+    bg.update(7.0)
+    assert len(bg.vapors) == VAPOR_MAX
+    assert bg._vapor_spawn_acc == 0.0
+    assert 7.0 / VAPOR_INTERVAL > VAPOR_MAX
+
+
+def test_render_draws_vapors_over_background() -> None:
+    profile = {
+        "background": {"recipe": dict(DEFAULT_RECIPE), "particles": 0, "stars": 0}
+    }
+    plain = make_background(profile)
+    surface_plain = pygame.Surface((320, 200))
+    plain.render(surface_plain)
+
+    bg = make_background(profile)
+    bg.vapors = [
+        make_vapor(
+            kind="mist", x=160.0, y=100.0, radius=40.0, age=1.0, life=6.0, alpha=0.2
+        ),
+        make_vapor(
+            kind="bubble",
+            x=80.0,
+            y=60.0,
+            radius=8.0,
+            age=1.0,
+            life=6.0,
+            alpha=0.7,
+            color=(200, 230, 255),
+        ),
+    ]
+    surface = pygame.Surface((320, 200))
+    bg.render(surface)
+    assert pygame.image.tobytes(surface, "RGB") != pygame.image.tobytes(
+        surface_plain, "RGB"
+    )
+    # 雾气中心被提亮
+    assert surface.get_at((160, 100))[:3] != surface_plain.get_at((160, 100))[:3]
+    # 气泡高光点
+    assert surface.get_at((78, 58))[:3] != surface_plain.get_at((78, 58))[:3]
+
+    # 生命刚出生（fade_in）与将尽（fade_out）时几乎不可见，不会崩
+    bg.vapors = [make_vapor(age=0.01, life=6.0)]
+    bg.render(surface)
+    bg.vapors = [make_vapor(age=5.99, life=6.0)]
+    bg.render(surface)

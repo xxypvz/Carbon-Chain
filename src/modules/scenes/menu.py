@@ -3,16 +3,33 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import pygame
 
+from .. import chemistry as chem
 from .. import ui
-from ..sprites import draw_benzene, draw_bond, draw_sphere
+from ..sprites import (
+    draw_bond,
+    draw_group_branch,
+    draw_molecule_head,
+    draw_sphere,
+)
 from .base import Scene
 
 KEY_UP = (pygame.K_UP, pygame.K_w)
 KEY_DOWN = (pygame.K_DOWN, pygame.K_s)
 KEY_CONFIRM = (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE)
+
+PANEL_SIZE = (520, 404)
+PANEL_RADIUS = 28
+PANEL_GLOW_MARGIN = 22
+BUTTON_SIZE = (400, 52)
+BUTTON_GAP = 11
+BUTTON_Y_OFFSET = 74
+BUTTON_RADIUS = 16
+HERO_N = 9
+HERO_SPACING = 34.0
 
 
 class MenuScene(Scene):
@@ -23,13 +40,25 @@ class MenuScene(Scene):
         self.selected = 0
         self.time = 0.0
         self.buttons: list[ui.Button] = []
+        self.panel_rect = pygame.Rect(
+            (self.width - PANEL_SIZE[0]) // 2,
+            258,
+            PANEL_SIZE[0],
+            PANEL_SIZE[1],
+        )
+        self.pill_rect = pygame.Rect(0, 0, 400, 42)
+        self.pill_rect.midtop = (self.width // 2, self.panel_rect.y + 20)
+        self._title_cache: dict[tuple[str, int], tuple[Any, ...]] = {}
+        self._glass_cache: dict[str, Any] = {}
+        self._button_cache: dict[tuple[bool, bool], tuple[Any, ...]] = {}
+        self._footer: pygame.Surface | None = None
+        self._bubbles = self._build_bubbles()
         self._build_buttons()
 
     def _build_buttons(self) -> None:
-        width, height = 340, 54
+        width, height = BUTTON_SIZE
         x = (self.width - width) // 2
-        y0 = 328
-        gap = 12
+        y0 = self.panel_rect.y + BUTTON_Y_OFFSET
         specs = [
             ("menu.start", self._start, True),
             ("menu.mixing", self._mixing, False),
@@ -39,9 +68,9 @@ class MenuScene(Scene):
         ]
         self.buttons = []
         for index, (key, action, primary) in enumerate(specs):
-            rect = pygame.Rect(x, y0 + index * (height + gap), width, height)
+            rect = pygame.Rect(x, y0 + index * (height + BUTTON_GAP), width, height)
             self.buttons.append(
-                ui.Button(rect, text_key=key, action=action, primary=primary, size=23)
+                ui.Button(rect, text_key=key, action=action, primary=primary, size=22)
             )
 
     # ------------------------------------------------------------------ 行为
@@ -88,7 +117,7 @@ class MenuScene(Scene):
             elif event.key in KEY_CONFIRM:
                 self.buttons[self.selected].action()  # type: ignore[misc]
 
-    # ------------------------------------------------------------------ 绘制
+    # ------------------------------------------------------------------ 缓存图层
 
     def _button_label(self, index: int, button: ui.Button) -> str | None:
         tr = self.app.tr  # type: ignore[attr-defined]
@@ -98,6 +127,188 @@ class MenuScene(Scene):
             key = "menu.sound_off" if self.app.audio.muted else "menu.sound_on"  # type: ignore[attr-defined]
             return tr.t(key)
         return None
+
+    def _title_layers(self, text: str, size: int) -> tuple[Any, ...]:
+        key = (text, size)
+        cached = self._title_cache.get(key)
+        if cached is not None:
+            return cached
+        font = ui.get_font(size, True)
+        white = font.render(text, True, (255, 255, 255))
+        w, h = white.size
+        pad = 28
+        glow = pygame.Surface((w + pad * 2, h + pad * 2), pygame.SRCALPHA)
+        glow.blit(font.render(text, True, (126, 160, 255)), (pad, pad))
+        small = pygame.transform.smoothscale(
+            glow, (max(1, glow.get_width() // 5), max(1, glow.get_height() // 5))
+        )
+        glow = pygame.transform.smoothscale(small, (w + pad * 2, h + pad * 2))
+        # 标题渐变：冷白 → 淡紫 → 冰蓝
+        grad = pygame.Surface((w, h), pygame.SRCALPHA)
+        top = (255, 253, 247)
+        mid = (238, 233, 255)
+        bottom = (182, 214, 255)
+        for y in range(h):
+            f = y / max(1, h - 1)
+            if f < 0.5:
+                color = chem.lerp_color(top, mid, f / 0.5)
+            else:
+                color = chem.lerp_color(mid, bottom, (f - 0.5) / 0.5)
+            pygame.draw.line(grad, (*color, 255), (0, y), (w, y))
+        grad.blit(white, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+        shadow_img = font.render(text, True, (4, 8, 22))
+        shadow_img.set_alpha(150)
+        shadow = pygame.Surface((w, h), pygame.SRCALPHA)
+        shadow.blit(shadow_img, (0, 0))
+        cached = (glow, grad, shadow)
+        self._title_cache[key] = cached
+        return cached
+
+    def _glass_panel(self) -> tuple[pygame.Surface, pygame.Surface]:
+        cached = self._glass_cache.get("panel")
+        if cached is not None:
+            return cached
+        w, h = PANEL_SIZE
+        margin = PANEL_GLOW_MARGIN
+        glow = pygame.Surface((w + margin * 2, h + margin * 2), pygame.SRCALPHA)
+        for expand, alpha in ((16, 12), (10, 18), (5, 26)):
+            ring = pygame.Rect(
+                margin - expand,
+                margin - expand,
+                w + expand * 2,
+                h + expand * 2,
+            )
+            pygame.draw.rect(
+                glow,
+                (112, 146, 255, alpha),
+                ring,
+                width=5,
+                border_radius=PANEL_RADIUS + expand,
+            )
+        grad = pygame.Surface((w, h), pygame.SRCALPHA)
+        top = (28, 42, 82)
+        bottom = (10, 16, 38)
+        for y in range(h):
+            f = y / max(1, h - 1)
+            color = chem.lerp_color(top, bottom, f)
+            alpha = int(round(186 + 14 * f))
+            pygame.draw.line(grad, (*color, alpha), (0, y), (w, y))
+        mask = pygame.Surface((w, h), pygame.SRCALPHA)
+        pygame.draw.rect(
+            mask, (255, 255, 255, 255), mask.get_rect(), border_radius=PANEL_RADIUS
+        )
+        grad.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+        body = pygame.Surface((w, h), pygame.SRCALPHA)
+        body.blit(grad, (0, 0))
+        deco = pygame.Surface((w, h), pygame.SRCALPHA)
+        pygame.draw.rect(
+            deco,
+            (160, 194, 255, 120),
+            deco.get_rect(),
+            width=2,
+            border_radius=PANEL_RADIUS,
+        )
+        pygame.draw.rect(
+            deco,
+            (230, 240, 255, 42),
+            deco.get_rect().inflate(-10, -10),
+            width=1,
+            border_radius=PANEL_RADIUS - 5,
+        )
+        pygame.draw.rect(
+            deco, (255, 255, 255, 12), pygame.Rect(30, 12, w - 60, 46), border_radius=22
+        )
+        body.blit(deco, (0, 0))
+        cached = (glow, body)
+        self._glass_cache["panel"] = cached
+        return cached
+
+    def _button_surface(
+        self, primary: bool, active: bool
+    ) -> tuple[pygame.Surface, pygame.Surface | None]:
+        key = (primary, active)
+        cached = self._button_cache.get(key)
+        if cached is not None:
+            return cached
+        w, h = BUTTON_SIZE
+        if primary:
+            top = (98, 180, 248) if active else (70, 150, 226)
+            bottom = (42, 114, 194) if active else (28, 86, 160)
+            border = (184, 228, 255, 240) if active else (132, 192, 246, 205)
+            border_w = 2
+            alpha_top, alpha_bottom = 238, 244
+        else:
+            top = (34, 54, 92) if active else (20, 32, 58)
+            bottom = (16, 26, 50) if active else (12, 20, 40)
+            border = (168, 208, 255, 224) if active else (92, 124, 176, 172)
+            border_w = 2 if active else 1
+            alpha_top, alpha_bottom = (224, 228) if active else (190, 196)
+        grad = pygame.Surface((w, h), pygame.SRCALPHA)
+        for y in range(h):
+            f = y / max(1, h - 1)
+            color = chem.lerp_color(top, bottom, f)
+            alpha = int(round(alpha_top + (alpha_bottom - alpha_top) * f))
+            pygame.draw.line(grad, (*color, alpha), (0, y), (w, y))
+        mask = pygame.Surface((w, h), pygame.SRCALPHA)
+        pygame.draw.rect(
+            mask, (255, 255, 255, 255), mask.get_rect(), border_radius=BUTTON_RADIUS
+        )
+        grad.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+        body = pygame.Surface((w, h), pygame.SRCALPHA)
+        body.blit(grad, (0, 0))
+        deco = pygame.Surface((w, h), pygame.SRCALPHA)
+        sheen = pygame.Rect(10, 3, w - 20, h // 2 - 2)
+        pygame.draw.rect(
+            deco,
+            (255, 255, 255, 26 if active else 14),
+            sheen,
+            border_radius=BUTTON_RADIUS - 4,
+        )
+        pygame.draw.rect(
+            deco, border, deco.get_rect(), width=border_w, border_radius=BUTTON_RADIUS
+        )
+        if active and not primary:
+            pygame.draw.rect(
+                deco,
+                (255, 214, 96, 235),
+                pygame.Rect(12, 14, 4, h - 28),
+                border_radius=2,
+            )
+        body.blit(deco, (0, 0))
+        glow: pygame.Surface | None = None
+        if primary:
+            margin = 14
+            glow = pygame.Surface((w + margin * 2, h + margin * 2), pygame.SRCALPHA)
+            for expand, alpha in ((8, 30 if active else 14), (4, 46 if active else 22)):
+                ring = pygame.Rect(
+                    margin - expand,
+                    margin - expand,
+                    w + expand * 2,
+                    h + expand * 2,
+                )
+                pygame.draw.rect(
+                    glow,
+                    (120, 196, 255, alpha),
+                    ring,
+                    width=5,
+                    border_radius=BUTTON_RADIUS + expand,
+                )
+        cached = (body, glow)
+        self._button_cache[key] = cached
+        return cached
+
+    def _footer_shade(self) -> pygame.Surface:
+        if self._footer is None:
+            h = 116
+            surf = pygame.Surface((self.width, h), pygame.SRCALPHA)
+            for y in range(h):
+                f = min(1.0, y / 40.0)
+                alpha = int(round(120 * f))
+                pygame.draw.line(surf, (6, 10, 26, alpha), (0, y), (self.width, y))
+            self._footer = surf
+        return self._footer
+
+    # ------------------------------------------------------------------ 装饰
 
     @staticmethod
     def _draw_sparkle(
@@ -120,114 +331,408 @@ class MenuScene(Scene):
         pygame.draw.line(layer, dim, (c - d, c + d), (c + d, c - d), 1)
         surface.blit(layer, (int(pos[0]) - c, int(pos[1]) - c))
 
-    def _draw_decor(self, surface: pygame.Surface) -> None:
-        t = self.time
-        # 左侧苯环
-        draw_benzene(
-            surface, (150, 216), 52, (132, 178, 224), width=3, fill=(16, 28, 46)
+    @staticmethod
+    def _make_bubble(radius: int, color: tuple[int, int, int]) -> pygame.Surface:
+        size = radius * 2 + 6
+        surf = pygame.Surface((size, size), pygame.SRCALPHA)
+        c = size // 2
+        pygame.draw.circle(surf, (*color, 34), (c, c), radius)
+        pygame.draw.circle(surf, (*chem.lighten(color, 0.35), 150), (c, c), radius, 2)
+        hi_r = max(1, int(round(radius * 0.24)))
+        pygame.draw.circle(
+            surf, (255, 255, 255, 170), (c - radius // 3, c - radius // 3), hi_r
         )
-        ui.draw_text(surface, "C₆H₆", 16, (160, 190, 220), (150, 286), anchor="center")
-        # 右侧苯环
-        draw_benzene(
-            surface,
-            (self.width - 150, 216),
-            42,
-            (146, 194, 166),
-            width=3,
-            fill=(16, 34, 30),
+        pygame.draw.circle(
+            surf,
+            (*chem.lighten(color, 0.55), 90),
+            (c + radius // 3, c + radius // 3),
+            max(1, hi_r // 2),
         )
-        ui.draw_text(
-            surface, "Ph", 16, (164, 208, 182), (self.width - 150, 278), anchor="center"
-        )
-        # 连接两侧的球棍碳链（折线 + 带标签的取代基球）
-        start_x, end_x, base_y = 238, self.width - 226, 214
-        segments = 8
-        points = []
-        for i in range(segments + 1):
-            px = start_x + (end_x - start_x) * i / segments
-            py = base_y + (13 if i % 2 else -13) + math.sin(t * 1.5 + i * 0.75) * 3.0
-            points.append((px, py))
-        bond_color = (108, 142, 188)
-        for a, b in zip(points, points[1:], strict=False):
-            draw_bond(surface, a, b, bond_color, width=5)
-        groups = [
-            ("OH", (214, 98, 86)),
-            ("CH₃", (96, 106, 124)),
-            ("NH₂", (86, 132, 226)),
-            ("COOH", (196, 84, 76)),
-            ("Cat", (228, 162, 74)),
-            ("T−", (104, 150, 214)),
-            ("Cl", (98, 178, 124)),
+        return surf
+
+    def _build_bubbles(self) -> list[tuple[int, int, float, float, pygame.Surface]]:
+        specs = [
+            (74, 472, 11, (120, 190, 250), 16, 0.2),
+            (252, 548, 8, (235, 160, 220), 12, 1.3),
+            (96, 618, 15, (140, 220, 190), 18, 2.4),
+            (288, 398, 7, (255, 205, 120), 10, 3.1),
+            (1204, 482, 12, (170, 150, 250), 16, 0.9),
+            (1008, 572, 9, (120, 210, 240), 12, 2.0),
+            (1216, 626, 7, (230, 130, 140), 10, 3.6),
+            (996, 418, 14, (150, 230, 210), 17, 1.7),
         ]
-        for i, (label, color) in enumerate(groups):
-            px, py = points[i + 1]
-            bob = math.sin(t * 2.0 + i * 0.9) * 1.5
-            center = (int(round(px)), int(round(py + bob)))
-            draw_sphere(surface, center, 15, color)
+        return [
+            (x, y, drift, phase, self._make_bubble(radius, color))
+            for x, y, radius, color, drift, phase in specs
+        ]
+
+    def _draw_ring(
+        self,
+        surface: pygame.Surface,
+        center: tuple[int, int],
+        radius: float,
+        colors: tuple[tuple[int, int, int], tuple[int, int, int]],
+        phase: float,
+    ) -> None:
+        cx, cy = center
+        ang = self.time * 0.35 + phase
+        bond_col = chem.lerp_color(colors[0], (232, 240, 252), 0.25)
+        outer = [
+            (
+                cx + math.cos(ang + k * math.pi / 3) * radius,
+                cy + math.sin(ang + k * math.pi / 3) * radius,
+            )
+            for k in range(6)
+        ]
+        inner = [
+            (
+                cx + math.cos(ang + k * math.pi / 3) * radius * 0.74,
+                cy + math.sin(ang + k * math.pi / 3) * radius * 0.74,
+            )
+            for k in range(6)
+        ]
+        for k in range(6):
+            draw_bond(
+                surface,
+                outer[k],
+                outer[(k + 1) % 6],
+                bond_col,
+                width=max(4, int(radius * 0.13)),
+            )
+        for k in (0, 2, 4):
+            draw_bond(
+                surface,
+                inner[k],
+                inner[(k + 1) % 6],
+                chem.darken(bond_col, 0.3),
+                width=max(2, int(radius * 0.065)),
+            )
+        for k in range(6):
+            draw_sphere(
+                surface,
+                (int(round(outer[k][0])), int(round(outer[k][1]))),
+                radius * 0.24,
+                colors[k % 2],
+            )
+
+    def _draw_hero_chain(self, surface: pygame.Surface) -> None:
+        t = self.time
+        profile = self.app.profile  # type: ignore[attr-defined]
+        skin_id = str(profile.get("skin", "cu_aqua"))
+        skin = (
+            chem.SKIN_BY_ID.get(skin_id)
+            or chem.SKIN_BY_ID.get("cu_aqua")
+            or chem.SKINS[0]
+        )
+        skin_color: tuple[int, int, int] = tuple(skin["color"])  # type: ignore[assignment]
+        n = HERO_N
+        spacing = HERO_SPACING
+        head_x = self.width // 2 + 136 + math.sin(t * 0.85) * 20.0
+        head_y = 212.0 + math.sin(t * 1.7) * 4.0
+        pts: list[tuple[float, float]] = [(head_x, head_y)]
+        for k in range(1, n):
+            wave = math.sin(t * 1.8 - k * 0.58) * (2.0 + min(k, 6) * 1.45)
+            pts.append((head_x - k * spacing, head_y + wave))
+        radii = [spacing * 0.43 * (1.0 - 0.24 * (k / (n - 1))) for k in range(n)]
+        head_size = 50
+
+        # 投影层（局部小画布，先画后贴）
+        layer_x, layer_y, layer_w, layer_h = 450, 164, 400, 94
+        shadow = pygame.Surface((layer_w, layer_h), pygame.SRCALPHA)
+        for k in range(1, n):
+            r = radii[k]
+            sx = pts[k][0] - layer_x
+            sy = pts[k][1] + 4.5 - layer_y
+            for wf, hf, alpha in ((1.02, 1.16, 26), (0.80, 0.90, 44)):
+                w = r * 2.0 * wf
+                h = r * hf
+                pygame.draw.ellipse(
+                    shadow,
+                    (6, 10, 24, alpha),
+                    pygame.Rect(
+                        int(round(sx - w / 2)),
+                        int(round(sy - h / 2)),
+                        int(round(w)),
+                        int(round(h)),
+                    ),
+                )
+        hsx = head_x - layer_x
+        hsy = head_y + 6.0 - layer_y
+        for scale, alpha in ((1.08, 24), (0.80, 44)):
+            w = head_size * 1.08 * scale
+            h = head_size * 0.56 * scale
+            pygame.draw.ellipse(
+                shadow,
+                (6, 10, 24, alpha),
+                pygame.Rect(
+                    int(round(hsx - w / 2)),
+                    int(round(hsy - h / 2)),
+                    int(round(w)),
+                    int(round(h)),
+                ),
+            )
+        surface.blit(shadow, (layer_x, layer_y))
+
+        # 球棍键（含头-颈）
+        for k in range(n - 2, -1, -1):
+            ratio = k / max(1, n - 1)
+            bond_color = chem.lerp_color(skin_color, (232, 240, 252), 0.45)
+            bond_color = chem.lerp_color(
+                bond_color, chem.darken(bond_color, 0.52), 0.38 * ratio
+            )
+            width = max(6, int(round(spacing * (0.34 - 0.10 * ratio))))
+            draw_bond(surface, pts[k], pts[k + 1], bond_color, width=width)
+
+        # 身体原子球（由尾至颈）
+        for k in range(n - 1, 0, -1):
+            ratio = k / (n - 1)
+            atom_col = chem.lerp_color(skin_color, (232, 240, 252), 0.06 + 0.20 * ratio)
+            draw_sphere(
+                surface,
+                (int(round(pts[k][0])), int(round(pts[k][1]))),
+                radii[k],
+                atom_col,
+            )
+
+        groups = self.app.settings.get("groups", {})  # type: ignore[attr-defined]
+        ch3 = groups.get("CH3", {})
+        if ch3:
+            k = 4
+            cx_i, cy_i = int(round(pts[k][0])), int(round(pts[k][1]))
+            gcolor = tuple(ch3.get("color", (96, 106, 124)))
+            pygame.draw.circle(
+                surface, gcolor, (cx_i, cy_i), int(round(radii[k])) + 1, 2
+            )
             ui.draw_text(
                 surface,
-                label,
+                "CH₃",
                 9,
                 (246, 250, 255),
-                center,
+                (cx_i, cy_i),
                 anchor="center",
                 bold=True,
                 shadow=False,
             )
 
+        # 侧链球簇：OH 朝上、C₆H₅ 朝下
+        group_r = 6.5
+        for k, gid in ((2, "OH"), (5, "C6H5")):
+            gdef = groups.get(gid)
+            if not gdef:
+                continue
+            gcolor = tuple(gdef.get("color", (150, 160, 180)))
+            ahead = pts[k - 1]
+            behind = pts[k + 1]
+            tx, ty = ahead[0] - behind[0], ahead[1] - behind[1]
+            tlen = math.hypot(tx, ty) or 1.0
+            tx, ty = tx / tlen, ty / tlen
+            perp_x, perp_y = -ty, tx
+            side_sign = 1 if k % 2 else -1
+            offset = radii[k] + group_r * 0.6
+            gx = pts[k][0] + perp_x * side_sign * offset
+            gy = pts[k][1] + perp_y * side_sign * offset
+            draw_bond(surface, pts[k], (gx, gy), chem.darken(gcolor, 0.52), width=4)
+            draw_group_branch(
+                surface,
+                (gx, gy),
+                (perp_x * side_sign, perp_y * side_sign),
+                group_r,
+                gid,
+                gcolor,
+                crowded=False,
+                pulse=0.0,
+            )
+
+        draw_molecule_head(
+            surface,
+            (head_x, head_y),
+            head_size,
+            skin_id,
+            skin_color,
+            direction=(1, 0),
+            time=t,
+        )
+
+    def _draw_decor(self, surface: pygame.Surface) -> None:
+        t = self.time
+        for base_x, base_y, drift, phase, sprite in self._bubbles:
+            bx = base_x + math.sin(t * 0.5 + phase) * 6.0
+            by = base_y + math.sin(t * 0.45 + phase * 1.7) * drift
+            rect = sprite.get_rect(center=(int(round(bx)), int(round(by))))
+            surface.blit(sprite, rect)
+        self._draw_ring(
+            surface, (150, 244), 46, ((120, 170, 235), (168, 150, 250)), 0.0
+        )
+        ui.draw_text(
+            surface,
+            "C₆H₆",
+            15,
+            (162, 192, 228),
+            (150, 324),
+            anchor="center",
+            shadow=False,
+        )
+        right_x = self.width - 150
+        self._draw_ring(
+            surface, (right_x, 244), 42, ((176, 142, 248), (120, 205, 200)), 0.5
+        )
+        ui.draw_text(
+            surface,
+            "C₆H₆",
+            15,
+            (162, 192, 228),
+            (right_x, 318),
+            anchor="center",
+            shadow=False,
+        )
+        self._draw_hero_chain(surface)
+
+    def _draw_title(
+        self,
+        surface: pygame.Surface,
+        text: str,
+        size: int,
+        center: tuple[int, int],
+    ) -> pygame.Rect:
+        glow, grad, shadow = self._title_layers(text, size)
+        rect = grad.get_rect(center=center)
+        surface.blit(shadow, rect.move(0, 5))
+        glow.set_alpha(int(150 + 45 * (0.5 + 0.5 * math.sin(self.time * 1.8))))
+        surface.blit(
+            glow,
+            (
+                center[0] - glow.get_width() // 2,
+                center[1] - glow.get_height() // 2,
+            ),
+        )
+        surface.blit(grad, rect)
+        return rect
+
+    def _draw_button(
+        self,
+        surface: pygame.Surface,
+        index: int,
+        button: ui.Button,
+        label: str,
+    ) -> None:
+        active = button.hovered or index == self.selected
+        body, glow = self._button_surface(button.primary, active)
+        rect = button.rect
+        if glow is not None:
+            pulse = 0.5 + 0.5 * math.sin(self.time * 2.2)
+            glow.set_alpha(int(170 + 85 * pulse))
+            surface.blit(glow, (rect.x - 14, rect.y - 14))
+        surface.blit(body, rect.topleft)
+        cy = rect.centery
+        if button.primary:
+            tw = ui.text_width(label, button.size, bold=True)
+            total = 16 + 12 + tw
+            sx = rect.centerx - total // 2
+            pygame.draw.polygon(
+                surface,
+                (255, 234, 168),
+                [(sx, cy - 8), (sx, cy + 8), (sx + 15, cy)],
+            )
+            ui.draw_text(
+                surface,
+                label,
+                button.size,
+                (248, 252, 255),
+                (sx + 28, cy),
+                anchor="midleft",
+                bold=True,
+            )
+        else:
+            color = (246, 250, 255) if active else (214, 226, 244)
+            ui.draw_text(
+                surface,
+                label,
+                button.size,
+                color,
+                (rect.centerx, cy),
+                anchor="center",
+                bold=active,
+            )
+
+    # ------------------------------------------------------------------ 渲染主入口
+
     def render(self, surface: pygame.Surface) -> None:
         tr = self.app.tr  # type: ignore[attr-defined]
         # 标题
         title_text = tr.t("app.title")
-        ui.draw_text(
-            surface,
-            title_text,
-            92,
-            (244, 248, 252),
-            (self.width // 2, 98),
-            anchor="center",
-            bold=True,
-        )
-        title_half = ui.text_width(title_text, 92, bold=True) // 2
+        title_rect = self._draw_title(surface, title_text, 92, (self.width // 2, 86))
         pulse = 0.5 + 0.5 * math.sin(self.time * 2.4)
         self._draw_sparkle(
             surface,
-            (self.width // 2 - title_half - 34, 74),
+            (title_rect.left - 34, title_rect.centery - 14),
             9 + int(3 * pulse),
             (255, 226, 140),
             int(90 + 120 * pulse),
         )
         self._draw_sparkle(
             surface,
-            (self.width // 2 + title_half + 30, 112),
+            (title_rect.right + 30, title_rect.centery + 14),
             7 + int(2 * (1 - pulse)),
             (188, 224, 255),
             int(80 + 110 * (1 - pulse)),
         )
-        ui.draw_text(
+        # 副标题与两侧装饰细线
+        subtitle = tr.t("app.subtitle")
+        sub_y = 162
+        sub_rect = ui.draw_text(
             surface,
-            tr.t("app.subtitle"),
-            20,
-            ui.TEXT_DIM,
-            (self.width // 2, 164),
+            subtitle,
+            19,
+            (206, 220, 238),
+            (self.width // 2, sub_y),
             anchor="center",
         )
+        line_col = (104, 136, 196)
+        for sign in (-1, 1):
+            x0 = self.width // 2 + sign * (sub_rect.width // 2 + 22)
+            x1 = x0 + sign * 84
+            pygame.draw.line(surface, line_col, (x0, sub_y), (x1, sub_y), 2)
+            pygame.draw.circle(surface, (168, 196, 244), (x0, sub_y), 3)
+        # 装饰：气泡、3D 球棍苯环、主视觉碳链
         self._draw_decor(surface)
-        # 最高分胶囊
-        pill = pygame.Rect(self.width // 2 - 150, 270, 300, 44)
+        # 玻璃面板
+        glow, body = self._glass_panel()
+        panel = self.panel_rect
+        surface.blit(glow, (panel.x - PANEL_GLOW_MARGIN, panel.y - PANEL_GLOW_MARGIN))
+        surface.blit(body, panel.topleft)
+        # 最高分徽章
+        pill = self.pill_rect
         ui.draw_panel(
             surface,
             pill,
-            fill=(18, 30, 48),
-            border=(210, 170, 80),
-            radius=22,
-            alpha=220,
+            fill=(10, 18, 36),
+            border=(224, 184, 92),
+            radius=21,
+            alpha=205,
             border_width=2,
         )
+        dx, dy = pill.x + 28, pill.centery
+        pygame.draw.polygon(
+            surface,
+            (255, 214, 96),
+            [(dx, dy - 7), (dx + 6, dy), (dx, dy + 7), (dx - 6, dy)],
+        )
+        highscores = self.app.highscores  # type: ignore[attr-defined]
+        pill_text = tr.t(
+            "menu.highscore",
+            goal=highscores.get("goal", 0),
+            endless=highscores.get("endless", 0),
+        )
+        font_size = 20
+        while (
+            font_size > 12
+            and ui.get_font(font_size, True).size(pill_text)[0] > pill.w - 66
+        ):
+            font_size -= 1
         ui.draw_text(
             surface,
-            tr.t("menu.highscore", score=self.app.highscore),  # type: ignore[attr-defined]
-            21,
+            pill_text,
+            font_size,
             ui.TEXT_ACCENT,
             pill.center,
             anchor="center",
@@ -236,13 +741,16 @@ class MenuScene(Scene):
         # 按钮
         for index, button in enumerate(self.buttons):
             label = self._button_label(index, button)
-            button.draw(surface, tr, label=label, highlight=index == self.selected)
-        # 底部说明
+            if label is None:
+                label = button.label(tr)
+            self._draw_button(surface, index, button, label)
+        # 底部标语与操作提示
+        surface.blit(self._footer_shade(), (0, self.height - 116))
         ui.draw_text(
             surface,
             tr.t("menu.tagline"),
-            18,
-            (206, 220, 236),
+            19,
+            (226, 236, 250),
             (self.width // 2, 706),
             anchor="center",
         )
@@ -250,7 +758,7 @@ class MenuScene(Scene):
             surface,
             tr.t("menu.hint"),
             15,
-            ui.TEXT_DIM,
-            (self.width // 2, 748),
+            (176, 198, 224),
+            (self.width // 2, 746),
             anchor="center",
         )
