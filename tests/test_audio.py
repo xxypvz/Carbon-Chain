@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pygame
 import pytest
-from src.modules.audio import SOUND_FILES, AudioManager
+from src.modules.audio import MUSIC_FILES, SOUND_FILES, AudioManager
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -59,3 +59,125 @@ def test_audio_manager_silent_when_mixer_unavailable(
     assert manager.toggle_muted() is True
     manager.set_volume(0.3)
     assert manager.volume == 0.3
+    # 混音器不可用时音乐相关接口同样静默降级
+    manager.play_music("menu")
+    assert manager.music_track == "menu"
+    assert manager._music_playing is False
+    manager.set_music_duck(0.55)
+    manager.set_music_volume(0.2)
+    assert manager.toggle_music_on() is False
+    assert manager.toggle_music_on() is True
+    manager.stop_music()
+    assert manager.music_track is None
+
+
+# ------------------------------------------------------------------ 背景音乐
+
+
+def test_all_configured_music_exists_in_assets() -> None:
+    music_dir = Path(__file__).resolve().parents[1] / "assets" / "music"
+    assert set(MUSIC_FILES) == {"menu", "calm", "intense"}
+    for filename in MUSIC_FILES.values():
+        path = music_dir / filename
+        assert path.is_file(), filename
+        assert path.stat().st_size > 1024, filename
+    assert (music_dir / "CREDITS.md").is_file()
+
+
+def test_music_defaults_and_track_switching() -> None:
+    manager = AudioManager()
+    try:
+        assert manager.music_volume == pytest.approx(0.35)
+        assert manager.music_on is True
+        assert manager.music_track is None
+        assert manager._music_playing is False
+        # 未知曲目忽略
+        manager.play_music("unknown")
+        assert manager.music_track is None
+        # 首次播放
+        manager.play_music("menu")
+        assert manager.music_track == "menu"
+        assert manager._music_playing is True
+        assert manager.music_duck == pytest.approx(1.0)
+        # 同一曲目不重启
+        manager._music_playing = False
+        manager.play_music("menu")
+        assert manager._music_playing is True
+        manager._music_playing = False
+        manager.music_on = False
+        manager.play_music("menu")
+        assert manager._music_playing is False
+        manager.music_on = True
+        # 换曲
+        manager.play_music("calm")
+        assert manager.music_track == "calm"
+        assert manager._music_playing is True
+        manager.play_music("intense")
+        assert manager.music_track == "intense"
+        assert manager._music_playing is True
+    finally:
+        manager.stop_music()
+    assert manager.music_track is None
+    assert manager._music_playing is False
+
+
+def test_music_toggle_restores_and_ducking_does_not_affect_sfx() -> None:
+    manager = AudioManager(volume=0.5, music_volume=0.4)
+    try:
+        manager.play_music("menu")
+        assert manager.music_track == "menu" and manager._music_playing is True
+        assert manager.toggle_music_on() is False
+        assert manager.music_track == "menu"
+        assert manager._music_playing is False
+        # 关闭期间切换场景只记录目标曲目
+        manager.play_music("calm")
+        assert manager.music_track == "calm"
+        assert manager._music_playing is False
+        # 重新开启恢复当前曲目
+        assert manager.toggle_music_on() is True
+        assert manager._music_playing is True
+        # 正常减小音量/压低系数不报错，且不影响音效音量
+        manager.set_music_volume(0.8)
+        assert manager.music_volume == pytest.approx(0.8)
+        manager.set_music_volume(5.0)
+        assert manager.music_volume == 1.0
+        manager.set_music_volume(-1.0)
+        assert manager.music_volume == 0.0
+        manager.set_music_duck(0.55)
+        assert manager.music_duck == pytest.approx(0.55)
+        manager.set_music_duck(2.0)
+        assert manager.music_duck == 1.0
+        manager.set_music_volume(0.4)
+        assert manager.volume == pytest.approx(0.5)
+        # 静音会压低音乐，取消静音后恢复
+        manager.set_muted(True)
+        manager.set_muted(False)
+        assert manager.music_on is True and manager._music_playing is True
+        # 重复设置同一开关状态保持幂等
+        manager.set_music_on(True)
+        assert manager._music_playing is True
+        manager.set_music_on(False)
+        manager.set_music_on(False)
+        assert manager.music_on is False
+    finally:
+        manager.stop_music()
+
+
+def test_audio_manager_degrades_when_music_dir_missing(tmp_path: Path) -> None:
+    manager = AudioManager(volume=0.6, music_dir=tmp_path / "missing")
+    try:
+        assert manager.available is True
+        manager.play_music("menu")
+        assert manager.music_track == "menu"
+        assert manager._music_playing is False
+        manager.play_music("calm")
+        assert manager.music_track == "calm"
+        assert manager._music_playing is False
+        manager.set_music_on(False)
+        manager.set_music_on(True)
+        assert manager._music_playing is False
+        manager.set_music_duck(0.55)
+        manager.stop_music()
+        assert manager.music_track is None
+    finally:
+        manager.stop_music()

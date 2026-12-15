@@ -22,14 +22,14 @@ class ResultScene(Scene):
         self.time = 0.0
         cx = self.width // 2
         self.btn_restart = ui.Button(
-            (cx - 210, 540, 200, 50),
+            (cx - 210, 674, 200, 46),
             text_key="result.restart",
             action=self._restart,
             primary=True,
             size=20,
         )
         self.btn_menu = ui.Button(
-            (cx + 10, 540, 200, 50),
+            (cx + 10, 674, 200, 46),
             text_key="result.menu",
             action=self._menu,
             size=20,
@@ -90,7 +90,7 @@ class ResultScene(Scene):
         dim.fill((4, 8, 14, 120))
         surface.blit(dim, (0, 0))
 
-        panel = pygame.Rect(cx - 280, 150, 560, 470)
+        panel = pygame.Rect(cx - 280, 130, 560, 526)
         ui.draw_panel(
             surface,
             panel,
@@ -105,7 +105,7 @@ class ResultScene(Scene):
             tr.t("result.title"),
             38,
             (244, 248, 252),
-            (cx, 196),
+            (cx, 174),
             anchor="center",
             bold=True,
         )
@@ -113,13 +113,13 @@ class ResultScene(Scene):
         # 结算徽章：无尽挑战 / 已达标 / 再接再厉
         font = ui.get_font(20, True)
         badge_w = font.size(tr.t(badge_key))[0] + 46
-        badge_rect = pygame.Rect(cx - badge_w // 2, 232, badge_w, 38)
+        badge_rect = pygame.Rect(cx - badge_w // 2, 208, badge_w, 36)
         ui.draw_panel(
             surface,
             badge_rect,
             fill=badge_fill,
             border=badge_color,
-            radius=19,
+            radius=18,
             alpha=238,
             border_width=2,
         )
@@ -137,14 +137,14 @@ class ResultScene(Scene):
         # 得分
         score = int(summary.get("score", 0))
         ui.draw_text(
-            surface, tr.t("result.score"), 18, ui.TEXT_DIM, (cx, 300), anchor="center"
+            surface, tr.t("result.score"), 18, ui.TEXT_DIM, (cx, 268), anchor="center"
         )
         score_rect = ui.draw_text(
             surface,
             str(score),
-            64,
+            60,
             ui.TEXT_ACCENT,
-            (cx, 350),
+            (cx, 314),
             anchor="center",
             bold=True,
         )
@@ -154,34 +154,39 @@ class ResultScene(Scene):
             ui.draw_text(
                 surface,
                 tr.t("result.new_record"),
-                22,
+                21,
                 record_color,
-                (score_rect.right + 18, 340),
+                (score_rect.right + 16, 306),
                 anchor="midleft",
                 bold=True,
             )
 
-        # 最高分 / 最终长度
+        # 最高分 / 最终长度 / 最终等阶 / 学分
         best = int(summary.get("best", 0))
         length = int(summary.get("length", 0))
-        ui.draw_text(
-            surface,
+        level = int(summary.get("level", 0))
+        credits = int(summary.get("credits", 0))
+        info_y = 374
+        rows: list[str] = [
             f"{tr.t('result.best')}  {best}",
-            21,
-            ui.TEXT_LIGHT,
-            (cx, 420),
-            anchor="center",
-            bold=True,
-        )
-        ui.draw_text(
-            surface,
             f"{tr.t('result.length')}  {length}",
-            21,
-            ui.TEXT_LIGHT,
-            (cx, 452),
-            anchor="center",
-            bold=True,
-        )
+        ]
+        if level > 0:
+            level_title = tr.t(f"level.lv{min(5, level)}")
+            rows.append(f"{tr.t('result.level')}  Lv.{level} {level_title}")
+        if "credits" in summary:
+            rows.append(f"{tr.t('result.credits')}  {credits}")
+        for row in rows:
+            ui.draw_text(
+                surface,
+                row,
+                20,
+                ui.TEXT_LIGHT,
+                (cx, info_y),
+                anchor="center",
+                bold=True,
+            )
+            info_y += 28
 
         # 结束原因
         reason = summary.get("reason")
@@ -194,11 +199,46 @@ class ResultScene(Scene):
         ui.draw_text(
             surface,
             tr.t("result.reason", reason=reason_text),
-            18,
+            17,
             (206, 220, 236),
-            (cx, 492),
+            (cx, info_y + 6),
             anchor="center",
         )
+
+        # 新解锁成就
+        unlocked_ids = list(summary.get("achievements") or [])
+        if unlocked_ids:
+            ach_y = info_y + 38
+            ui.draw_text(
+                surface,
+                tr.t("result.achievements"),
+                16,
+                ui.TEXT_ACCENT,
+                (cx, ach_y),
+                anchor="center",
+                bold=True,
+            )
+            shown = unlocked_ids[:3]
+            for idx, aid in enumerate(shown):
+                ui.draw_text(
+                    surface,
+                    f"+ {tr.t(f'ach.{aid}.title')}",
+                    16,
+                    (255, 232, 150),
+                    (cx, ach_y + 24 + idx * 22),
+                    anchor="center",
+                    shadow=False,
+                )
+            if len(unlocked_ids) > len(shown):
+                ui.draw_text(
+                    surface,
+                    f"+{len(unlocked_ids) - len(shown)} …",
+                    14,
+                    (206, 220, 236),
+                    (cx, ach_y + 24 + len(shown) * 22),
+                    anchor="center",
+                    shadow=False,
+                )
 
         self.btn_restart.draw(surface, tr)
         self.btn_menu.draw(surface, tr)

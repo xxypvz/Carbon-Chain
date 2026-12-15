@@ -9,6 +9,7 @@ import random
 from typing import Any
 
 import pytest
+from src.modules import achievements, quiz
 from src.modules.chemistry import OPPONENT_ION_ORDER, OPPONENT_IONS
 from src.modules.config_store import CUSTOM_DEFAULTS, DEFAULT_SETTINGS
 from src.modules.core.game_model import (
@@ -25,10 +26,12 @@ from src.modules.core.game_model import (
     FireZone,
     GameModel,
     GasCloud,
+    GateWall,
     HazardItem,
     Impurity,
     LiquidPool,
     NodeState,
+    Obstacle,
     OpponentSnake,
     PendingBurst,
     SaltCrystal,
@@ -65,6 +68,8 @@ def bare_settings() -> dict[str, Any]:
     settings["opponent"]["count"] = 0
     settings["hazards"]["initial"] = 0
     settings["hazards"]["max_active"] = 0
+    # 第五批：沙盒默认关闭三态介质（无固相障碍/答题墙/微粒/迷雾，速度倍率 1.0）
+    settings["medium"]["enabled"] = False
     return settings
 
 
@@ -1139,13 +1144,19 @@ def test_removed_opponent_respawns_after_delay() -> None:
 # ------------------------------------------------------------------ 扩展官能团
 
 
-def test_group_table_has_twenty_groups() -> None:
+def test_group_table_has_twenty_four_groups() -> None:
     groups = DEFAULT_SETTINGS["groups"]
-    assert len(groups) == 22
+    assert len(groups) == 24
     assert set(DEFAULT_SETTINGS["spawn"]["food_weights"]) == set(groups)
     for key, data in groups.items():
-        assert data["attach"] in ("main", "side", "effect"), key
+        assert data["attach"] in ("main", "side", "effect", "inert"), key
         assert isinstance(data["label"], str) and data["label"]
+    # 惰性气体：无毒性/温度/压强增益，不参与组合与方程式
+    for inert_id in ("N2", "AR"):
+        assert groups[inert_id]["attach"] == "inert"
+        assert groups[inert_id]["effect"] == "inert"
+        assert groups[inert_id]["score"] == 1 and groups[inert_id]["grow"] == 1
+        assert float(groups[inert_id].get("temp", 0.0)) == 0.0
     # 延迟引信基团：过氧化物（O-O）与叠氮基（N3）
     assert groups["PEROX"]["effect"] == "peroxide"
     assert groups["AZIDO"]["effect"] == "azide"
@@ -1914,7 +1925,7 @@ def make_opponent() -> OpponentSnake:
 def test_difficulty_normal_preset_matches_legacy_defaults() -> None:
     model = GameModel(copy.deepcopy(DEFAULT_SETTINGS), rng=random.Random(5))
     assert model.difficulty == "normal"
-    assert model.current_speed == pytest.approx(6.0)
+    assert model.current_speed == pytest.approx(6.0 * 0.9)  # 固相期 ×0.9
     cfg = model.cfg
     assert cfg["opponent"]["count"] == 3
     assert cfg["opponent"]["move_interval"] == pytest.approx(0.19)
@@ -1949,7 +1960,7 @@ def test_difficulty_easy_preset_applies() -> None:
     settings = copy.deepcopy(DEFAULT_SETTINGS)
     model = GameModel(settings, rng=random.Random(11), difficulty="easy")
     assert model.difficulty == "easy"
-    assert model.current_speed == pytest.approx(5.2)
+    assert model.current_speed == pytest.approx(5.2 * 0.9)
     cfg = model.cfg
     assert cfg["opponent"]["count"] == 2
     assert cfg["opponent"]["move_interval"] == pytest.approx(0.26)
@@ -1974,16 +1985,16 @@ def test_difficulty_easy_preset_applies() -> None:
     assert settings["hazards"]["max_active"] == 2
     # 每吃 6 个提速 1，上限 12
     model.eaten_count = 6
-    assert model.current_speed == pytest.approx(6.2)
+    assert model.current_speed == pytest.approx(6.2 * 0.9)
     model.eaten_count = 600
-    assert model.current_speed == pytest.approx(12.0)
+    assert model.current_speed == pytest.approx(12.0 * 0.9)
 
 
 def test_difficulty_hard_preset_applies() -> None:
     settings = copy.deepcopy(DEFAULT_SETTINGS)
     model = GameModel(settings, rng=random.Random(13), difficulty="hard")
     assert model.difficulty == "hard"
-    assert model.current_speed == pytest.approx(7.0)
+    assert model.current_speed == pytest.approx(7.0 * 0.9)
     cfg = model.cfg
     assert cfg["opponent"]["count"] == 4
     assert cfg["opponent"]["move_interval"] == pytest.approx(0.14)
@@ -2006,9 +2017,9 @@ def test_difficulty_hard_preset_applies() -> None:
     assert len(model.opponents) == 4
     # 每吃 4 个提速 1，上限 15
     model.eaten_count = 4
-    assert model.current_speed == pytest.approx(8.0)
+    assert model.current_speed == pytest.approx(8.0 * 0.9)
     model.eaten_count = 400
-    assert model.current_speed == pytest.approx(15.0)
+    assert model.current_speed == pytest.approx(15.0 * 0.9)
 
 
 def test_invalid_or_missing_difficulty_falls_back_to_normal() -> None:
@@ -2569,7 +2580,7 @@ def test_difficulty_custom_overrides_applied() -> None:
     assert model.difficulty == "custom"
     assert model.custom == custom
     cfg = model.cfg
-    assert model.current_speed == pytest.approx(8.0)
+    assert model.current_speed == pytest.approx(8.0 * 0.9)
     assert cfg["gameplay"]["max_speed"] >= 8.0
     assert cfg["gameplay"]["blast_scale"] == pytest.approx(1.5)
     assert model.blast_scale == pytest.approx(1.5)
@@ -2601,7 +2612,7 @@ def test_difficulty_custom_defaults_and_clamping() -> None:
     assert model.difficulty == "custom"
     assert model.custom == CUSTOM_DEFAULTS
     cfg = model.cfg
-    assert model.current_speed == pytest.approx(6.0)
+    assert model.current_speed == pytest.approx(6.0 * 0.9)
     assert cfg["opponent"]["count"] == 3
     assert cfg["opponent"]["move_interval"] == pytest.approx(0.19)
     assert cfg["opponent"]["ai_level"] == 1
@@ -2632,7 +2643,7 @@ def test_difficulty_custom_defaults_and_clamping() -> None:
         custom={"player_speed": 12.0},
     )
     assert easy.custom is None
-    assert easy.current_speed == pytest.approx(5.2)
+    assert easy.current_speed == pytest.approx(5.2 * 0.9)
 
 
 def test_custom_blast_scale_scales_explosions_fire_and_zones() -> None:
@@ -3998,3 +4009,2083 @@ def test_custom_blast_scale_scales_new_phase_and_fuse_radii() -> None:
     model.fuse_timer = 0.0
     model._update_fuse(0.1)
     assert model.explosions[-1].radius == pytest.approx(1.2)
+
+
+# ================================================================== 第四批机制
+
+
+class _SoftRng(FixedRng):
+    """uniform 固定中点、random 固定返回值，用于验证 Lv4 一级截断软化概率。"""
+
+    def __init__(self, random_value: float) -> None:
+        super().__init__(0.5, seed=5)
+        self._random_value = random_value
+
+    def random(self) -> float:
+        return self._random_value
+
+
+class _ZeroRng(FixedRng):
+    """random 恒为 0，用于强制命中无尽活性离子概率分支。"""
+
+    def random(self) -> float:
+        return 0.0
+
+
+def test_endless_stage_progression_and_speed() -> None:
+    model = make_model(mode="endless")
+    assert model.endless_stage == 1
+    assert model.active_ratio == 0.0
+    assert model._stage_speed_mult() == pytest.approx(1.0)
+    base_speed = model.current_speed
+
+    # 低于 25 分不升阶
+    model.score = 24
+    model.pop_events()
+    model._update_stage()
+    assert model.endless_stage == 1
+    assert event_kinds(model) == []
+
+    # 25 分升入第 2 阶：活性比例 0.15、速度 ×1.06
+    model.score = 25
+    model._update_stage()
+    assert model.endless_stage == 2
+    assert model.stats["endless_max_stage"] == 2
+    assert model.active_ratio == pytest.approx(0.15)
+    assert model._stage_speed_mult() == pytest.approx(1.06)
+    assert model.current_speed == pytest.approx(base_speed * 1.06)
+    evs = model.pop_events()
+    stage_ev = [e for e in evs if e["kind"] == "stage_up"]
+    assert len(stage_ev) == 1
+    assert stage_ev[0]["stage"] == 2
+    assert stage_ev[0]["speed_mult"] == pytest.approx(1.06)
+    assert stage_ev[0]["active_ratio"] == pytest.approx(0.15)
+
+    # 重复推进停留在当前阶（不重复发事件）
+    model._update_stage()
+    assert event_kinds(model) == []
+
+    # 高分直接升到第 6 阶上限
+    model.score = 10_000
+    model._update_stage()
+    assert model.endless_stage == 6
+    assert model.stats["endless_max_stage"] == 6
+    assert model.active_ratio == pytest.approx(0.75)
+    assert model._stage_speed_mult() == pytest.approx(1.3)
+    assert model.current_speed == pytest.approx(base_speed * 1.3)
+    assert [e["stage"] for e in model.pop_events()] == [6]
+
+    # 活性比例上限 0.85
+    capped = bare_settings()
+    capped["endless"]["active_ratio_base"] = 0.5
+    model_cap = make_model(capped, mode="endless")
+    model_cap.endless_stage = 3
+    assert model_cap.active_ratio == pytest.approx(0.85)
+
+    # 达标模式不升阶、无活性离子、无阶数加速，弱键保留旧规则
+    goal = make_model(bare_settings(), mode="goal")
+    goal.pop_events()
+    goal.score = 100
+    goal._update_stage()
+    assert goal.endless_stage == 1
+    assert goal.active_ratio == 0.0
+    assert goal._stage_speed_mult() == pytest.approx(1.0)
+    assert goal._weak_bond_keep() == 1
+    assert event_kinds(goal) == []
+
+
+def test_endless_weak_bond_keep_and_active_ion_injection() -> None:
+    model = make_model(rng=FixedRng(seed=11), mode="endless")
+    assert model._weak_bond_keep() == 2
+    ions = model._make_ions(12)
+    assert len(ions) == 12
+    strong = [i for i in range(1, 12) if model._is_strong_ion(ions[i])]
+    assert len(strong) == 2
+    assert not any(OPPONENT_IONS[ion].get("active") for ion in ions)
+
+    # 第 4 阶：弱键保留 1 个，活性比例 0.45 → round(11×0.45)=5 个活性离子
+    model.endless_stage = 4
+    assert model._weak_bond_keep() == 1
+    assert model.active_ratio == pytest.approx(0.45)
+    ions4 = model._make_ions(12)
+    assert sum(1 for ion in ions4[1:] if model._is_strong_ion(ion)) == 1
+    active4 = [ion for ion in ions4 if OPPONENT_IONS[ion].get("active")]
+    assert len(active4) == 5
+    pool = set(model._active_pool())
+    assert pool == {
+        "act_MnO4",
+        "act_Cr2O7",
+        "ClO",
+        "S2O8",
+        "act_Na",
+        "act_K",
+        "Mg",
+        "S2",
+        "SO3",
+    }
+    assert set(active4) <= pool
+
+    # 第 6 阶：弱键保留 0 个，活性比例 0.75 → round(11×0.75)=8 个活性离子
+    model.endless_stage = 6
+    assert model._weak_bond_keep() == 0
+    assert model.active_ratio == pytest.approx(0.75)
+    ions6 = model._make_ions(12)
+    assert not any(model._is_strong_ion(ion) for ion in ions6[1:])
+    assert sum(1 for ion in ions6 if OPPONENT_IONS[ion].get("active")) == 8
+
+    # _new_ion 在 random() < ratio 时取活性池
+    model.rng = _ZeroRng(seed=3)
+    assert model._new_ion() in pool
+    assert model._random_active_ion() in pool
+
+    # 升阶时同步调整场上对手蛇：削减强离子并补足活性离子
+    model2 = make_model(rng=FixedRng(seed=21), mode="endless")
+    opponent = OpponentSnake(
+        cells=[(20 + i, 10) for i in range(8)],
+        ions=["MnO4", "Cr2O7", "MnO4", "Cl", "Cl", "Cl", "Cl", "Cl"],
+        direction=DIR_RIGHT,
+    )
+    model2.opponents.append(opponent)
+    model2.score = 75
+    model2._update_stage()
+    assert model2.endless_stage == 4
+    assert sum(1 for ion in opponent.ions[1:] if model2._is_strong_ion(ion)) == 1
+    active = [ion for ion in opponent.ions[1:] if OPPONENT_IONS[ion].get("active")]
+    assert len(active) == round(7 * 0.45)
+
+
+def test_redox_backlash_damages_tail_toxicity_temp_and_can_kill() -> None:
+    model = make_model()
+    set_snake(model, horizontal_coords(24, 5, 10))
+    model.toxicity = 0.0
+    model.temp = 20.0
+    model.pop_events()
+    model._redox_backlash("act_MnO4", 25, 5)
+    # 达标模式按第 1 阶：掉尾 2，毒性 +10，升温 +4
+    assert model.length == 8
+    assert model.stats["redox_backlashes"] == 1
+    assert model.toxicity == pytest.approx(10.0)
+    assert model.temp == pytest.approx(24.0)
+    ev = [e for e in model.pop_events() if e["kind"] == "redox_backlash"][0]
+    assert ev["ion"] == "MnO₄⁻"
+    assert ev["role"] == "oxidizer"
+    assert ev["loss"] == 2
+    assert ev["toxicity"] == pytest.approx(10.0)
+    assert ev["stage"] == 1
+
+    # 无尽第 4 阶：掉尾 2+4//2=4，毒性 10+3=13，升温 +4
+    endless = make_model(mode="endless")
+    set_snake(endless, horizontal_coords(24, 5, 12))
+    endless.endless_stage = 4
+    endless.toxicity = 0.0
+    endless.temp = 20.0
+    endless.pop_events()
+    endless._redox_backlash("act_Cr2O7", 25, 5)
+    assert endless.length == 8
+    assert endless.toxicity == pytest.approx(13.0)
+    assert endless.temp == pytest.approx(24.0)
+    ev = [e for e in endless.pop_events() if e["kind"] == "redox_backlash"][0]
+    assert ev["ion"] == "Cr₂O₇²⁻"
+    assert ev["loss"] == 4
+    assert ev["toxicity"] == pytest.approx(13.0)
+    assert ev["stage"] == 4
+
+    # 易燃状态下被反噬引燃
+    burning = make_model()
+    set_snake(burning, horizontal_coords(24, 5, 10))
+    burning.flammable_timer = 3.0
+    burning.pop_events()
+    burning._redox_backlash("ClO", 25, 5)
+    assert burning.burning_timer > 0.0
+    assert burning.flammable_timer == 0.0
+    kinds = event_kinds(burning)
+    assert "redox_backlash" in kinds and "ignite" in kinds
+
+    # 长度不足：直接以 reason="redox" 判负，不再结算毒性
+    doomed = make_model()
+    lose_len = int(doomed.cfg["gameplay"]["lose_length"])
+    set_snake(doomed, horizontal_coords(24, 5, lose_len + 1))
+    doomed.toxicity = 0.0
+    doomed.pop_events()
+    doomed._redox_backlash("act_MnO4", 25, 5)
+    assert doomed.state == "game_over"
+    assert doomed.game_over_reason == "redox"
+    assert doomed.toxicity == 0.0
+    assert doomed.stats["redox_backlashes"] == 1
+    assert "game_over" in event_kinds(doomed)
+
+
+def test_redox_shield_rule_and_timer_expiry_refresh() -> None:
+    model = make_model()
+    assert model.redox_shield is None
+    assert model.redox_shield_active is False
+    assert model._redox_shield_swallows("oxidizer", 1) is False
+
+    model._grant_redox_shield("oxidizer", 6, "MnO₄⁻")
+    assert model.redox_shield == {
+        "role": "oxidizer",
+        "rank": 6,
+        "label": "MnO₄⁻",
+        "timer": 8.0,
+        "duration": 8.0,
+    }
+    assert model.redox_shield_active is True
+    assert model._redox_shield_swallows("oxidizer", 5) is True
+    assert model._redox_shield_swallows("oxidizer", 6) is False
+    assert model._redox_shield_swallows("oxidizer", 7) is False
+    assert model._redox_shield_swallows("reducer", 1) is False
+    assert model._redox_shield_swallows(None, 1) is False
+
+    # 计时递减；归零后清除并发出结束事件
+    model.pop_events()
+    model._update_timers(3.0)
+    assert model.redox_shield_active is True
+    assert model.redox_shield is not None
+    assert model.redox_shield["timer"] == pytest.approx(5.0)
+    model._update_timers(5.0)
+    assert model.redox_shield is None
+    assert model.redox_shield_active is False
+    evs = model.pop_events()
+    end = [e for e in evs if e["kind"] == "redox_shield_end"]
+    assert len(end) == 1
+    assert end[0]["role"] == "oxidizer" and end[0]["label"] == "MnO₄⁻"
+
+    # timer 为 0 的护盾不可吞噬
+    model._grant_redox_shield("oxidizer", 6, "MnO₄⁻")
+    assert model.redox_shield is not None
+    model.redox_shield["timer"] = 0.0
+    assert model.redox_shield_active is False
+    assert model._redox_shield_swallows("oxidizer", 5) is False
+
+    # 重新吃下强基团会刷新并替换护盾
+    model._grant_redox_shield("reducer", 5, "Na⁺")
+    model._update_timers(2.0)
+    assert model.redox_shield is not None
+    assert model.redox_shield["timer"] == pytest.approx(6.0)
+    model.pop_events()
+    model._grant_redox_shield("oxidizer", 5, "ClO⁻")
+    assert model.redox_shield["role"] == "oxidizer"
+    assert model.redox_shield["rank"] == 5
+    assert model.redox_shield["label"] == "ClO⁻"
+    assert model.redox_shield["timer"] == pytest.approx(8.0)
+    evs = model.pop_events()
+    start = [e for e in evs if e["kind"] == "redox_shield_start"]
+    assert len(start) == 1
+    assert start[0]["role"] == "oxidizer" and start[0]["rank"] == 5
+
+
+def test_opponent_collision_active_segment_backlash_or_swallow() -> None:
+    # 无护盾撞上活性节段 → 氧化还原反噬
+    model = make_model()
+    set_snake(model, horizontal_coords(24, 5, 10))
+    opponent = OpponentSnake(
+        cells=[(21 + i, 5) for i in range(6)],
+        ions=["Cl", "Cl", "Cl", "act_MnO4", "Cl", "Cl"],
+        direction=DIR_RIGHT,
+    )
+    model.opponents.append(opponent)
+    model.toxicity = 0.0
+    model.temp = 20.0
+    model.pop_events()
+    model._check_opponent_collision()
+    assert model.length == 8
+    assert model.stats["redox_backlashes"] == 1
+    assert model.stats["swallows"] == 0
+    assert model.toxicity == pytest.approx(10.0)
+    assert model.temp == pytest.approx(24.0)
+    assert "redox_backlash" in event_kinds(model)
+    assert model.opponents == [opponent]
+
+    # 氧化护盾（MnO₄⁻ rank 6）可吞噬同角色更低活性的 act_Cr2O7（rank 3）
+    shielded = make_model()
+    set_snake(shielded, horizontal_coords(24, 5, 10))
+    victim = OpponentSnake(
+        cells=[(21 + i, 5) for i in range(6)],
+        ions=["Cl", "Cl", "Cl", "act_Cr2O7", "Cl", "Cl"],
+        direction=DIR_RIGHT,
+    )
+    shielded.opponents.append(victim)
+    shielded._grant_redox_shield("oxidizer", 6, "MnO₄⁻")
+    shielded.pop_events()
+    shielded._check_opponent_collision()
+    assert shielded.length == 11
+    assert shielded.score == 2
+    assert shielded.stats["swallows"] == 1
+    assert shielded.stats["redox_backlashes"] == 0
+    assert shielded.toxicity == 0.0
+    assert victim.cells == [(21, 5), (22, 5), (23, 5), (25, 5), (26, 5)]
+    assert victim.ions == ["Cl", "Cl", "Cl", "Cl", "Cl"]
+    evs = shielded.pop_events()
+    swallow = [e for e in evs if e["kind"] == "swallow"]
+    assert len(swallow) == 1
+    assert swallow[0]["ion"] == "Cr₂O₇²⁻"
+    assert swallow[0]["ion_id"] == "act_Cr2O7"
+    assert swallow[0]["role"] == "oxidizer"
+    assert swallow[0]["rank"] == 3
+    assert swallow[0]["source"] == "opponent"
+    assert swallow[0]["grow"] == 1
+    assert "truncate" not in [e["kind"] for e in evs]
+
+    # 氧化护盾遇到活性还原离子（角色不同）→ 不吞噬，仍反噬
+    mismatch = make_model()
+    set_snake(mismatch, horizontal_coords(24, 5, 10))
+    reducer = OpponentSnake(
+        cells=[(21 + i, 5) for i in range(6)],
+        ions=["Cl", "Cl", "Cl", "act_Na", "Cl", "Cl"],
+        direction=DIR_RIGHT,
+    )
+    mismatch.opponents.append(reducer)
+    mismatch._grant_redox_shield("oxidizer", 9, "OX")
+    mismatch.pop_events()
+    mismatch._check_opponent_collision()
+    assert mismatch.length == 8
+    assert mismatch.stats["swallows"] == 0
+    assert mismatch.stats["redox_backlashes"] == 1
+    assert "redox_backlash" in event_kinds(mismatch)
+
+
+def test_field_strong_grants_shield_then_swallow_or_truncate() -> None:
+    model = make_model()
+    set_snake(model, horizontal_coords(24, 5, 10))
+    put_strong(model, "ClO", 25, 5)
+    model.pop_events()
+    model.step()
+    # 一级截断 + 授予氧化护盾（ClO⁻，rank 5）
+    assert model.length < 10
+    assert model.stats["strong_eaten"] == 1
+    assert model.redox_shield_active is True
+    assert model.redox_shield is not None
+    assert model.redox_shield["role"] == "oxidizer"
+    assert model.redox_shield["rank"] == 5
+    assert model.redox_shield["label"] == "ClO⁻"
+    assert model.redox_shield["timer"] == pytest.approx(8.0)
+    kinds = event_kinds(model)
+    assert "truncate" in kinds and "redox_shield_start" in kinds
+
+    # 同角色更低活性 Br（rank 2）被护盾吞噬：不截断反而增长加分
+    put_strong(model, "Br", 26, 5)
+    before_len = model.length
+    before_score = model.score
+    model.pop_events()
+    model.step()
+    assert model.length == before_len + 1
+    assert model.score == before_score + 2
+    assert model.stats["swallows"] == 1
+    assert model.strongs == []
+    evs = model.pop_events()
+    assert "truncate" not in [e["kind"] for e in evs]
+    swallow = [e for e in evs if e["kind"] == "swallow"][0]
+    assert swallow["ion"] == "Br"
+    assert swallow["ion_id"] == "Br"
+    assert swallow["source"] == "field"
+    assert swallow["grow"] == 1
+    # 吞噬不会刷新或改变护盾
+    assert model.redox_shield["rank"] == 5
+    assert model.redox_shield["timer"] == pytest.approx(8.0)
+
+    # 护盾位阶不足：遇到更强氧化剂 F（rank 7）→ 仍截断，但护盾刷新为 F
+    stronger = make_model()
+    set_snake(stronger, horizontal_coords(24, 5, 12))
+    stronger._grant_redox_shield("oxidizer", 5, "ClO⁻")
+    put_strong(stronger, "F", 25, 5)
+    stronger.pop_events()
+    stronger.step()
+    assert stronger.length < 12
+    assert stronger.stats["swallows"] == 0
+    assert stronger.redox_shield is not None
+    assert stronger.redox_shield["rank"] == 7
+    assert stronger.redox_shield["label"] == "F"
+    evs = stronger.pop_events()
+    kinds = [e["kind"] for e in evs]
+    assert "truncate" in kinds and "redox_shield_start" in kinds
+    start = [e for e in evs if e["kind"] == "redox_shield_start"][0]
+    assert start["rank"] == 7 and start["label"] == "F"
+
+
+def test_combo_records_equations_credits_and_stats() -> None:
+    state = achievements.new_state()
+    model = make_model(achievement_state=state)
+    set_snake(model, horizontal_coords(10, 5, 6))
+    model.pop_events()
+    # 时间窗触发：K + Cl → KCl
+    model.time = 1.0
+    model._try_combo("K", 5, 5)
+    assert event_kinds(model) == []
+    model.time = 1.5
+    model._try_combo("Cl", 6, 5)
+    evs = model.pop_events()
+    combo = [e for e in evs if e["kind"] == "combo"]
+    assert len(combo) == 1
+    assert combo[0]["id"] == "kcl" and combo[0]["via"] == "window"
+    assert "shield" in [e["kind"] for e in evs]
+    assert model.shield is True
+    assert model.score == 5
+    assert model.equation_counts == {"kcl": 1}
+    assert model.stats["equations"] == 1
+    assert model.stats["combos"] == 1
+    assert model.stats["combos_window"] == 1
+    assert model.credits == 1
+    assert state["codex"] == {"kcl": 1}
+
+    # 第二次窗口触发：Na + Cl → NaCl（已有护盾 → 额外护盾加成分数）
+    model.time = 2.0
+    model._try_combo("Na", 7, 5)
+    model.time = 2.4
+    model._try_combo("Cl", 8, 5)
+    assert model.equation_counts == {"kcl": 1, "nacl": 1}
+    assert model.stats["equations"] == 2
+    assert model.stats["combos_window"] == 2
+    assert model.credits == 2
+    assert state["codex"] == {"kcl": 1, "nacl": 1}
+    assert model.score == 10
+
+    # 链尾相邻触发：尾节带 K 与 Cl 标签
+    chained = make_model(achievement_state=state)
+    set_snake(chained, horizontal_coords(10, 5, 5), groups={3: "K", 4: "Cl"})
+    chained.pop_events()
+    chained._try_combo("Cl", 10, 5, grew=True, prev_tail=None)
+    evs = chained.pop_events()
+    combo = [e for e in evs if e["kind"] == "combo"]
+    assert len(combo) == 1
+    assert combo[0]["via"] == "chain" and combo[0]["id"] == "kcl"
+    assert chained.stats["combos_chain"] == 1
+    assert chained.stats["combos_window"] == 0
+    assert chained.equation_counts == {"kcl": 1}
+    assert chained.credits == 1
+    assert state["codex"]["kcl"] == 2
+
+    # 直接记录进阶/精准方程式：学分按品质、统计与冷却
+    other = make_model(achievement_state=state)
+    other.time = 10.0
+    eq_adv = other._eq_by_id["nacl2"]
+    assert other._record_equation("nacl2", eq_adv, "window") == 2
+    assert other.equation_counts["nacl2"] == 1
+    assert other.stats["equations_advanced"] == 1
+    assert other.stats["equations_precise"] == 0
+    assert other.stats["equations_assembly"] == 0
+    assert "nacl2" not in other._equation_cooldown
+    eq_precise = other._eq_by_id["sulfuric"]
+    assert other._record_equation("sulfuric", eq_precise, "assembly") == 3
+    assert other.stats["equations_precise"] == 1
+    assert other.stats["equations_advanced"] == 2
+    assert other.stats["equations_assembly"] == 1
+    assert other._equation_cooldown == {"sulfuric": pytest.approx(16.0)}
+    assert other.credits == 5
+    assert state["codex"]["nacl2"] == 1
+    assert state["codex"]["sulfuric"] == 1
+
+
+def test_free_equation_assembly_selection_consumption_and_cooldown() -> None:
+    state = achievements.new_state()
+    model = make_model(achievement_state=state)
+    set_snake(
+        model,
+        horizontal_coords(10, 5, 4),
+        groups={0: "SO3H", 1: "OH", 2: "CH3", 3: "COOH"},
+    )
+    put_food(model, "OH", 20, 10)
+    put_food(model, "C2H5", 22, 10)
+    model.temp = 25.0
+    model.pop_events()
+
+    # 同时满足 sulfuric（precise）与 esterify（advanced）：品质优先取 sulfuric
+    model._evaluate_assembly()
+    evs = model.pop_events()
+    assembly = [e for e in evs if e["kind"] == "assembly"]
+    assert len(assembly) == 1
+    ev = assembly[0]
+    assert ev["id"] == "sulfuric"
+    assert ev["quality"] == "precise"
+    assert ev["text"] == "SO3H + OH → H2SO4"
+    assert ev["score"] == 9 and ev["credits"] == 3 and ev["consumed"] == 1
+    assert ev["via"] == "assembly"
+    # 只消耗场地 OH；蛇身粒子仅登记不消耗
+    assert [(f.type_id, f.x, f.y) for f in model.foods] == [("C2H5", 22, 10)]
+    assert [seg.group for seg in model.segments] == ["SO3H", "OH", "CH3", "COOH"]
+    assert model.length == 4
+    assert model.temp == pytest.approx(31.0)
+    assert model.score == 9
+    assert model.credits == 3
+    assert model.stats["equations"] == 1
+    assert model.stats["equations_precise"] == 1
+    assert model.stats["equations_advanced"] == 1
+    assert model.stats["equations_assembly"] == 1
+    assert model.equation_counts == {"sulfuric": 1}
+    assert state["codex"] == {"sulfuric": 1}
+    assert model._equation_cooldown["sulfuric"] == pytest.approx(6.0)
+
+    # 同一时刻再扫描：sulfuric 冷却中，取 esterify（消耗场地 C2H5）
+    model._evaluate_assembly()
+    evs = model.pop_events()
+    assembly = [e for e in evs if e["kind"] == "assembly"]
+    assert len(assembly) == 1
+    assert assembly[0]["id"] == "esterify"
+    assert assembly[0]["quality"] == "advanced"
+    assert assembly[0]["score"] == 8 and assembly[0]["credits"] == 2
+    assert assembly[0]["consumed"] == 1
+    assert model.foods == []
+    assert model.score == 17
+    assert model.credits == 5
+    assert model.temp == pytest.approx(33.0)
+    assert model.flammable_timer == pytest.approx(6.0)
+    assert model.stats["equations"] == 2
+    assert model.stats["equations_advanced"] == 2
+    assert model.stats["equations_assembly"] == 2
+    assert state["codex"] == {"sulfuric": 1, "esterify": 1}
+    assert model._equation_cooldown["esterify"] == pytest.approx(6.0)
+
+    # 两条都在冷却中：不再触发
+    model._evaluate_assembly()
+    assert model.pop_events() == []
+    assert model.credits == 5 and model.score == 17
+
+    # 冷却结束后 sulfuric 可再次组装（蛇身 OH / SO3H 仍在）
+    model.time = 6.1
+    model._evaluate_assembly()
+    evs = [e for e in model.pop_events() if e["kind"] == "assembly"]
+    assert len(evs) == 1 and evs[0]["id"] == "sulfuric"
+    assert evs[0]["consumed"] == 0
+    assert model.equation_counts == {"sulfuric": 2, "esterify": 1}
+    assert state["codex"] == {"sulfuric": 2, "esterify": 1}
+    assert model.credits == 8
+    assert model.score == 26
+    assert model.stats["equations"] == 3
+
+
+def test_carbon_chain_stability_and_tier_rewards() -> None:
+    # C2H5 + C2H5 = 稳定 C4：一次性奖励（分数/增长/学分）
+    model = make_model()
+    set_snake(model, horizontal_coords(24, 5, 6), groups={1: "C2H5", 2: "C2H5"})
+    model.pop_events()
+    model._evaluate_assembly()
+    assert model.stats["max_carbon_chain"] == 4
+    assert model.stats["max_chain_stability"] == pytest.approx(1.0)
+    assert model.length == 7
+    assert model.credits == 2
+    assert model.score == 6
+    assert model.shield is False
+    evs = [e for e in model.pop_events() if e["kind"] == "assembly_chain"]
+    assert len(evs) == 1
+    assert evs[0]["tier"] == 4 and evs[0]["carbons"] == 4
+    assert evs[0]["stability"] == pytest.approx(1.0)
+    assert evs[0]["score"] == 6 and evs[0]["grow"] == 1
+    assert evs[0]["credits"] == 2 and evs[0]["shield"] is False
+    # 同一碳链不会重复发奖
+    model._evaluate_assembly()
+    assert [e for e in model.pop_events() if e["kind"] == "assembly_chain"] == []
+    assert model.credits == 2 and model.length == 7
+
+    # 位阻相邻 + 不饱和 + 含氮：C8 碳链稳定度跌破阈值 → 不发奖
+    unstable = make_model()
+    set_snake(
+        unstable,
+        horizontal_coords(24, 5, 7),
+        groups={0: "IPR", 1: "TBU", 2: "C2H3", 3: "CN", 4: "C2H5", 5: "C3H7"},
+    )
+    runs = unstable._carbon_chain_runs()
+    assert len(runs) == 1
+    carbons, stability, run_len = runs[0]
+    expected = 1.0 - (0.10 + 0.10 + 0.15 + 0.06 + 0.05)
+    assert carbons == 8 and run_len == 6
+    assert stability == pytest.approx(expected)  # 0.54 < 0.60
+    unstable.pop_events()
+    unstable._evaluate_assembly()
+    assert unstable.stats["max_carbon_chain"] == 0
+    assert unstable.stats["max_chain_stability"] == pytest.approx(expected)
+    assert unstable.credits == 0 and unstable.score == 0
+    assert [e for e in unstable.pop_events() if e["kind"] == "assembly_chain"] == []
+
+    # 大碳链一次跨越 C4/C6/C8 三档
+    big = make_model()
+    set_snake(big, horizontal_coords(24, 5, 6), groups={1: "C6H5", 2: "C3H7"})
+    big.pop_events()
+    big._evaluate_assembly()
+    assert big.stats["max_carbon_chain"] == 9
+    evs = big.pop_events()
+    chains = [e for e in evs if e["kind"] == "assembly_chain"]
+    assert [e["tier"] for e in chains] == [4, 6, 8]
+    assert [e["grow"] for e in chains] == [1, 2, 2]
+    assert [e["credits"] for e in chains] == [2, 4, 6]
+    assert [e["shield"] for e in chains] == [False, True, True]
+    assert big.length == 11
+    assert big.credits == 12
+    assert big.score == 38
+    assert big.shield is True
+    assert [e["kind"] for e in evs].count("shield") == 1
+
+
+def test_level_progression_thresholds_and_buffs() -> None:
+    model = make_model()
+    base_window = float(model.cfg["reactions"]["window"])
+    assert model.level == 1 and model.stats["level"] == 1
+    assert model._combo_window() == pytest.approx(base_window)
+
+    # 长度达标但没有方程式：停在 Lv1
+    set_snake(model, horizontal_coords(30, 5, 8))
+    model._refresh_level()
+    assert model.level == 1
+
+    # Lv2：长度 >= 8 且 方程式 >= 1
+    model.stats["equations"] = 1
+    model.pop_events()
+    model._refresh_level()
+    assert model.level == 2 and model.stats["level"] == 2
+    assert model.pop_events() == [{"kind": "level_up", "level": 2, "x": 30, "y": 5}]
+    assert model.shield is False
+    assert model._combo_window() == pytest.approx(base_window * 1.2)
+    # 反应得分 ×1.1，其余得分不变
+    model.score = 0
+    assert model._add_score(10, reaction=True) == 11
+    assert model.score == 11
+    assert model._add_score(10) == 10
+    assert model.score == 21
+
+    # Lv3：长度 >= 12、方程式 >= 3 且进阶 >= 1；授予 1 层缓冲护盾
+    set_snake(model, horizontal_coords(30, 5, 12))
+    model.stats["equations"] = 3
+    model.stats["equations_advanced"] = 0
+    model._refresh_level()
+    assert model.level == 2
+    model.stats["equations_advanced"] = 1
+    model.pop_events()
+    model._refresh_level()
+    assert model.level == 3
+    assert model.shield is True
+    assert [e["kind"] for e in model.pop_events()] == ["level_up", "shield"]
+    # 毒性增长 ×0.7
+    model.toxicity = 0.0
+    model._change_toxicity(10.0)
+    assert model.toxicity == pytest.approx(7.0)
+
+    # Lv4：长度 >= 16、方程式 >= 5；爆炸升温 ×0.7（仅正升温）
+    set_snake(model, horizontal_coords(30, 5, 16))
+    model.stats["equations"] = 5
+    model._refresh_level()
+    assert model.level == 4
+    assert model._scaled_explosion_temp(10.0) == pytest.approx(7.0)
+    assert model._scaled_explosion_temp(-4.0) == pytest.approx(-4.0)
+    assert model._scaled_explosion_temp(0.0) == 0.0
+
+    # Lv5：长度 >= 20、方程式 >= 8、进阶 >= 2
+    set_snake(model, horizontal_coords(30, 5, 19))
+    model.stats["equations"] = 8
+    model.stats["equations_advanced"] = 2
+    model._refresh_level()
+    assert model.level == 4
+    set_snake(model, horizontal_coords(30, 5, 20))
+    model.pop_events()
+    model._refresh_level()
+    assert model.level == 5 and model.stats["level"] == 5
+    evs = model.pop_events()
+    assert evs == [{"kind": "level_up", "level": 5, "x": 30, "y": 5}]
+    # 总分 ×1.15（反应再叠 Lv2 ×1.1）
+    model.score = 0
+    assert model._add_score(10) == 12
+    assert model._add_score(10, reaction=True) == 13
+    assert model.score == 25
+    assert model._combo_window() == pytest.approx(base_window * 1.2)
+
+
+def test_lv4_tier1_soften_and_lv5_backlash_halving() -> None:
+    # Lv4：一级截断原本切 8 节，random()=0.1 < 0.35 → 软化为 1 节
+    softened = make_model(rng=_SoftRng(0.1))
+    softened.level = 4
+    set_snake(softened, horizontal_coords(30, 5, 20))
+    softened.shield = False
+    softened.pop_events()
+    softened._apply_tier(1)
+    assert softened.length == 19
+    trunc = [e for e in softened.pop_events() if e["kind"] == "truncate"][0]
+    assert trunc["tier"] == 1 and trunc["removed"] == 1
+    assert trunc.get("softened") is True
+
+    # random()=0.9 ≥ 0.35 → 不软化，照常切 8 节
+    hard = make_model(rng=_SoftRng(0.9))
+    hard.level = 4
+    set_snake(hard, horizontal_coords(30, 5, 20))
+    hard.shield = False
+    hard._apply_tier(1)
+    assert hard.length == 12
+    trunc = [e for e in hard.pop_events() if e["kind"] == "truncate"][0]
+    assert trunc["removed"] == 8 and "softened" not in trunc
+
+    # Lv3 及以下没有软化
+    lower = make_model(rng=_SoftRng(0.1))
+    lower.level = 3
+    set_snake(lower, horizontal_coords(30, 5, 20))
+    lower.shield = False
+    lower._apply_tier(1)
+    assert lower.length == 12
+    assert "softened" not in lower.pop_events()[0]
+
+    # Lv5：反噬伤害减半（掉尾 ceil(2×0.5)=1，毒性 10×0.5×0.7=3.5）
+    top = make_model()
+    top.level = 5
+    set_snake(top, horizontal_coords(30, 5, 10))
+    top.toxicity = 0.0
+    top.temp = 20.0
+    top.pop_events()
+    top._redox_backlash("act_MnO4", 31, 5)
+    assert top.length == 9
+    assert top.toxicity == pytest.approx(3.5)
+    assert top.temp == pytest.approx(24.0)
+    ev = [e for e in top.pop_events() if e["kind"] == "redox_backlash"][0]
+    assert ev["loss"] == 1
+    assert ev["toxicity"] == pytest.approx(3.5)
+
+    # 无尽高阶同样减半：第 4 阶基础掉尾 4 → ceil(4×0.5)=2
+    endless = make_model(mode="endless")
+    endless.level = 5
+    endless.endless_stage = 4
+    set_snake(endless, horizontal_coords(30, 5, 14))
+    endless.toxicity = 0.0
+    endless.pop_events()
+    endless._redox_backlash("act_MnO4", 31, 5)
+    assert endless.length == 12
+    ev = [e for e in endless.pop_events() if e["kind"] == "redox_backlash"][0]
+    assert ev["loss"] == 2
+    # 毒性 (10+3)×0.5×0.7 = 4.55
+    assert endless.toxicity == pytest.approx(4.55)
+    assert ev["toxicity"] == pytest.approx(4.55)
+
+
+def test_eat_inert_gas_dilutes_clouds_and_builds_inert_pressure() -> None:
+    model = make_model()
+    set_snake(model, horizontal_coords(10, 5, 6))
+    put_food(model, "N2", 11, 5)
+    model.clouds.append(GasCloud("cl2", 20.0, 8.0, 2.0, 4.0, 4.0))
+    model.clouds.append(GasCloud("inert", 25.0, 8.0, 2.4, 4.0, 4.0))
+    model.conc = 40.0
+    model.toxicity = 20.0
+    model.pressure = 10.0
+    model.catalyst_timer = 5.0
+    model.pop_events()
+    model.step()
+
+    assert model.length == 7
+    assert model.score == 1  # 催化倍率对惰性气体不生效
+    assert model.catalyst_timer == pytest.approx(5.0)
+    assert model.stats["food_eaten"] == 1
+    assert model.stats["inert_eaten"] == 1
+    assert len(model.recent_eaten) == 0  # 惰性气体不参与组合反应
+    assert model.conc == pytest.approx(32.0)
+    assert model.toxicity == pytest.approx(16.0)
+    assert model.pressure == pytest.approx(15.0)
+    assert model.inert_pressure == pytest.approx(5.0)
+    assert model.partial_pressure == pytest.approx(10.0)
+
+    # 非惰性云半径 ×0.75、时长 ×0.75；原惰性云不动，并新增一朵惰性云
+    cl2 = [c for c in model.clouds if c.kind == "cl2"][0]
+    assert cl2.radius == pytest.approx(1.5)
+    assert cl2.ttl == pytest.approx(3.0)
+    inert_clouds = [c for c in model.clouds if c.kind == "inert"]
+    assert len(inert_clouds) == 2
+    new_cloud = [c for c in inert_clouds if (c.x, c.y) == (11.0, 5.0)][0]
+    assert new_cloud.radius == pytest.approx(2.4)
+    assert new_cloud.ttl == pytest.approx(4.0)
+    assert new_cloud.total == pytest.approx(4.0)
+    untouched = [c for c in inert_clouds if (c.x, c.y) == (25.0, 8.0)][0]
+    assert untouched.radius == pytest.approx(2.4)
+
+    evs = model.pop_events()
+    eat_ev = [e for e in evs if e["kind"] == "eat"][0]
+    assert eat_ev["group"] == "N2" and eat_ev["score"] == 1 and eat_ev["mult"] == 1
+    inert_ev = [e for e in evs if e["kind"] == "inert"][0]
+    assert inert_ev["gas"] == "N2"
+    assert inert_ev["x"] == 11 and inert_ev["y"] == 5
+    assert inert_ev["diluted"] == 1
+    assert inert_ev["toxicity"] == pytest.approx(16.0)
+    assert inert_ev["pressure"] == pytest.approx(15.0)
+    assert inert_ev["inert_pressure"] == pytest.approx(5.0)
+    assert "catalyst" not in [e["kind"] for e in evs]
+
+    # 气云半径缩到下限 0.6 后不再缩小
+    bounded = make_model()
+    set_snake(bounded, horizontal_coords(10, 5, 6))
+    bounded.clouds.append(GasCloud("cl2", 20.0, 8.0, 0.7, 4.0, 4.0))
+    bounded._apply_inert_dilution(11, 5)
+    assert bounded.clouds[0].radius == pytest.approx(0.6)
+    assert bounded.clouds[0].ttl == pytest.approx(3.0)
+
+    # 氩气 Ar 同样走惰性逻辑
+    arg = make_model()
+    set_snake(arg, horizontal_coords(10, 5, 6))
+    put_food(arg, "AR", 11, 5)
+    arg.step()
+    assert arg.stats["inert_eaten"] == 1
+    assert arg.score == 1
+    assert any(c.kind == "inert" for c in arg.clouds)
+    assert any(e["kind"] == "inert" and e["gas"] == "AR" for e in arg.pop_events())
+
+
+def test_inert_cloud_blocks_ignite_extinguishes_and_dampens_toxicity() -> None:
+    model = make_model()
+    set_snake(model, horizontal_coords(10, 5, 6))
+    model.clouds.append(GasCloud("inert", 10.0, 5.0, 2.4, 4.0, 4.0))
+    model.flammable_timer = 3.0
+    model.pop_events()
+    # 惰性云内无法被引燃
+    model._ignite_player("fire")
+    assert model.burning_timer == 0.0
+    assert model.flammable_timer == pytest.approx(3.0)
+    assert "ignite" not in event_kinds(model)
+
+    # 燃烧中进入惰性云：立即熄灭
+    model.burning_timer = 2.0
+    model.burning_tick = 0.5
+    model._update_status(0.05)
+    assert model.burning_timer == 0.0
+    assert model.burning_tick == 0.0
+    evs = model.pop_events()
+    assert any(e["kind"] == "extinguish" and e["reason"] == "inert" for e in evs)
+
+    # 惰性云内毒性增长 ×0.5
+    model.toxicity = 0.0
+    model._change_toxicity(10.0)
+    assert model.toxicity == pytest.approx(5.0)
+    plain = make_model()
+    set_snake(plain, horizontal_coords(10, 5, 6))
+    plain._change_toxicity(10.0)
+    assert plain.toxicity == pytest.approx(10.0)
+
+    # 离开惰性云后可正常被引燃
+    model.clouds.clear()
+    model.flammable_timer = 3.0
+    model.pop_events()
+    model._ignite_player("fire")
+    assert model.burning_timer > 0.0
+    assert model.flammable_timer == 0.0
+    assert "ignite" in event_kinds(model)
+
+
+def test_inert_cloud_shrinks_blast_radius() -> None:
+    # 无惰性云：半径 2.0 覆盖蛇头（距离 1.8）→ 判负
+    plain = make_model()
+    set_snake(plain, horizontal_coords(10, 5, 6))
+    plain.pop_events()
+    plain._blast(11.8, 5.0, 2.0, source="test", tier=1)
+    assert plain.state == "game_over"
+    assert plain.game_over_reason == "explosion"
+    ev = [e for e in plain.pop_events() if e["kind"] == "explode"][0]
+    assert ev["radius"] == pytest.approx(2.0)
+
+    # 有惰性云：半径 ×0.8 = 1.6，蛇头刚好脱离爆炸范围 → 存活
+    model = make_model()
+    set_snake(model, horizontal_coords(10, 5, 6))
+    model.clouds.append(GasCloud("inert", 10.0, 5.0, 2.4, 4.0, 4.0))
+    model.pop_events()
+    model._blast(11.8, 5.0, 2.0, source="test", tier=1)
+    assert model.state == "running"
+    assert model.length == 6
+    ev = [e for e in model.pop_events() if e["kind"] == "explode"][0]
+    assert ev["radius"] == pytest.approx(1.6)
+
+    # 随身引信爆炸同样 ×0.8
+    model.fuse_kind = "peroxide"
+    model.fuse_timer = 0.01
+    model.pop_events()
+    model._detonate_charge()
+    ev = [e for e in model.pop_events() if e["kind"] == "explode"][0]
+    assert ev["source"] == "peroxide"
+    base_radius = float(model.cfg["delayed"]["peroxide"]["radius"])
+    assert ev["radius"] == pytest.approx(base_radius * model.blast_scale * 0.8)
+
+
+def test_inert_pressure_decay_and_partial_pressure_stress() -> None:
+    model = make_model()
+    set_snake(model, horizontal_coords(10, 5, 6))
+    base_speed = model.current_speed
+    model.pressure = 80.0
+    model.inert_pressure = 40.0
+    assert model.partial_pressure == pytest.approx(40.0)
+    assert model.current_speed == pytest.approx(base_speed)
+    # 惰性分压压低有效分压：低于减速阈值不减速，高于阈值才减速
+    model.inert_pressure = 10.0
+    assert model.partial_pressure == pytest.approx(70.0)
+    assert model.current_speed == pytest.approx(
+        base_speed * float(model.cfg["pressure"]["slow_factor"])
+    )
+
+    # 惰性分压按 2/s 衰减，最低为 0
+    model.pop_events()
+    model._update_timers(1.5)
+    assert model.inert_pressure == pytest.approx(7.0)
+    model._update_timers(10.0)
+    assert model.inert_pressure == 0.0
+    assert model.partial_pressure == pytest.approx(80.0)
+
+    # 分压达到上限才触发压力掉尾；惰性分压可抵消
+    stress = make_model()
+    set_snake(stress, horizontal_coords(10, 5, 6))
+    stress.temp = 80.0  # 高于舒适区：压力不衰减
+    stress.pressure = 100.0
+    stress.inert_pressure = 60.0
+    stress.pressure_drain_acc = 0.0
+    stress.pop_events()
+    stress._update_temperature(1.0)
+    assert stress.length == 6
+    assert "pressure_drain" not in event_kinds(stress)
+    stress.inert_pressure = 0.0
+    stress._update_temperature(1.0)
+    assert stress.length == 5
+    assert "pressure_drain" in event_kinds(stress)
+
+
+def test_model_achievement_events_and_run_stats() -> None:
+    state = achievements.new_state()
+    model = make_model(achievement_state=state)
+    set_snake(model, horizontal_coords(10, 5, 12))
+    model.score = 10
+    model.pop_events()
+    model._check_achievements()
+    assert set(state["unlocked"]) == {"score_10", "length_12"}
+    evs = [e for e in model.pop_events() if e["kind"] == "achievement"]
+    assert [e["id"] for e in evs] == ["score_10", "length_12"]
+    assert all(e["x"] == 10 and e["y"] == 5 for e in evs)
+
+    # 重复检查不重复发事件
+    model._check_achievements()
+    assert [e for e in model.pop_events() if e["kind"] == "achievement"] == []
+
+    # 新开一局：同一存档里已解锁的成就不再触发
+    second = make_model(achievement_state=state)
+    set_snake(second, horizontal_coords(10, 5, 12))
+    second.score = 10
+    second.pop_events()
+    second._check_achievements()
+    assert [e for e in second.pop_events() if e["kind"] == "achievement"] == []
+    # 新达成的成就仍会触发
+    second.score = 30
+    second._check_achievements()
+    evs = [e for e in second.pop_events() if e["kind"] == "achievement"]
+    assert [e["id"] for e in evs] == ["score_30"]
+    assert "score_30" in state["unlocked"]
+
+    # 未提供成就存档：不报错也不发事件
+    plain = make_model()
+    plain.score = 99
+    plain.pop_events()
+    plain._check_achievements()
+    assert plain.pop_events() == []
+
+    # run_stats 汇总键完整
+    model.credits = 4
+    model.stats["equations"] = 2
+    stats = model.run_stats()
+    for key in (
+        "score",
+        "length",
+        "max_length",
+        "mode",
+        "won",
+        "credits",
+        "survival_time",
+        "level",
+        "endless_max_stage",
+        "max_carbon_chain",
+        "equations",
+        "swallows",
+        "inert_eaten",
+        "redox_backlashes",
+    ):
+        assert key in stats, key
+    assert stats["score"] == 10
+    assert stats["length"] == 12
+    assert stats["max_length"] == 12
+    assert stats["mode"] == "goal"
+    assert stats["won"] is False
+    assert stats["credits"] == 4
+    assert stats["level"] == 1
+    assert stats["equations"] == 2
+
+
+# ------------------------------------------ 第五批：三态环境 / 微粒 / 答题墙 / 升级
+
+
+def medium_settings(**medium: Any) -> dict[str, Any]:
+    """启用三态介质的沙盒配置：默认不生成障碍/答题墙，便于手工摆放。"""
+    settings = bare_settings()
+    settings["medium"]["enabled"] = True
+    settings["medium"]["obstacle_count"] = 0
+    settings["medium"]["gate_count"] = 0
+    settings["medium"].update(medium)
+    return settings
+
+
+def make_question(answer: int = 1) -> quiz.Question:
+    return quiz.Question(
+        id="t_question",
+        is_equation=True,
+        text="A",
+        options=("B", "C", "D"),
+        answer=answer,
+    )
+
+
+def put_wall(
+    model: GameModel,
+    ends: list[tuple[int, int]],
+    gates: list[tuple[int, int]],
+    answer: int = 1,
+    penalty: str = "hazard",
+) -> GateWall:
+    """手工摆一面答题墙：两端同步登记为障碍，门格不进入障碍表。"""
+    for ex, ey in ends:
+        model.obstacles.append(Obstacle(ex, ey, 1))
+    wall = GateWall(
+        ends=list(ends),
+        gates=list(gates),
+        question=make_question(answer),
+        penalty=penalty,
+    )
+    model.gate_walls.append(wall)
+    return wall
+
+
+def put_opponent(
+    model: GameModel,
+    cells: list[tuple[int, int]],
+    ions: list[str],
+    direction: tuple[int, int] = DIR_RIGHT,
+    vol_timers: list[float] | None = None,
+) -> OpponentSnake:
+    opponent = OpponentSnake(
+        cells=list(cells),
+        ions=list(ions),
+        direction=direction,
+        vol_timers=list(vol_timers) if vol_timers is not None else [0.0] * len(ions),
+    )
+    model.opponents.append(opponent)
+    return opponent
+
+
+def test_medium_stage_timeline_speeds_fog_and_disabled_fallback() -> None:
+    model = make_model(medium_settings())
+    set_snake(model, horizontal_coords(10, 10, 6))
+    assert model.medium_stage == "solid"
+    assert model.current_speed == pytest.approx(6.0 * 0.9)
+    assert model.opponent_interval == pytest.approx(0.19 / 0.75)
+    assert model.visibility_radius is None
+
+    model.time = 35.0
+    assert model.medium_stage == "liquid"
+    assert model.current_speed == pytest.approx(6.0)
+    assert model.opponent_interval == pytest.approx(0.19)
+    assert model.visibility_radius is None
+
+    model.time = 74.999
+    assert model.medium_stage == "liquid"
+    model.time = 75.0
+    assert model.medium_stage == "gas"
+    assert model.current_speed == pytest.approx(6.0 * 0.85)
+    assert model.opponent_interval == pytest.approx(0.19)
+    assert model.visibility_radius == pytest.approx(7.0)
+
+    # 关闭介质：无论对局多久都恒为液相、无迷雾、倍率 1.0、不生成任何固相/微粒内容
+    legacy = make_model()
+    set_snake(legacy, horizontal_coords(10, 10, 6))
+    legacy.time = 500.0
+    assert legacy.medium_stage == "liquid"
+    assert legacy.visibility_radius is None
+    assert legacy.current_speed == pytest.approx(6.0)
+    assert legacy.opponent_interval == pytest.approx(0.19)
+    assert legacy._spawn_gate_walls() == 0
+    legacy._spawn_initial_obstacles()
+    assert legacy.obstacles == []
+    assert legacy._refill_particles() == 0
+    legacy.time = 40.0
+    assert "VOL" not in legacy._make_ions(7)
+    assert legacy._vol_fuse_for_stage() == 0.0
+
+
+def test_medium_transitions_via_update_emit_events_and_dissolve() -> None:
+    model = make_model(medium_settings())
+    set_snake(model, horizontal_coords(10, 10, 6))
+    model.obstacles.append(Obstacle(20, 3, 2))
+    wall = put_wall(
+        model,
+        ends=[(15, 15), (19, 15)],
+        gates=[(16, 15), (17, 15), (18, 15)],
+        answer=0,
+    )
+    long_opp = put_opponent(
+        model,
+        cells=[(25, 15 + i) for i in range(6)],
+        ions=["Na", "K", "Cl", "NO3", "SO4", "Cl"],
+        direction=DIR_DOWN,
+    )
+    short_opp = put_opponent(
+        model,
+        cells=[(28, 15), (28, 16), (28, 17)],
+        ions=["Na", "K", "Cl"],
+        direction=DIR_DOWN,
+    )
+    model.pop_events()
+
+    # 固相末段跨入液相：34.95 + 0.1 → 35.05（位移 0.6 格，不会移动）
+    model.time = 34.95
+    model.update(0.1)
+    assert model.time == pytest.approx(35.05)
+    assert model.medium_stage == "liquid"
+    assert model._medium_last == "liquid"
+    events = model.pop_events()
+    assert [e["kind"] for e in events] == [
+        "medium_change",
+        "gate_destroyed",
+        "obstacle_dissolve",
+    ]
+    assert events[0] == {"kind": "medium_change", "from": "solid", "to": "liquid"}
+    assert events[1] == {"kind": "gate_destroyed", "x": 17, "y": 15}
+    # 只剩 1 个普通障碍（墙端已随墙碎裂移除）
+    assert events[2] == {"kind": "obstacle_dissolve", "count": 1}
+    assert model.obstacles == []
+    assert model.gate_walls == []
+    assert wall.state == "done" and model.active_gate is None
+    assert len(model.particles) == 10
+    # 长对手（6 节）中段 idx=3 转为 VOL，液相引信 6.0 秒，随本次 update 扣 0.1 → 5.9
+    assert long_opp.ions[3] == "VOL"
+    assert long_opp.vol_timers[3] == pytest.approx(5.9)
+    assert "VOL" not in short_opp.ions
+    assert all(t == 0.0 for t in short_opp.vol_timers)
+
+
+def test_medium_gas_transition_clears_particles_and_clamps_vol_fuse() -> None:
+    model = make_model(medium_settings())
+    set_snake(model, horizontal_coords(10, 10, 6))
+    model.particles.append(FieldItem("micro", "MICRO", 20, 3))
+    opp = put_opponent(
+        model,
+        cells=[(25, 15 + i) for i in range(6)],
+        ions=["Na", "VOL", "K", "Cl", "VOL", "SO4"],
+        vol_timers=[0.0, 6.0, 0.0, 0.0, 1.0, 0.0],
+        direction=DIR_DOWN,
+    )
+    model.time = 74.95
+    model._medium_last = "liquid"
+    model.update(0.1)
+    assert model.time == pytest.approx(75.05)
+    assert model.medium_stage == "gas"
+    assert model.visibility_radius == pytest.approx(7.0)
+    events = model.pop_events()
+    assert events[0] == {"kind": "medium_change", "from": "liquid", "to": "gas"}
+    assert model.particles == []
+    # 气相引信上限 3.0：超时拉回 3.0、已短于 3.0 的保留；随 update 各扣 0.1
+    assert opp.vol_timers[1] == pytest.approx(2.9)
+    assert opp.vol_timers[4] == pytest.approx(0.9)
+    assert opp.vol_timers[0] == 0.0
+    assert opp.vol_timers[2] == 0.0
+
+
+def test_medium_jump_processes_each_stage_in_order() -> None:
+    model = make_model(medium_settings())
+    set_snake(model, horizontal_coords(10, 10, 6))
+    model.obstacles.append(Obstacle(20, 3, 0))
+    model.pop_events()
+    model._medium_last = "solid"
+    model.time = 80.0
+    model._update_medium(0.1)
+    events = model.pop_events()
+    assert events == [
+        {"kind": "medium_change", "from": "solid", "to": "liquid"},
+        {"kind": "obstacle_dissolve", "count": 1},
+        {"kind": "medium_change", "from": "liquid", "to": "gas"},
+    ]
+    assert model._medium_last == "gas"
+    assert model.obstacles == []
+    assert model.particles == []
+    # 已是气相后再次检测不重复触发
+    model._update_medium(0.1)
+    assert model.pop_events() == []
+
+
+def test_solid_obstacles_initial_spawn_and_collision() -> None:
+    settings = medium_settings(obstacle_count=8, gate_count=0)
+    model = make_model(settings)
+    assert len(model.obstacles) == 8
+    head = model.head
+    cells = [(o.x, o.y) for o in model.obstacles]
+    assert len(set(cells)) == 8
+    for obstacle in model.obstacles:
+        assert 0 <= obstacle.x < model.cols and 0 <= obstacle.y < model.rows
+        assert abs(obstacle.x - head.x) + abs(obstacle.y - head.y) >= 4
+        assert obstacle.variant in (0, 1, 2)
+    # 任意两障碍的切比雪夫间距 >= obstacle_spacing(2)
+    for i, (ax, ay) in enumerate(cells):
+        for bx, by in cells[i + 1 :]:
+            assert max(abs(ax - bx), abs(ay - by)) >= 2
+
+    # 撞上障碍：击碎 + 一级截断，不打断游戏
+    hit_model = make_model(medium_settings(), rng=FixedRng(0.0))
+    set_snake(hit_model, horizontal_coords(10, 10, 6))
+    hit_model.obstacles.append(Obstacle(11, 10, 2))
+    hit_model.pop_events()
+    hit_model.step()
+    assert hit_model.state == "running"
+    assert hit_model.obstacles == []
+    assert hit_model.length == 5  # 6 - max(1, int(6 * 0.3))
+    events = hit_model.pop_events()
+    assert {"kind": "obstacle_hit", "x": 11, "y": 10} in events
+    trunc = [e for e in events if e["kind"] == "truncate"][0]
+    assert trunc["tier"] == 1 and trunc["removed"] == 1
+    assert (hit_model.head.x, hit_model.head.y) == (11, 10)
+
+
+def test_blast_clears_obstacles_and_shatters_gate_wall() -> None:
+    model = make_model(medium_settings())
+    set_snake(model, horizontal_coords(4, 20, 4))
+    model.obstacles.extend(
+        [Obstacle(20, 3, 0), Obstacle(21, 3, 1), Obstacle(30, 15, 2)]
+    )
+    wall = put_wall(
+        model,
+        ends=[(12, 8), (16, 8)],
+        gates=[(13, 8), (14, 8), (15, 8)],
+        answer=2,
+    )
+    model.pop_events()
+    model._blast(20.5, 3.0, 1.2, source="test", tier=1)
+    # (20,3)/(21,3) 在爆心 0.5 格内被清掉；(30,15) 与墙（最近 7.4 格）不受影响
+    assert [(o.x, o.y) for o in model.obstacles] == [(30, 15), (12, 8), (16, 8)]
+    assert model.gate_walls == [wall]
+    kinds = event_kinds(model)
+    assert "obstacle_hit" not in kinds
+    assert "gate_destroyed" not in kinds
+
+    # 爆炸覆盖门格：整面墙静默碎裂（端点障碍一并移除）
+    model.obstacles.clear()
+    model._blast(14.0, 8.0, 0.5, source="test", tier=1)
+    assert model.obstacles == []
+    assert model.gate_walls == []
+    assert wall.state == "done"
+    events = model.pop_events()
+    blast_events = [e for e in events if e["kind"] == "explode"]
+    assert len(blast_events) == 1
+    assert blast_events[0]["x"] == pytest.approx(14.0)
+    assert blast_events[0]["y"] == pytest.approx(8.0)
+    assert {"kind": "gate_destroyed", "x": 14, "y": 8} in events
+    assert not any(e["kind"] == "obstacle_hit" for e in events)
+
+
+def test_liquid_dissolve_particles_and_eating() -> None:
+    model = make_model(medium_settings())
+    set_snake(model, horizontal_coords(10, 10, 6))
+    model.obstacles.extend([Obstacle(20, 3, 0), Obstacle(22, 3, 1)])
+    wall = put_wall(
+        model,
+        ends=[(15, 15), (19, 15)],
+        gates=[(16, 15), (17, 15), (18, 15)],
+    )
+    model.pop_events()
+    model._medium_last = "solid"
+    model.time = 35.1
+    model._update_medium(0.1)
+    events = model.pop_events()
+    assert events == [
+        {"kind": "medium_change", "from": "solid", "to": "liquid"},
+        {"kind": "gate_destroyed", "x": 17, "y": 15},
+        {"kind": "obstacle_dissolve", "count": 2},
+    ]
+    assert model.obstacles == [] and model.gate_walls == []
+    assert wall.state == "done"
+    assert len(model.particles) == 10
+    # 全部微粒落在场地内、互不重叠、不占蛇身
+    occupied = {(s.x, s.y) for s in model.segments}
+    positions = [(p.x, p.y) for p in model.particles]
+    for particle in model.particles:
+        assert particle.kind == "micro" and particle.type_id == "MICRO"
+        assert 0 <= particle.x < model.cols and 0 <= particle.y < model.rows
+    assert len(set(positions)) == 10
+    assert not (set(positions) & occupied)
+
+    # 固相阶段不补微粒
+    solid = make_model(medium_settings())
+    set_snake(solid, horizontal_coords(10, 10, 6))
+    solid._update_particles(0.1)
+    assert solid.particles == []
+    solid.particles.append(FieldItem("micro", "MICRO", 20, 3))
+    solid._update_particles(0.1)
+    assert len(solid.particles) == 1
+
+    # 吃微粒：+1 分、不增长、微粒被移除并可在液相补回
+    model.particles = [FieldItem("micro", "MICRO", 14, 10)]
+    set_snake(model, horizontal_coords(13, 10, 6))
+    model.score = 0
+    model.pop_events()
+    model.step()
+    assert (model.head.x, model.head.y) == (14, 10)
+    assert model.score == 1
+    assert model.length == 6
+    assert model.particles == []
+    events = model.pop_events()
+    assert {"kind": "eat_particle", "x": 14, "y": 10, "score": 1} in events
+    assert "truncate" not in [e["kind"] for e in events]
+    model._update_particles(0.1)
+    assert len(model.particles) == 10
+
+
+def test_opponent_eats_particle_and_grows_volatile_tail() -> None:
+    settings = medium_settings()
+    settings["opponent"]["count"] = 0
+    model = make_model(settings)
+    set_snake(model, horizontal_coords(4, 20, 4))
+    model.time = 40.0  # 液相
+    opponent = put_opponent(
+        model,
+        cells=[(20, 10), (19, 10), (18, 10), (17, 10)],
+        ions=["Na", "MnO4", "K", "Cl"],
+        direction=DIR_RIGHT,
+    )
+    opponent.turn_straight = 2
+    model.particles = [FieldItem("micro", "MICRO", 21, 10)]
+    model.pop_events()
+    model._opponent_step(opponent)
+    assert opponent.cells[0] == (21, 10)
+    assert len(opponent.cells) == 5
+    assert len(opponent.ions) == 5
+    assert len(opponent.vol_timers) == 5
+    assert opponent.ions[-1] == "VOL"
+    assert opponent.vol_timers[-1] == pytest.approx(6.0)
+    assert opponent.growing == 0 and opponent.vol_grows == 0
+    assert model.particles == []
+    events = model.pop_events()
+    assert {"kind": "opponent_eat_particle", "x": 21, "y": 10} in events
+
+    # 普通生长（未吃微粒）：新尾节取普通离子，引信 0
+    other = put_opponent(
+        model,
+        cells=[(20, 15), (19, 15), (18, 15)],
+        ions=["Na", "K", "Cl"],
+        direction=DIR_RIGHT,
+    )
+    other.growing = 1
+    other.turn_straight = 2
+    model._opponent_step(other)
+    assert len(other.cells) == 4 and len(other.ions) == 4
+    assert other.ions[-1] in OPPONENT_IONS and other.ions[-1] != "VOL"
+    assert other.vol_timers[-1] == 0.0
+    assert other.growing == 0
+
+
+def test_volatile_fuse_tick_and_detonation_splits_and_regrows() -> None:
+    settings = medium_settings(split_min_length=3, split_max_extra=3, regrow_delay=4.0)
+    settings["opponent"]["count"] = 0
+    model = make_model(settings, rng=FixedRng(0.0))
+    set_snake(model, horizontal_coords(4, 20, 4))
+    model.time = 40.0  # 液相，引信 6.0 秒
+    cells = [(20 + i, 3) for i in range(9)]
+    ions = ["Na", "MnO4", "K", "VOL", "Cl", "NO3", "SO4", "K", "Na"]
+    timers = [0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    opponent = put_opponent(model, cells=cells, ions=ions, vol_timers=timers)
+    model.pop_events()
+
+    # 固相阶段引信休眠
+    model.time = 10.0
+    model._tick_opponent_vol(opponent, 1.0)
+    assert opponent.vol_timers[3] == pytest.approx(6.0)
+    assert model.pop_events() == []
+
+    # 液相推进：只扣减 VOL 引信，不触发
+    model.time = 40.0
+    model._tick_opponent_vol(opponent, 1.0)
+    assert opponent.vol_timers[3] == pytest.approx(5.0)
+    assert model.pop_events() == []
+
+    # 引信烧完：在 (23,3) 爆燃，炸掉 (22..24,3) 三节
+    model._tick_opponent_vol(opponent, 5.0)
+    events = model.pop_events()
+    kinds = [e["kind"] for e in events]
+    explode = [e for e in events if e["kind"] == "explode"][0]
+    assert explode["source"] == "micro"
+    assert explode["x"] == pytest.approx(23.0)
+    assert explode["y"] == pytest.approx(3.0)
+    assert explode["radius"] == pytest.approx(1.6)
+    assert explode["tier"] == 1
+    assert {"kind": "micro_detonate", "x": 23, "y": 3, "source": "fuse"} in events
+    assert {"kind": "opponent_split", "x": 23, "y": 3, "count": 1} in events
+    # 头段 2 节保留并进入再生；尾段 4 节分裂成一条朝左的新对手蛇
+    assert opponent in model.opponents
+    assert opponent.cells == [(20, 3), (21, 3)]
+    assert opponent.ions == ["Na", "MnO4"]
+    assert opponent.regrow_remaining == 3
+    assert opponent.regrow_timer == pytest.approx(4.0)
+    assert len(model.opponents) == 2
+    split = [o for o in model.opponents if o is not opponent][0]
+    assert split.cells == [(25, 3), (26, 3), (27, 3), (28, 3)]
+    assert split.ions == ["NO3", "SO4", "K", "Na"]
+    assert split.direction == DIR_LEFT
+    assert split.vol_timers == [0.0, 0.0, 0.0, 0.0]
+    # 玩家离爆点很远：不升温、不截断
+    assert model.state == "running"
+    assert model.temp == pytest.approx(25.0)
+    assert len(model.segments) == 4
+    assert "truncate" not in kinds
+
+
+def test_volatile_blast_damages_body_heats_and_respects_split_cap() -> None:
+    settings = medium_settings()
+    settings["opponent"]["count"] = 0
+    model = make_model(settings, rng=FixedRng(0.0))
+    set_snake(model, horizontal_coords(15, 3, 6))  # 蛇头 (15,3)，身子 (14..10,3)
+    model.time = 40.0
+    # VOL 在 (12,3)：距蛇头 3 格（安全），覆盖身子 (13,3)/(12,3)/(11,3)
+    opponent = put_opponent(
+        model,
+        cells=[(30, 20), (29, 20), (28, 20), (12, 3), (26, 20)],
+        ions=["Na", "MnO4", "K", "VOL", "Cl"],
+        vol_timers=[0.0, 0.0, 0.0, 0.01, 0.0],
+    )
+    model.pop_events()
+    model._tick_opponent_vol(opponent, 0.02)
+    events = model.pop_events()
+    kinds = [e["kind"] for e in events]
+    assert model.state == "running"
+    # 身子入爆：一级截断 1 节、升温 4.0
+    assert model.length == 5
+    assert model.temp == pytest.approx(29.0)
+    trunc = [e for e in events if e["kind"] == "truncate"][0]
+    assert trunc["tier"] == 1 and trunc["removed"] == 1
+    # 对手被炸掉 1 节：头段 3 节进入再生，尾段 1 节不足 split_min 被丢弃
+    assert opponent in model.opponents
+    assert opponent.cells == [(30, 20), (29, 20), (28, 20)]
+    assert opponent.regrow_remaining == 1
+    assert opponent.regrow_timer == pytest.approx(4.0)
+    assert len(model.opponents) == 1
+    assert "opponent_split" not in kinds
+    assert {"kind": "micro_detonate", "x": 12, "y": 3, "source": "fuse"} in events
+
+    # 分裂名额已满（count 0 + split_max_extra 3 = 3）：不再生成新对手蛇
+    cap = make_model(settings, rng=FixedRng(0.0))
+    set_snake(cap, horizontal_coords(4, 20, 4))
+    cap.time = 40.0
+    for k in range(3):
+        put_opponent(
+            cap,
+            cells=[(30, 2 + k), (29, 2 + k)],
+            ions=["Na", "Cl"],
+        )
+    big = put_opponent(
+        cap,
+        cells=[(20 + i, 10) for i in range(9)],
+        ions=["Na", "MnO4", "K", "VOL", "Cl", "NO3", "SO4", "K", "Na"],
+        vol_timers=[0.0, 0.0, 0.0, 0.01, 0.0, 0.0, 0.0, 0.0, 0.0],
+    )
+    cap.pop_events()
+    cap._tick_opponent_vol(big, 0.02)
+    assert len(cap.opponents) == 4  # 3 条占位 + 残余头段
+    assert big.cells == [(20, 10), (21, 10)]
+    assert big.regrow_remaining == 3
+    assert "opponent_split" not in [e["kind"] for e in cap.pop_events()]
+
+
+def test_regrow_after_blast_emits_events_and_appends_cells() -> None:
+    settings = medium_settings(regrow_interval=1.0)
+    settings["opponent"]["count"] = 0
+    model = make_model(settings)
+    set_snake(model, horizontal_coords(4, 20, 4))
+    model.time = 40.0
+    opponent = put_opponent(
+        model,
+        cells=[(20, 3), (21, 3)],
+        ions=["Na", "Cl"],
+        direction=DIR_RIGHT,
+    )
+    opponent.regrow_remaining = 2
+    opponent.regrow_timer = 0.5
+    model.pop_events()
+    model._tick_opponent_regrow(opponent, 0.4)
+    assert opponent.regrow_timer == pytest.approx(0.1)
+    assert opponent.regrow_remaining == 2 and opponent.growing == 0
+    assert model.pop_events() == []
+
+    model._tick_opponent_regrow(opponent, 0.2)
+    assert opponent.regrow_remaining == 1
+    assert opponent.growing == 1
+    assert opponent.regrow_timer == pytest.approx(0.9)
+    assert model.pop_events() == [
+        {"kind": "opponent_regrow", "x": 21, "y": 3, "remaining": 1}
+    ]
+
+    model._tick_opponent_regrow(opponent, 0.95)
+    assert opponent.regrow_remaining == 0
+    assert opponent.growing == 2
+    assert model.pop_events() == [
+        {"kind": "opponent_regrow", "x": 21, "y": 3, "remaining": 0}
+    ]
+
+    # 待生长节数在下一次移动时以保留尾节的形式兑现
+    opponent.turn_straight = 2
+    model._opponent_step(opponent)
+    assert len(opponent.cells) == 3 and len(opponent.ions) == 3
+    assert len(opponent.vol_timers) == 3 and opponent.vol_timers[-1] == 0.0
+    assert opponent.growing == 1
+    model._opponent_step(opponent)
+    assert len(opponent.cells) == 4 and len(opponent.ions) == 4
+    assert len(opponent.vol_timers) == 4
+    assert opponent.growing == 0
+
+    # 长度已达 max_length：停止再生，不再发事件
+    fat = put_opponent(
+        model,
+        cells=[(20, 12 + i) for i in range(14)],
+        ions=["Na"] * 14,
+        direction=DIR_DOWN,
+    )
+    fat.regrow_remaining = 3
+    fat.regrow_timer = 0.1
+    model.pop_events()
+    model._tick_opponent_regrow(fat, 0.2)
+    assert fat.regrow_remaining == 0
+    assert fat.growing == 0
+    assert model.pop_events() == []
+
+
+def test_volatile_segment_collision_shatters_without_cleave_or_swallow() -> None:
+    settings = medium_settings()
+    model = make_model(settings, rng=FixedRng(0.0))
+    set_snake(model, horizontal_coords(8, 5, 6), direction=DIR_RIGHT)
+    model.shield = True
+    opponent = put_opponent(
+        model,
+        cells=[(20, 15), (9, 5), (10, 5), (11, 5)],
+        ions=["Na", "VOL", "MnO4", "Cl"],
+        vol_timers=[0.0, 6.0, 0.0, 0.0],
+        direction=DIR_RIGHT,
+    )
+    model.pop_events()
+    model.step()  # 头 (8,5) → (9,5)，撞上对手蛇 VOL 节段（位于强离子 MnO4 之前）
+    assert model.state == "running"
+    assert model.length == 6  # 护盾挡下一级截断，不增长
+    assert model.shield is False
+    assert opponent not in model.opponents
+    events = model.pop_events()
+    kinds = [e["kind"] for e in events]
+    assert "opponent_hit" in kinds
+    assert "shield_block" in kinds
+    assert "cleave" not in kinds
+    assert "swallow" not in kinds
+    assert "redox_backlash" not in kinds
+    shatter = [e for e in events if e["kind"] == "shatter"][0]
+    assert shatter["count"] == 3 and shatter["volatile"] == 1 and shatter["safe"] == 2
+    assert model.hit_cooldown == pytest.approx(
+        float(model.cfg["opponent"]["hit_cooldown"])
+    )
+    drop_positions = {(d.x, d.y) for d in model.drops}
+    assert (9, 5) not in drop_positions  # 撞上的那一格被跳过
+    assert drop_positions == {(20, 15), (10, 5), (11, 5)}
+
+    # 无护盾：直接受一级截断 + 对手解体
+    plain = make_model(settings, rng=FixedRng(0.0))
+    set_snake(plain, horizontal_coords(8, 5, 6), direction=DIR_RIGHT)
+    opp2 = put_opponent(
+        plain,
+        cells=[(20, 15), (9, 5), (10, 5), (11, 5)],
+        ions=["Na", "VOL", "MnO4", "Cl"],
+        vol_timers=[0.0, 6.0, 0.0, 0.0],
+        direction=DIR_RIGHT,
+    )
+    plain.pop_events()
+    plain.step()
+    assert plain.state == "running"
+    assert plain.length == 5  # 6 - max(1, int(6 * 0.3))
+    assert plain.shield is False
+    assert opp2 not in plain.opponents
+    kinds2 = [e["kind"] for e in plain.pop_events()]
+    assert "opponent_hit" in kinds2 and "truncate" in kinds2
+    assert "cleave" not in kinds2 and "swallow" not in kinds2
+
+
+def test_gate_wall_prompt_freezes_simulation_and_auto_skips_on_timeout() -> None:
+    model = make_model(medium_settings())
+    wall = put_wall(
+        model,
+        ends=[(12, 5), (16, 5)],
+        gates=[(13, 5), (14, 5), (15, 5)],
+        answer=1,
+    )
+    set_snake(model, horizontal_coords(10, 5, 6), direction=DIR_LEFT)
+    model.pop_events()
+    # 头 (10,5) 距最近门 (13,5) 恰 3 格：触发答题弹窗并冻结对局
+    model.update(0.1)
+    assert model.active_gate is wall
+    assert wall.state == "active"
+    assert model.quiz_time_limit == pytest.approx(15.0)
+    assert model.quiz_timer == pytest.approx(15.0)
+    assert model.pop_events() == [{"kind": "gate_prompt", "x": 13, "y": 5}]
+
+    # 弹窗期间：介质时钟与蛇头全部冻结，只有倒计时在走，且不重复提示
+    time_before = model.time
+    pos_before = (model.head.x, model.head.y)
+    model.update(1.0)
+    assert model.time == pytest.approx(time_before)
+    assert (model.head.x, model.head.y) == pos_before
+    assert model.quiz_timer == pytest.approx(14.0)
+    model.update(1.0)
+    model.update(1.0)
+    assert model.quiz_timer == pytest.approx(12.0)
+    assert model.pop_events() == []
+    assert model.active_gate is wall
+
+    # 倒计时归零 → 自动按跳过结算：链长 −1、整墙碎裂、恢复对局
+    model.update(12.0)
+    assert model.active_gate is None
+    assert wall.state == "done"
+    assert model.gate_walls == [] and model.obstacles == []
+    assert model.length == 5  # 6 - 1
+    assert model.state == "running"
+    events = model.pop_events()
+    assert events == [
+        {
+            "kind": "gate_skipped",
+            "x": 14,
+            "y": 5,
+            "reason": "timeout",
+            "removed": 1,
+        },
+        {"kind": "gate_destroyed", "x": 14, "y": 5},
+    ]
+    model.update(0.1)
+    assert model.time == pytest.approx(time_before + 0.1)
+
+
+def test_gate_wall_correct_answer_grows_scores_and_removes_wall() -> None:
+    model = make_model(medium_settings())
+    wall = put_wall(
+        model,
+        ends=[(12, 5), (16, 5)],
+        gates=[(13, 5), (14, 5), (15, 5)],
+        answer=1,
+    )
+    assert model.answer_gate(1) is False  # 未触发答题弹窗时不能作答
+    set_snake(
+        model,
+        [(14, 4), (14, 3), (14, 2), (14, 1), (14, 0)],
+        direction=DIR_DOWN,
+    )
+    model.pop_events()
+    model.update(0.1)  # 停在门 B 上方 1 格处触发弹窗（位移 0.54 格，尚未移动）
+    assert model.active_gate is wall and wall.state == "active"
+    assert model.pop_events() == [{"kind": "gate_prompt", "x": 14, "y": 5}]
+    # 非法门索引不结算，弹窗保持
+    assert model.answer_gate(3) is False and model.answer_gate(-1) is False
+    assert model.active_gate is wall
+    # 选择门 B（idx 1）即为正确答案
+    assert model.answer_gate(1) is True
+    assert model.state == "running"
+    assert model.active_gate is None
+    assert model.length == 7  # 5 + 奖励 2 节
+    assert model.score == 6
+    assert model.gate_walls == [] and model.obstacles == []
+    assert wall.state == "done"
+    events = model.pop_events()
+    assert events == [
+        {
+            "kind": "gate_correct",
+            "x": 14,
+            "y": 5,
+            "gate": 1,
+            "grow": 2,
+            "score": 6,
+        },
+        {"kind": "gate_destroyed", "x": 14, "y": 5},
+    ]
+    # 墙碎裂后原门格恢复为普通地面，恢复对局继续前进一步无阻碍
+    model.update(0.2)
+    assert (model.head.x, model.head.y) == (14, 5)
+    assert model.state == "running"
+
+
+def test_gate_wall_end_is_solid_and_destroys_wall() -> None:
+    model = make_model(medium_settings(), rng=FixedRng(0.0))
+    wall = put_wall(
+        model,
+        ends=[(12, 5), (16, 5)],
+        gates=[(13, 5), (14, 5), (15, 5)],
+        answer=0,
+    )
+    set_snake(model, horizontal_coords(11, 5, 6), direction=DIR_RIGHT)
+    model.pop_events()
+    model.step()  # 头 (11,5) → (12,5) 实心墙端
+    assert (model.head.x, model.head.y) == (12, 5)
+    assert model.state == "running"
+    assert model.length == 5  # 6 - max(1, int(6 * 0.3))
+    assert model.gate_walls == [] and model.obstacles == []
+    assert wall.state == "done"
+    events = model.pop_events()
+    kinds = [e["kind"] for e in events]
+    assert kinds.index("obstacle_hit") < kinds.index("gate_destroyed")
+    assert "truncate" in kinds
+    assert "gate_correct" not in kinds and "gate_wrong" not in kinds
+
+
+def test_gate_wall_wrong_answer_penalties() -> None:
+    # 危险品惩罚：选择门 A（idx 0），正确答案为 C（idx 2）
+    model = make_model(medium_settings(), rng=FixedRng(0.0))
+    wall = put_wall(
+        model,
+        ends=[(12, 5), (16, 5)],
+        gates=[(13, 5), (14, 5), (15, 5)],
+        answer=2,
+        penalty="hazard",
+    )
+    set_snake(
+        model,
+        [(13, 4), (13, 3), (13, 2), (13, 1), (13, 0)],
+        direction=DIR_DOWN,
+    )
+    model.update(0.1)
+    assert model.active_gate is wall
+    model.pop_events()
+    assert model.answer_gate(0) is True
+    assert model.state == "running"
+    assert model.length == 5 and model.score == 0
+    assert len(model.hazards) == 1
+    assert model.gate_walls == [] and model.obstacles == []
+    assert wall.state == "done" and model.active_gate is None
+    events = model.pop_events()
+    assert events == [
+        {
+            "kind": "gate_wrong",
+            "x": 13,
+            "y": 5,
+            "gate": 0,
+            "penalty": "hazard",
+        },
+        {"kind": "gate_destroyed", "x": 13, "y": 5},
+    ]
+
+    # 对手蛇惩罚
+    opp_model = make_model(medium_settings(), rng=FixedRng(0.0))
+    put_wall(
+        opp_model,
+        ends=[(12, 5), (16, 5)],
+        gates=[(13, 5), (14, 5), (15, 5)],
+        answer=2,
+        penalty="opponent",
+    )
+    set_snake(
+        opp_model,
+        [(13, 4), (13, 3), (13, 2), (13, 1), (13, 0)],
+        direction=DIR_DOWN,
+    )
+    opp_model.update(0.1)
+    assert opp_model.active_gate is not None
+    opp_model.pop_events()
+    assert opp_model.answer_gate(0) is True
+    assert opp_model.state == "running"
+    assert len(opp_model.opponents) == 1
+    assert opp_model.hazards == []
+    events = opp_model.pop_events()
+    kinds = [e["kind"] for e in events]
+    assert "opponent_spawn" in kinds
+    wrong = [e for e in events if e["kind"] == "gate_wrong"][0]
+    assert wrong == {
+        "kind": "gate_wrong",
+        "x": 13,
+        "y": 5,
+        "gate": 0,
+        "penalty": "opponent",
+    }
+    assert {"kind": "gate_destroyed", "x": 13, "y": 5} in events
+
+
+def test_gate_wall_skip_costs_one_length_and_destroys_wall() -> None:
+    model = make_model(medium_settings())
+    wall = put_wall(
+        model,
+        ends=[(12, 5), (16, 5)],
+        gates=[(13, 5), (14, 5), (15, 5)],
+        answer=0,
+        penalty="opponent",
+    )
+    assert model.skip_gate("skip") is False  # 未触发答题弹窗时不能跳过
+    set_snake(model, horizontal_coords(10, 5, 6))
+    model.pop_events()
+    model.update(0.1)
+    assert model.active_gate is wall
+    assert model.pop_events() == [{"kind": "gate_prompt", "x": 13, "y": 5}]
+    assert model.skip_gate("skip") is True
+    assert model.state == "running"
+    assert model.length == 5  # 6 - 1
+    assert model.score == 0
+    assert model.hazards == [] and model.opponents == []
+    assert model.gate_walls == [] and model.obstacles == []
+    assert wall.state == "done" and model.active_gate is None
+    assert model.pop_events() == [
+        {
+            "kind": "gate_skipped",
+            "x": 14,
+            "y": 5,
+            "reason": "skip",
+            "removed": 1,
+        },
+        {"kind": "gate_destroyed", "x": 14, "y": 5},
+    ]
+    assert model.skip_gate("skip") is False  # 弹窗已关闭
+    # 恢复对局后正常前进一步
+    model.update(0.2)
+    assert (model.head.x, model.head.y) == (11, 5)
+    assert model.time == pytest.approx(0.3)
+
+
+def test_gate_wall_skip_at_min_length_ends_game() -> None:
+    model = make_model(medium_settings())
+    put_wall(
+        model,
+        ends=[(12, 5), (16, 5)],
+        gates=[(13, 5), (14, 5), (15, 5)],
+        answer=1,
+    )
+    set_snake(model, horizontal_coords(10, 5, 3))  # 长度 3 = 失败线 2 + 1
+    assert int(model.cfg["gameplay"]["lose_length"]) == 2
+    model.update(0.1)
+    assert model.active_gate is not None
+    assert model.skip_gate("timeout") is True
+    assert model.length == 2
+    assert model.state == "game_over"
+    assert model.game_over_reason == "length"
+    kinds = [e["kind"] for e in model.pop_events()]
+    assert kinds == ["gate_prompt", "gate_skipped", "gate_destroyed", "game_over"]
+
+
+def test_opponent_cannot_pass_gate_wall_or_solid_obstacle() -> None:
+    model = make_model(medium_settings())
+    put_wall(
+        model,
+        ends=[(12, 10), (16, 10)],
+        gates=[(13, 10), (14, 10), (15, 10)],
+    )
+    model.obstacles.append(Obstacle(22, 10, 0))
+    set_snake(model, horizontal_coords(5, 20, 4))
+    opponent = put_opponent(
+        model,
+        cells=[(14, 8), (14, 7), (14, 6)],
+        ions=["Na", "K", "Cl"],
+        direction=DIR_DOWN,
+    )
+    blocked = {(12, 10), (13, 10), (14, 10), (15, 10), (16, 10), (22, 10)}
+    for _ in range(6):
+        model._opponent_step(opponent)
+        assert opponent.cells[0] not in blocked
+        assert len(set(opponent.cells)) == len(opponent.cells)
+    right = put_opponent(
+        model,
+        cells=[(21, 10), (20, 10), (20, 11)],
+        ions=["Na", "K", "Cl"],
+        direction=DIR_RIGHT,
+    )
+    for _ in range(4):
+        model._opponent_step(right)
+        assert right.cells[0] not in blocked
+
+
+def test_make_ions_vol_placement_and_opponent_spawn_timers() -> None:
+    model = make_model(medium_settings())
+    model.time = 40.0  # 液相
+    for seed in range(6):
+        model.rng = random.Random(seed)
+        ions = model._make_ions(7)
+        assert len(ions) == 7
+        assert all(ion in OPPONENT_IONS for ion in ions)
+        assert ions.count("VOL") == 1
+        assert ions[3] == "VOL"
+        timers = model._new_vol_timers(ions)
+        assert timers == [6.0 if ion == "VOL" else 0.0 for ion in ions]
+    assert "VOL" not in model._make_ions(1)
+    # 固相不替换 VOL
+    model.time = 10.0
+    for seed in range(4):
+        model.rng = random.Random(seed)
+        assert "VOL" not in model._make_ions(7)
+    # 气相引信 3.0
+    model.time = 80.0
+    model.rng = random.Random(1)
+    ions = model._make_ions(7)
+    assert ions[3] == "VOL"
+    assert model._new_vol_timers(ions)[3] == pytest.approx(3.0)
+
+    # 液相生成对手蛇：自带上限内的 VOL 引信
+    settings = medium_settings()
+    settings["opponent"]["count"] = 0
+    spawn_model = make_model(settings, rng=random.Random(5))
+    set_snake(spawn_model, horizontal_coords(5, 20, 4))
+    spawn_model.time = 45.0
+    spawn_model.pop_events()
+    assert spawn_model._spawn_opponent() is True
+    assert len(spawn_model.opponents) == 1
+    spawned = spawn_model.opponents[0]
+    assert 6 <= len(spawned.ions) <= 8
+    assert len(spawned.vol_timers) == len(spawned.ions)
+    assert spawned.ions.count("VOL") == 1
+    vol_idx = spawned.ions.index("VOL")
+    assert spawned.vol_timers[vol_idx] == pytest.approx(6.0)
+    assert all(
+        spawned.vol_timers[i] == 0.0 for i in range(len(spawned.ions)) if i != vol_idx
+    )
+    assert spawn_model.pop_events() == [
+        {"kind": "opponent_spawn", "x": spawned.cells[0][0], "y": spawned.cells[0][1]}
+    ]
+
+
+def test_upgrade_offers_apply_effects_caps_and_events() -> None:
+    model = make_model(medium_settings())
+    set_snake(model, horizontal_coords(10, 10, 6))
+    model.time = 40.0  # 液相，排除介质倍率干扰
+    model.pop_events()
+
+    # 变长：尾部延长 2 节并记录 max_length
+    assert model.apply_upgrade("grow") is True
+    assert model.length == 8
+    assert model.stats["max_length"] == 8
+    assert model.pop_events() == [
+        {"kind": "upgrade_chosen", "choice": "grow", "grow": 2, "x": 10, "y": 10}
+    ]
+    assert model.upgrade_option_available("grow") is True
+
+    # 提速：每层 +10%，上限 3 层
+    base_speed = model.current_speed
+    for stacks in (1, 2, 3):
+        assert model.apply_upgrade("speed") is True
+        assert model.upgrade_speed_stacks == stacks
+        assert model.pop_events() == [
+            {
+                "kind": "upgrade_chosen",
+                "choice": "speed",
+                "stacks": stacks,
+                "x": 10,
+                "y": 10,
+            }
+        ]
+        assert model.current_speed == pytest.approx(base_speed * (1.0 + 0.10 * stacks))
+    assert model.upgrade_option_available("speed") is False
+    assert model.apply_upgrade("speed") is False
+    assert model.upgrade_speed_stacks == 3
+    assert model.pop_events() == []
+
+    # 缓速：对手间隔每层 +15%，上限 2 层
+    base_interval = model.opponent_interval
+    assert base_interval == pytest.approx(0.19)
+    for stacks in (1, 2):
+        assert model.apply_upgrade("slow") is True
+        assert model.upgrade_slow_stacks == stacks
+        assert model.pop_events() == [
+            {
+                "kind": "upgrade_chosen",
+                "choice": "slow",
+                "stacks": stacks,
+                "x": 10,
+                "y": 10,
+            }
+        ]
+        assert model.opponent_interval == pytest.approx(
+            base_interval * (1.0 + 0.15 * stacks)
+        )
+    assert model.upgrade_option_available("slow") is False
+    assert model.apply_upgrade("slow") is False
+    assert model.upgrade_slow_stacks == 2
+    assert model.pop_events() == []
+
+    # 未知选项与 pending 队列消费
+    assert model.upgrade_option_available("bogus") is False
+    assert model.apply_upgrade("bogus") is False
+    model.pending_upgrades = [3, 4]
+    assert model.apply_upgrade("grow") is True
+    assert model.pending_upgrades == [4]
+
+    # 结算后不可再选
+    model.state = "game_over"
+    assert model.apply_upgrade("grow") is False
+
+
+def test_level_up_queues_pending_upgrades_by_tier() -> None:
+    model = make_model(medium_settings())
+    set_snake(model, horizontal_coords(10, 5, 8))
+    model.stats["equations"] = 1
+    model.pop_events()
+    model._refresh_level()
+    assert model.level == 2
+    assert model.pending_upgrades == [2]
+    assert model.pop_events() == [{"kind": "level_up", "level": 2, "x": 10, "y": 5}]
+
+    set_snake(model, horizontal_coords(10, 5, 12))
+    model.stats["equations"] = 3
+    model.stats["equations_advanced"] = 1
+    model.pop_events()
+    model._refresh_level()
+    assert model.level == 3
+    assert model.pending_upgrades == [2, 3]
+    assert model.shield is True
+    kinds = [e["kind"] for e in model.pop_events()]
+    assert "level_up" in kinds and "shield" in kinds
+
+    # 重复刷新不重复入队
+    model._refresh_level()
+    assert model.pending_upgrades == [2, 3]
+
+    # 连续跳级：Lv1 → Lv4 一次补齐 2/3/4 三个待选
+    jumper = make_model(medium_settings())
+    set_snake(jumper, horizontal_coords(10, 5, 16))
+    jumper.stats["equations"] = 5
+    jumper.stats["equations_advanced"] = 1
+    jumper.pop_events()
+    jumper._refresh_level()
+    assert jumper.level == 4
+    assert jumper.pending_upgrades == [2, 3, 4]
+
+
+def test_default_settings_spawn_solid_obstacles_and_gate_wall() -> None:
+    settings = copy.deepcopy(DEFAULT_SETTINGS)
+    settings["difficulties"] = {}
+    model = GameModel(settings, rng=random.Random(11))
+    assert model._medium_enabled() is True
+    assert model.medium_stage == "solid"
+    assert model._medium_last == "solid"
+    assert len(model.gate_walls) == 1
+    wall = model.gate_walls[0]
+    assert len(wall.ends) == 2 and len(wall.gates) == 3
+    assert wall.question is not None
+    assert wall.penalty in ("hazard", "opponent")
+    assert wall.axis in ("h", "v")
+    cells = [*wall.ends, *wall.gates]
+    assert len(set(cells)) == 5
+    if wall.axis == "h":
+        ys = {c[1] for c in cells}
+        xs = sorted(c[0] for c in cells)
+        assert len(ys) == 1 and xs == list(range(xs[0], xs[0] + 5))
+    else:
+        xs = {c[0] for c in cells}
+        ys = sorted(c[1] for c in cells)
+        assert len(xs) == 1 and ys == list(range(ys[0], ys[0] + 5))
+    obstacle_cells = [(o.x, o.y) for o in model.obstacles]
+    assert len(obstacle_cells) == len(set(obstacle_cells))
+    # 墙端同时登记为障碍，门格不在障碍表中
+    for ex, ey in wall.ends:
+        assert (ex, ey) in obstacle_cells
+    for gate in wall.gates:
+        assert gate not in obstacle_cells
+    # 12 个普通障碍 + 2 个墙端
+    assert len(model.obstacles) == 12 + len(wall.ends)
+    assert model.particles == []
+    assert model.visibility_radius is None
+    # 初始蛇身、障碍、墙格互不重叠
+    snake_cells = {(s.x, s.y) for s in model.segments}
+    assert not (set(obstacle_cells) & snake_cells)
+    assert not (set(wall.gates) & snake_cells)
+
+    # 困难预设：16 障碍 + 2 面答题墙，题目不重复
+    hard = GameModel(
+        copy.deepcopy(DEFAULT_SETTINGS), rng=random.Random(11), difficulty="hard"
+    )
+    assert len(hard.gate_walls) == 2
+    hard_ends = sum(len(w.ends) for w in hard.gate_walls)
+    hard_obstacles = [(o.x, o.y) for o in hard.obstacles]
+    assert len(hard_obstacles) == len(set(hard_obstacles))
+    assert len(hard.obstacles) == 16 + hard_ends
+    ids = [w.question.id for w in hard.gate_walls if w.question is not None]
+    assert len(ids) == 2 and len(set(ids)) == 2
+    snake_hard = {(s.x, s.y) for s in hard.segments}
+    obstacle_hard = set(hard_obstacles)
+    for w in hard.gate_walls:
+        for cell in (*w.ends, *w.gates):
+            assert cell not in snake_hard
+        for gate in w.gates:
+            assert gate not in obstacle_hard

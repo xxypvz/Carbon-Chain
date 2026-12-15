@@ -56,7 +56,7 @@ def test_difficulty_presets_cover_dimensions_and_scale(tmp_path: Path) -> None:
     diffs = settings["difficulties"]
     for name in cs.DIFFICULTIES:
         preset = diffs[name]
-        assert set(preset) == {"gameplay", "opponent", "hazards", "fh"}
+        assert set(preset) == {"gameplay", "opponent", "hazards", "fh", "medium"}
         assert set(preset["hazards"]["weights"]) == set(settings["hazards"]["weights"])
         assert set(preset["fh"]["spawn_weights"]) == set(settings["fh"]["kinds"])
         assert "ai_level" in preset["opponent"]
@@ -255,7 +255,37 @@ def test_five_system_defaults_present(tmp_path: Path) -> None:
     assert phase["drop_conc"] == 5.0 and phase["co2_slow"] == 0.8
 
     groups = settings["groups"]
-    assert len(groups) == 22
+    assert len(groups) == 24
+    assert groups["N2"]["attach"] == "inert" and groups["N2"]["effect"] == "inert"
+    assert groups["AR"]["attach"] == "inert" and groups["AR"]["score"] == 1
+    assert "inert" not in groups["N2"]  # 惰性气体不带温度/压强/毒性增益
+    assert settings["spawn"]["food_weights"]["N2"] == 5
+    assert settings["spawn"]["food_weights"]["AR"] == 4
+    assert settings["audio"] == {"volume": 0.6, "music_volume": 0.35}
+    assert settings["endless"]["stage_score"] == 25
+    assert settings["endless"]["max_stage"] == 6
+    assert settings["endless"]["speed_mult_per_stage"] == 0.06
+    assert set(settings["endless"]["active_oxidizers"]) == {
+        "act_MnO4",
+        "act_Cr2O7",
+        "ClO",
+        "S2O8",
+    }
+    assert set(settings["endless"]["active_reducers"]) == {
+        "act_Na",
+        "act_K",
+        "Mg",
+        "S2",
+        "SO3",
+    }
+    assert len(settings["equations"]) == 12
+    assert sum(1 for eq in settings["equations"] if eq.get("assembly")) == 5
+    assert set(settings["levels"]) == {"lv2", "lv3", "lv4", "lv5"}
+    assert settings["assembly"]["chain_tiers"] == [4, 6, 8]
+    assert settings["assembly"]["stability_threshold"] == 0.6
+    assert settings["redox_shield"]["duration"] == 8.0
+    assert settings["inert"]["gases"] == ["N2", "AR"]
+    assert settings["inert"]["pressure_decay_per_sec"] == 2.0
     assert groups["PEROX"]["effect"] == "peroxide" and groups["PEROX"]["grow"] == 0
     assert groups["AZIDO"]["effect"] == "azide" and groups["AZIDO"]["grow"] == 0
     assert groups["PEROX"]["score"] == 2 and groups["AZIDO"]["score"] == 4
@@ -541,3 +571,142 @@ def test_deep_merge_does_not_mutate_inputs() -> None:
     assert base["a"]["b"] == 1
     merged["a"]["c"] = 100
     assert base["a"]["c"] == 2
+
+
+def test_profile_music_on_default_and_validation(tmp_path: Path) -> None:
+    profile = cs.load_profile(tmp_path)
+    assert profile["music_on"] is True
+    saved = json.loads(cs.profile_path(tmp_path).read_text(encoding="utf-8"))
+    assert saved["music_on"] is True
+
+    # 关闭音乐后保存并重读：保留 False，且不回退成默认 True
+    profile["music_on"] = False
+    cs.save_profile(profile, tmp_path)
+    reloaded = cs.load_profile(tmp_path)
+    assert reloaded["music_on"] is False
+    saved = json.loads(cs.profile_path(tmp_path).read_text(encoding="utf-8"))
+    assert saved["music_on"] is False
+
+    # 旧版偏好缺少 music_on 时补默认 True 并写回
+    legacy = {"language": "en", "muted": False}
+    cs.profile_path(tmp_path).write_text(json.dumps(legacy), encoding="utf-8")
+    migrated = cs.load_profile(tmp_path)
+    assert migrated["music_on"] is True
+    saved = json.loads(cs.profile_path(tmp_path).read_text(encoding="utf-8"))
+    assert saved["music_on"] is True
+
+    # 非布尔假值归一化为布尔 False
+    cs.profile_path(tmp_path).write_text(json.dumps({"music_on": 0}), encoding="utf-8")
+    assert cs.load_profile(tmp_path)["music_on"] is False
+
+
+def test_achievements_storage_roundtrip_and_recovery(tmp_path: Path) -> None:
+    path = cs.achievements_path(tmp_path)
+    assert path == tmp_path / "achievements.json"
+
+    state = cs.load_achievements(tmp_path)
+    assert path.exists()
+    assert state["unlocked"] == {}
+    assert state["codex"] == {}
+    assert state["counters"]["runs"] == 0
+    assert set(state["counters"]) == {
+        "runs",
+        "total_food",
+        "total_equations",
+        "total_credits",
+        "best_score",
+        "best_length",
+        "best_level",
+        "endless_best_stage",
+        "best_carbon_chain",
+    }
+
+    state["unlocked"]["score_10"] = "2026-01-02T03:04:05+00:00"
+    state["counters"]["runs"] = 3
+    state["counters"]["best_score"] = 27
+    state["codex"]["kcl"] = 2
+    cs.save_achievements(state, tmp_path)
+    assert cs.load_achievements(tmp_path) == state
+
+    # 未知字段 / 非法计数 / 未知成就 id 在读取时被清理并写回
+    dirty = {
+        "unlocked": {"score_10": 123, "not_an_achievement": "x", 7: "y"},
+        "counters": {"runs": "4", "best_score": None, "total_food": -5, "junk": 9},
+        "codex": {"kcl": "3", "bad": "x", "neg": -1, "zero": 0},
+        "extra": True,
+    }
+    path.write_text(json.dumps(dirty), encoding="utf-8")
+    cleaned = cs.load_achievements(tmp_path)
+    assert cleaned["unlocked"] == {"score_10": "123"}
+    assert cleaned["counters"]["runs"] == 4
+    assert cleaned["counters"]["best_score"] == 0
+    assert cleaned["counters"]["total_food"] == 0
+    assert "junk" not in cleaned["counters"]
+    assert cleaned["codex"] == {"kcl": 3}
+    assert "extra" not in cleaned
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved == cleaned
+    assert "not_an_achievement" not in saved["unlocked"]
+
+    # 损坏 JSON 回退为空存档并落盘
+    path.write_text("{broken json", encoding="utf-8")
+    recovered = cs.load_achievements(tmp_path)
+    assert recovered["unlocked"] == {}
+    assert recovered["codex"] == {}
+    assert recovered["counters"]["runs"] == 0
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert stored == recovered
+
+    # 非对象 JSON（列表）同样回退
+    path.write_text("[1, 2, 3]", encoding="utf-8")
+    recovered2 = cs.load_achievements(tmp_path)
+    assert recovered2["unlocked"] == {}
+    assert recovered2["codex"] == {}
+    assert json.loads(path.read_text(encoding="utf-8")) == recovered2
+
+
+def test_batch5_medium_and_upgrades_defaults_and_presets(tmp_path: Path) -> None:
+    settings = cs.load_settings(tmp_path)
+    medium = settings["medium"]
+    assert medium["enabled"] is True
+    assert medium["solid_duration"] == 35.0 and medium["liquid_duration"] == 40.0
+    assert (
+        medium["solid_speed_player"],
+        medium["solid_speed_opponent"],
+    ) == (0.9, 0.75)
+    assert (
+        medium["liquid_speed_player"],
+        medium["liquid_speed_opponent"],
+    ) == (1.0, 1.0)
+    assert (medium["gas_speed_player"], medium["gas_speed_opponent"]) == (0.85, 1.0)
+    assert medium["particle_target"] == 10 and medium["particle_score"] == 1
+    assert medium["fog_radius"] == 7.0 and medium["fog_fade"] == 1.5
+    assert medium["micro_fuse_liquid"] == 6.0 and medium["micro_fuse_gas"] == 3.0
+    assert medium["micro_blast_radius"] == 1.6 and medium["micro_blast_tier"] == 1
+    assert medium["micro_blast_temp"] == 4.0
+    assert medium["split_min_length"] == 3 and medium["split_max_extra"] == 3
+    assert medium["regrow_delay"] == 4.0
+    upgrades = settings["upgrades"]
+    assert upgrades["grow_segments"] == 2
+    assert upgrades["speed_bonus"] == 0.10 and upgrades["speed_max_stacks"] == 3
+    assert upgrades["slow_interval_bonus"] == 0.15 and upgrades["slow_max_stacks"] == 2
+    # 难度预设：障碍数量轻松 < 标准 < 挑战；答题墙 1 / 1 / 2
+    diffs = settings["difficulties"]
+    assert [
+        diffs[name]["medium"]["obstacle_count"] for name in ("easy", "normal", "hard")
+    ] == [8, 12, 16]
+    assert [
+        diffs[name]["medium"]["gate_count"] for name in ("easy", "normal", "hard")
+    ] == [1, 1, 2]
+    # 旧版配置文件缺少新节时按默认值补齐并写回
+    path = cs.settings_path(tmp_path)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw.pop("medium", None)
+    raw.pop("upgrades", None)
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    reloaded = cs.load_settings(tmp_path)
+    assert reloaded["medium"]["enabled"] is True
+    assert reloaded["medium"]["fog_radius"] == 7.0
+    assert reloaded["upgrades"]["grow_segments"] == 2
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert "medium" in stored and "upgrades" in stored

@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import re
+
 RGB = tuple[int, int, int]
 
 # 背景基底：蒸馏水的深色底
@@ -72,6 +74,78 @@ OPPONENT_IONS: dict[str, dict[str, object]] = {
         "color": (255, 140, 60),
         "strong": True,
     },
+    # 第四批：活性氧化剂 / 还原剂（无尽活性梯度与氧化还原护盾对手）
+    "ClO": {
+        "symbol": "Cl",
+        "label": "ClO⁻",
+        "color": (130, 240, 220),
+        "strong": False,
+        "active": True,
+    },
+    "S2O8": {
+        "symbol": "S",
+        "label": "S₂O₈²⁻",
+        "color": (255, 150, 80),
+        "strong": False,
+        "active": True,
+    },
+    "act_MnO4": {
+        "symbol": "Mn",
+        "label": "MnO₄⁻",
+        "color": (200, 80, 190),
+        "strong": False,
+        "active": True,
+    },
+    "act_Cr2O7": {
+        "symbol": "Cr",
+        "label": "Cr₂O₇²⁻",
+        "color": (255, 140, 60),
+        "strong": False,
+        "active": True,
+    },
+    "act_Na": {
+        "symbol": "Na",
+        "label": "Na⁺",
+        "color": (255, 205, 90),
+        "strong": False,
+        "active": True,
+    },
+    "act_K": {
+        "symbol": "K",
+        "label": "K⁺",
+        "color": (201, 160, 255),
+        "strong": False,
+        "active": True,
+    },
+    "Mg": {
+        "symbol": "Mg",
+        "label": "Mg²⁺",
+        "color": (215, 222, 232),
+        "strong": False,
+        "active": True,
+    },
+    "S2": {
+        "symbol": "S",
+        "label": "S²⁻",
+        "color": (250, 220, 90),
+        "strong": False,
+        "active": True,
+    },
+    "SO3": {
+        "symbol": "S",
+        "label": "SO₃²⁻",
+        "color": (150, 220, 140),
+        "strong": False,
+        "active": True,
+    },
+    # 第五批：液相微粒（挥发性微粒段），不在常规循环顺序中
+    "VOL": {
+        "symbol": "微",
+        "label": "微粒",
+        "color": (255, 176, 92),
+        "strong": True,
+        "volatile": True,
+    },
 }
 # 生成对手蛇时的离子循环顺序（保证强离子之后必有可用弱键）
 OPPONENT_ION_ORDER: tuple[str, ...] = (
@@ -84,6 +158,120 @@ OPPONENT_ION_ORDER: tuple[str, ...] = (
     "K",
     "Cl",
 )
+
+# 第四批：氧化还原活性顺序（越靠前活性越强，rank 越大）
+REDOX_OXIDIZERS: tuple[str, ...] = (
+    "OX",
+    "S2O8",
+    "F",
+    "MnO4",
+    "ClO",
+    "Cl",
+    "Cr2O7",
+    "Br",
+    "I",
+)
+REDOX_REDUCERS: tuple[str, ...] = ("K", "Na", "Mg", "S2", "SO3", "H")
+REDOX_LABELS: dict[str, str] = {
+    "OX": "OX",
+    "S2O8": "S₂O₈²⁻",
+    "F": "F",
+    "MnO4": "MnO₄⁻",
+    "ClO": "ClO⁻",
+    "Cl": "Cl",
+    "Cr2O7": "Cr₂O₇²⁻",
+    "Br": "Br",
+    "I": "I",
+    "K": "K⁺",
+    "Na": "Na⁺",
+    "Mg": "Mg²⁺",
+    "S2": "S²⁻",
+    "SO3": "SO₃²⁻",
+    "H": "H",
+}
+
+
+def _redox_key(ion_id: str) -> str:
+    """去掉活性对手离子的 act_ 前缀。"""
+    return ion_id[4:] if ion_id.startswith("act_") else ion_id
+
+
+def redox_role(ion_id: str) -> str | None:
+    """返回离子在氧化还原活性表中的角色：oxidizer / reducer / None。"""
+    key = _redox_key(ion_id)
+    if key in REDOX_OXIDIZERS:
+        return "oxidizer"
+    if key in REDOX_REDUCERS:
+        return "reducer"
+    return None
+
+
+def redox_rank(ion_id: str) -> int:
+    """离子活性等级：越强 rank 越大，不在活性表中为 0。"""
+    key = _redox_key(ion_id)
+    if key in REDOX_OXIDIZERS:
+        return len(REDOX_OXIDIZERS) - REDOX_OXIDIZERS.index(key)
+    if key in REDOX_REDUCERS:
+        return len(REDOX_REDUCERS) - REDOX_REDUCERS.index(key)
+    return 0
+
+
+def redox_label(ion_id: str) -> str:
+    """离子在护盾/提示中显示的名称。"""
+    key = _redox_key(ion_id)
+    if key in REDOX_LABELS:
+        return REDOX_LABELS[key]
+    info = OPPONENT_IONS.get(ion_id) or OPPONENT_IONS.get(key)
+    if info:
+        return str(info["label"])
+    return key
+
+
+_FORMULA_TOKEN = re.compile(r"([A-Z][a-z]?)(\d*)")
+_LEADING_COEFF = re.compile(r"^(\d+)")
+
+
+def parse_formula(formula: str) -> dict[str, int]:
+    """解析化学式（如 C6H5NO2、CH3COOC2H5）为各元素原子数。"""
+    atoms: dict[str, int] = {}
+    pos = 0
+    text = formula.strip()
+    for match in _FORMULA_TOKEN.finditer(text):
+        if match.start() != pos:
+            raise ValueError(f"无法解析化学式: {formula!r}")
+        element = match.group(1)
+        count = int(match.group(2)) if match.group(2) else 1
+        atoms[element] = atoms.get(element, 0) + count
+        pos = match.end()
+    if pos != len(text) or not atoms:
+        raise ValueError(f"无法解析化学式: {formula!r}")
+    return atoms
+
+
+def parse_term(term: str) -> tuple[int, dict[str, int]]:
+    """解析产物项：可带前置整数系数，如 '2NaCl' -> (2, {'Na':1,'Cl':1})。"""
+    text = term.strip()
+    match = _LEADING_COEFF.match(text)
+    coeff = int(match.group(1)) if match else 1
+    formula = text[match.end() :] if match else text
+    return coeff, parse_formula(formula)
+
+
+def equation_balanced(
+    reactants: dict[str, int], products: list[str] | tuple[str, ...]
+) -> bool:
+    """按原子守恒校验方程式两端是否配平（反应物为基团 token: 系数）。"""
+    left: dict[str, int] = {}
+    for token, coeff in reactants.items():
+        for element, count in parse_formula(token).items():
+            left[element] = left.get(element, 0) + count * int(coeff)
+    right: dict[str, int] = {}
+    for term in products:
+        coeff, atoms = parse_term(term)
+        for element, count in atoms.items():
+            right[element] = right.get(element, 0) + count * coeff
+    return left == right
+
 
 # 危险品 / 成对反应物件的徽章配色
 HAZARD_COLORS: dict[str, RGB] = {

@@ -7,8 +7,8 @@ from typing import Any
 
 import pygame
 
+from .. import badges, quiz, ui
 from .. import chemistry as chem
-from .. import ui
 from ..config_store import (
     CONTROL_MODES,
     DIFFICULTY_CHOICES,
@@ -44,6 +44,24 @@ KEY_DIRECTION_SCHEMES: dict[str, dict[int, tuple[int, int]]] = {
     "wasd": KEY_DIRECTIONS_WASD,
 }
 MILESTONE_TOAST_TIME = 2.2
+BADGE_SLIDE_IN = 0.35
+BADGE_HOLD = 2.4
+BADGE_SLIDE_OUT = 0.3
+BADGE_CARD_SIZE = (380, 84)
+FOG_COLOR = (232, 238, 244)
+FOG_WISP_LIGHT = (246, 249, 252)
+FOG_WISP_DARK = (206, 214, 222)
+UPGRADE_ORDER = ("grow", "speed", "slow")
+UPGRADE_COLORS: dict[str, RGB] = {
+    "grow": (120, 226, 176),
+    "speed": (255, 214, 96),
+    "slow": (140, 190, 255),
+}
+GATE_COLORS: dict[str, RGB] = {
+    "idle": (126, 190, 246),
+    "active": (255, 214, 96),
+}
+OBSTACLE_VARIANTS = 3
 
 EXPLODE_TEXT: dict[str, tuple[str, RGB]] = {
     "hf": ("ev.explode", (255, 150, 90)),
@@ -73,6 +91,7 @@ EXPLOSION_COLORS: dict[str, RGB] = {
     "peroxide": (255, 170, 92),
     "azide": (255, 118, 88),
     "fuel": (255, 188, 100),
+    "micro": (255, 176, 92),
 }
 
 GAS_TEXT: dict[str, tuple[str, RGB]] = {
@@ -97,6 +116,7 @@ CLOUD_STYLES: dict[str, tuple[RGB, RGB, RGB, int, int, int]] = {
     "so2": ((214, 196, 84), (244, 230, 130), (238, 220, 120), 72, 54, 175),
     "h2s": ((196, 214, 120), (230, 240, 170), (214, 228, 150), 68, 52, 170),
     "co": ((176, 186, 198), (212, 220, 230), (200, 210, 220), 60, 44, 150),
+    "inert": ((96, 132, 160), (156, 190, 214), (190, 220, 240), 70, 52, 165),
 }
 
 HAZARD_LABELS: dict[str, str] = {
@@ -151,6 +171,7 @@ PRETTY_GROUP_LABELS: dict[str, str] = {
     "NO2": "NO₂",
     "C2H3": "C₂H₃",
     "PO3H2": "PO₃H₂",
+    "N2": "N₂",
 }
 
 
@@ -168,6 +189,59 @@ def hex_points(cx: float, cy: float, radius: float) -> list[tuple[float, float]]
         )
         for k in range(6)
     ]
+
+
+def _fit_font_text(
+    text: str, size: int, max_w: int, min_size: int = 11, bold: bool = False
+) -> tuple[str, int]:
+    """在 [min_size, size] 内选最大可容纳字号；仍超宽则截断加省略号。"""
+    s = size
+    while s > min_size and ui.text_width(text, s, bold) > max_w:
+        s -= 1
+    if ui.text_width(text, s, bold) <= max_w:
+        return text, s
+    trimmed = text
+    while trimmed and ui.text_width(trimmed + "…", s, bold) > max_w:
+        trimmed = trimmed[:-1]
+    return trimmed + "…", s
+
+
+def _wrap_lines(
+    text: str, size: int, max_w: int, bold: bool = False, max_lines: int = 2
+) -> list[str]:
+    """按像素宽度折行：ASCII 文本优先按空格断词，超出 max_lines 时末行加省略号。"""
+    word_wrap = text.isascii()
+    lines: list[str] = []
+    current = ""
+    index = 0
+    n = len(text)
+    truncated = False
+    while index < n:
+        ch = text[index]
+        candidate = current + ch
+        if current and ui.text_width(candidate, size, bold) > max_w:
+            if len(lines) >= max_lines - 1:
+                truncated = True
+                break
+            cut = current.rfind(" ") if word_wrap else -1
+            if cut > 0:
+                lines.append(current[:cut].rstrip())
+                current = current[cut + 1 :] + ch
+            else:
+                lines.append(current)
+                current = ch
+        else:
+            current = candidate
+        index += 1
+    if not truncated:
+        if current:
+            lines.append(current)
+        return lines
+    remaining = current + text[index:]
+    while remaining and ui.text_width(remaining + "…", size, bold) > max_w:
+        remaining = remaining[:-1]
+    lines.append(remaining + "…")
+    return lines
 
 
 class GameScene(Scene):
@@ -207,35 +281,117 @@ class GameScene(Scene):
         self.custom = sanitize_custom(None)
         self._milestone_timer = 0.0
         self._milestone_text = ""
+        self._badge_queue: list[str] = []
+        self._badge_current: str | None = None
+        self._badge_timer = 0.0
+        self.quiz_option_rects: list[pygame.Rect] = []
+        self.quiz_skip_rect: pygame.Rect | None = None
 
         cx = self.width // 2
         self.pause_buttons = [
             ui.Button(
-                (cx - 170, 292, 340, 50),
+                (cx - 170, 248, 340, 46),
                 text_key="pause.resume",
                 action=self._resume,
                 primary=True,
                 size=21,
             ),
             ui.Button(
-                (cx - 170, 352, 340, 46),
+                (cx - 170, 302, 340, 44),
                 text_key="pause.restart",
                 action=self._restart,
                 size=20,
             ),
             ui.Button(
-                (cx - 170, 406, 340, 46),
+                (cx - 170, 352, 340, 44),
                 text_key="pause.end",
                 action=self._settle_now,
                 size=20,
             ),
             ui.Button(
-                (cx - 170, 460, 340, 46),
+                (cx - 170, 402, 340, 42),
                 text_key="pause.menu",
                 action=self._back_to_menu,
                 size=18,
             ),
         ]
+        self.pause_toolbar_rect = pygame.Rect(cx - 192, 508, 384, 36)
+        self.pause_toolbar: list[ui.Button] = []
+        self.pause_volume_rect = pygame.Rect(0, 0, 60, 30)
+        self._build_pause_toolbar()
+        self.upgrade_buttons: list[ui.Button] = []
+        self._build_upgrade_buttons()
+
+    def _build_pause_toolbar(self) -> None:
+        """暂停面板底部音频工具条：音效 / 音乐开关与音乐音量 − 百分比 ＋。"""
+        bar = self.pause_toolbar_rect
+        y = bar.y + (bar.h - 30) // 2
+        x = bar.x + 10
+        sound = ui.Button(
+            (x, y, 88, 30),
+            text_key="menu.sound_on",
+            action=self._toggle_sound,
+            size=14,
+            radius=15,
+        )
+        x += 88 + 6
+        music = ui.Button(
+            (x, y, 88, 30),
+            text_key="menu.music_on",
+            action=self._toggle_music,
+            size=14,
+            radius=15,
+        )
+        x += 88 + 8
+        minus = ui.Button(
+            (x, y, 28, 30),
+            text="−",
+            action=self._volume_down,
+            size=16,
+            radius=15,
+        )
+        x += 28 + 29
+        self.pause_volume_rect = pygame.Rect(x, y, 60, 30)
+        x += 60 + 29
+        plus = ui.Button(
+            (x, y, 28, 30),
+            text="＋",
+            action=self._volume_up,
+            size=16,
+            radius=15,
+        )
+        self.pause_toolbar = [sound, music, minus, plus]
+
+    def _build_upgrade_buttons(self) -> None:
+        """升级三选一弹窗的三张卡片（固定位置，内容按模型状态动态绘制）。"""
+        cx = self.width // 2
+        card_w, card_h, gap = 296, 216, 18
+        x0 = cx - (card_w * 3 + gap * 2) // 2
+        y0 = 292
+        self.upgrade_buttons = []
+        for index, choice in enumerate(UPGRADE_ORDER):
+            rect = pygame.Rect(x0 + index * (card_w + gap), y0, card_w, card_h)
+            self.upgrade_buttons.append(
+                ui.Button(
+                    rect,
+                    text_key=None,
+                    action=lambda c=choice: self._pick_upgrade(c),
+                    size=1,
+                    radius=18,
+                )
+            )
+
+    def _toggle_sound(self) -> None:
+        self.app.toggle_mute()
+
+    def _toggle_music(self) -> None:
+        self.app.toggle_music()
+
+    def _volume_down(self) -> None:
+        self.app.change_music_volume(-0.1)
+
+    def _volume_up(self) -> None:
+        self.app.change_music_volume(0.1)
 
     # ------------------------------------------------------------------ 进入 / 动作
 
@@ -271,6 +427,7 @@ class GameScene(Scene):
             mode=self.mode,
             difficulty=self.difficulty,
             custom=self.custom if self.difficulty == "custom" else None,
+            achievement_state=self.app.achievement_state,
         )
         self.paused = False
         self.floats = []
@@ -281,9 +438,14 @@ class GameScene(Scene):
         self._mouse_active = 0.0
         self._milestone_timer = 0.0
         self._milestone_text = ""
+        self._badge_queue = []
+        self._badge_current = None
+        self._badge_timer = 0.0
+        self.quiz_option_rects = []
+        self.quiz_skip_rect = None
         self.app.bg_temp = self.model.temp
         self.app.bg_sat = 0.0
-        for button in self.pause_buttons:
+        for button in [*self.pause_buttons, *self.pause_toolbar, *self.upgrade_buttons]:
             button.hovered = False
 
     def _resume(self) -> None:
@@ -313,6 +475,68 @@ class GameScene(Scene):
         self._mouse_active = 0.0
         self.app.audio.play("pause")
 
+    def _upgrade_pending(self) -> bool:
+        model = self.model
+        return (
+            model is not None
+            and model.state == "running"
+            and not self.paused
+            and bool(model.pending_upgrades)
+        )
+
+    def _quiz_pending(self) -> bool:
+        model = self.model
+        return (
+            model is not None
+            and model.state == "running"
+            and model.active_gate is not None
+        )
+
+    def _pick_quiz(self, gate_idx: int) -> None:
+        model = self.model
+        if model is None or not self._quiz_pending():
+            return
+        if model.answer_gate(gate_idx):
+            self._handle_events(model.pop_events())
+
+    def _skip_quiz(self, reason: str = "skip") -> None:
+        model = self.model
+        if model is None or not self._quiz_pending():
+            return
+        if model.skip_gate(reason):
+            self._handle_events(model.pop_events())
+
+    def _pick_upgrade(self, choice: str) -> None:
+        model = self.model
+        if model is None or not self._upgrade_pending():
+            return
+        if model.apply_upgrade(choice):
+            self._handle_events(model.pop_events())
+
+    def _push_badge(self, achievement_id: str) -> None:
+        if not achievement_id:
+            return
+        if achievement_id == self._badge_current or achievement_id in self._badge_queue:
+            return
+        if self._badge_current is None:
+            self._badge_current = achievement_id
+            self._badge_timer = 0.0
+        else:
+            self._badge_queue.append(achievement_id)
+
+    def _update_badge_popup(self, dt: float) -> None:
+        if self._badge_current is None:
+            return
+        self._badge_timer += dt
+        total = BADGE_SLIDE_IN + BADGE_HOLD + BADGE_SLIDE_OUT
+        if self._badge_timer >= total:
+            if self._badge_queue:
+                self._badge_current = self._badge_queue.pop(0)
+                self._badge_timer = 0.0
+            else:
+                self._badge_current = None
+                self._badge_timer = 0.0
+
     # ------------------------------------------------------------------ 事件
 
     def handle_event(self, event: pygame.event.Event) -> None:
@@ -320,6 +544,54 @@ class GameScene(Scene):
         if model is None:
             return
         if model.state == "game_over":
+            return
+
+        if self._quiz_pending():
+            # 答题弹窗期间冻结对局：只响应选项与跳过
+            if event.type == pygame.KEYDOWN:
+                pick = {
+                    pygame.K_1: 0,
+                    pygame.K_KP1: 0,
+                    pygame.K_2: 1,
+                    pygame.K_KP2: 1,
+                    pygame.K_3: 2,
+                    pygame.K_KP3: 2,
+                }.get(event.key)
+                if pick is not None:
+                    self._pick_quiz(pick)
+                elif event.key == pygame.K_s:
+                    self._skip_quiz("skip")
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                skip_rect = self.quiz_skip_rect
+                if skip_rect is not None and skip_rect.collidepoint(event.pos):
+                    self._skip_quiz("skip")
+                    return
+                for index, rect in enumerate(self.quiz_option_rects):
+                    if rect.collidepoint(event.pos):
+                        self._pick_quiz(index)
+                        return
+            return
+
+        if self._upgrade_pending():
+            # 升级三选一弹窗期间冻结对局：只响应卡片选择
+            if event.type == pygame.KEYDOWN:
+                pick = {
+                    pygame.K_1: "grow",
+                    pygame.K_KP1: "grow",
+                    pygame.K_2: "speed",
+                    pygame.K_KP2: "speed",
+                    pygame.K_3: "slow",
+                    pygame.K_KP3: "slow",
+                }.get(event.key)
+                if pick is not None:
+                    self._pick_upgrade(pick)
+            elif event.type == pygame.MOUSEMOTION:
+                for button in self.upgrade_buttons:
+                    button.handle_event(event)
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                for button in self.upgrade_buttons:
+                    if button.handle_event(event):
+                        return
             return
 
         if event.type == pygame.KEYDOWN:
@@ -343,12 +615,12 @@ class GameScene(Scene):
 
         if event.type == pygame.MOUSEMOTION:
             if self.paused:
-                for button in self.pause_buttons:
+                for button in [*self.pause_buttons, *self.pause_toolbar]:
                     button.handle_event(event)
             elif self.control_mode == "mouse" and event.rel != (0, 0):
                 self._mouse_active = 1.0
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1 and self.paused:
-            for button in self.pause_buttons:
+            for button in [*self.pause_buttons, *self.pause_toolbar]:
                 if button.handle_event(event):
                     return
 
@@ -374,8 +646,16 @@ class GameScene(Scene):
         self.shake = max(0.0, self.shake - dt * 1.8)
         self.flash = max(0.0, self.flash - dt)
         self._update_floats(dt)
+        if self._quiz_pending():
+            # 答题弹窗：模型只推进倒计时（超时自动按跳过结算）
+            model.update(dt)
+            self._handle_events(model.pop_events())
+            return
+        if self._upgrade_pending():
+            return
         if self._milestone_timer > 0.0:
             self._milestone_timer = max(0.0, self._milestone_timer - dt)
+        self._update_badge_popup(dt)
         if state == "win_pending":
             self._finish_timer -= dt
             if self._finish_timer <= 0.0:
@@ -428,6 +708,14 @@ class GameScene(Scene):
     ) -> None:
         px = self.field_x + (float(gx) + 0.5) * self.cell
         py = self.field_y + (float(gy) + 0.5) * self.cell - 6.0
+        # 同帧同位置的多条事件飘字（介质切换/微粒爆炸等）向上错开，避免叠成一团
+        top = py
+        for item in self.floats:
+            if item["ttl"] <= 0.45:
+                continue
+            if abs(item["x"] - px) < 76.0 and abs(item["y"] - top) < 26.0:
+                top = min(top, item["y"] - 26.0)
+        py = max(self.field_y + 10.0, top)
         self.floats.append(
             {
                 "text": text,
@@ -690,6 +978,9 @@ class GameScene(Scene):
                 audio.play("eat_special")
             elif kind == "explode":
                 source = str(ev.get("source", "hf"))
+                if source == "micro":
+                    # 微粒爆炸由紧随其后的 micro_detonate 事件统一提示
+                    continue
                 key, color = EXPLODE_TEXT.get(source, EXPLODE_TEXT["hf"])
                 self._add_float(tr.t(key), ev["x"], ev["y"], color, size=24)
                 audio.play("explode")
@@ -808,6 +1099,290 @@ class GameScene(Scene):
                     size=20,
                 )
                 audio.play("pause")
+            elif kind == "swallow":
+                self._add_float(
+                    tr.t("ev.swallow", ion=ev.get("ion", ""), score=ev.get("score", 0)),
+                    ev["x"],
+                    ev["y"],
+                    (150, 242, 206),
+                    size=23,
+                )
+                audio.play("eat_special")
+                self.shake = max(self.shake, 0.10)
+            elif kind == "redox_shield_start":
+                role = str(ev.get("role", "oxidizer"))
+                color: RGB = (255, 176, 110) if role == "oxidizer" else (140, 210, 255)
+                self._add_float(
+                    tr.t("ev.redox_shield_start", label=ev.get("label", "")),
+                    head.x,
+                    head.y,
+                    color,
+                    size=21,
+                )
+                audio.play("shield")
+            elif kind == "redox_shield_end":
+                self._add_float(
+                    tr.t("ev.redox_shield_end"),
+                    head.x,
+                    head.y,
+                    (186, 204, 224),
+                    size=18,
+                )
+            elif kind == "redox_backlash":
+                self._add_float(
+                    tr.t(
+                        "ev.redox_backlash",
+                        loss=ev.get("loss", 0),
+                        toxicity=f"{float(ev.get('toxicity', 0.0)):.0f}",
+                    ),
+                    ev["x"],
+                    ev["y"],
+                    (255, 118, 106),
+                    size=24,
+                )
+                audio.play("truncate")
+                self.shake = max(self.shake, 0.30)
+            elif kind == "stage_up":
+                self._add_float(
+                    tr.t("ev.stage_up", stage=ev.get("stage", 1)),
+                    ev["x"],
+                    ev["y"],
+                    (255, 210, 120),
+                    size=24,
+                )
+                audio.play("catalyst")
+                self.shake = max(self.shake, 0.14)
+            elif kind == "level_up":
+                level_no = int(ev.get("level", 2))
+                title = tr.t(f"level.lv{level_no}")
+                self._add_float(
+                    tr.t("ev.level_up", level=level_no, title=title),
+                    head.x,
+                    head.y,
+                    (255, 232, 140),
+                    size=24,
+                )
+                audio.play("win")
+                self.shake = max(self.shake, 0.12)
+            elif kind == "assembly":
+                self._add_float(
+                    tr.t(
+                        "ev.assembly",
+                        text=ev.get("text", ""),
+                        score=ev.get("score", 0),
+                        credits=ev.get("credits", 0),
+                    ),
+                    ev["x"],
+                    ev["y"],
+                    (160, 255, 220),
+                    size=22,
+                )
+                audio.play("eat_special")
+            elif kind == "assembly_chain":
+                self._add_float(
+                    tr.t(
+                        "ev.assembly_chain",
+                        carbons=ev.get("carbons", 0),
+                        stability=int(round(float(ev.get("stability", 0.0)) * 100)),
+                    ),
+                    ev["x"],
+                    ev["y"],
+                    (170, 250, 210),
+                    size=23,
+                )
+                audio.play("catalyst")
+            elif kind == "inert":
+                self._add_float(
+                    tr.t("ev.inert", diluted=ev.get("diluted", 0)),
+                    ev["x"],
+                    ev["y"],
+                    (170, 210, 235),
+                    size=21,
+                )
+                audio.play("stir")
+            elif kind == "achievement":
+                aid = str(ev.get("id", ""))
+                title = tr.t(f"ach.{aid}.title")
+                # 徽章弹窗独立排队，不占用里程碑横幅
+                self._push_badge(aid)
+                self._add_float(
+                    tr.t("ev.achievement", title=title),
+                    ev.get("x", head.x),
+                    ev.get("y", head.y),
+                    (255, 226, 130),
+                    size=22,
+                )
+                audio.play("win")
+                self.app.note_achievement(aid)
+                self.app.save_achievements()
+            elif kind == "medium_change":
+                to_stage = str(ev.get("to", "liquid"))
+                banner_key = f"ev.medium_to_{to_stage}"
+                if tr.has(banner_key):
+                    label = tr.t(banner_key)
+                    self._milestone_text = label
+                    self._milestone_timer = MILESTONE_TOAST_TIME
+                    self._add_float(
+                        label,
+                        ev.get("x", head.x),
+                        ev.get("y", head.y),
+                        (190, 226, 255),
+                        size=22,
+                    )
+                audio.play(
+                    "node"
+                    if to_stage == "liquid"
+                    else ("truncate" if to_stage == "gas" else "click")
+                )
+                self.shake = max(self.shake, 0.12)
+            elif kind == "obstacle_hit":
+                self._add_float(
+                    tr.t("ev.obstacle_hit"),
+                    ev["x"],
+                    ev["y"],
+                    (210, 226, 242),
+                    size=21,
+                )
+                audio.play("truncate")
+                self.shake = max(self.shake, 0.20)
+            elif kind == "obstacle_dissolve":
+                self._add_float(
+                    tr.t("ev.obstacle_dissolve", count=ev.get("count", 0)),
+                    head.x,
+                    head.y,
+                    (190, 222, 244),
+                    size=22,
+                )
+                audio.play("node")
+            elif kind == "eat_particle":
+                self._add_float(
+                    tr.t("ev.eat_particle", score=ev.get("score", 0)),
+                    ev["x"],
+                    ev["y"],
+                    (255, 196, 120),
+                    size=18,
+                )
+                audio.play("eat")
+            elif kind == "opponent_eat_particle":
+                self._add_float(
+                    tr.t("ev.opponent_eat_particle"),
+                    ev["x"],
+                    ev["y"],
+                    (255, 176, 92),
+                    size=16,
+                    dy=-24.0,
+                )
+            elif kind == "gate_prompt":
+                audio.play("click")
+            elif kind == "gate_correct":
+                self._add_float(
+                    tr.t(
+                        "ev.gate_correct",
+                        grow=ev.get("grow", 0),
+                        score=ev.get("score", 0),
+                    ),
+                    ev["x"],
+                    ev["y"],
+                    (150, 240, 180),
+                    size=24,
+                )
+                audio.play("catalyst")
+                self.shake = max(self.shake, 0.14)
+            elif kind == "gate_wrong":
+                penalty = str(ev.get("penalty", "none"))
+                if penalty not in ("hazard", "opponent"):
+                    penalty = "none"
+                self._add_float(
+                    tr.t(
+                        "ev.gate_wrong",
+                        penalty=tr.t(f"ev.gate_penalty_{penalty}"),
+                    ),
+                    ev["x"],
+                    ev["y"],
+                    (255, 120, 110),
+                    size=23,
+                )
+                audio.play("truncate")
+                self.shake = max(self.shake, 0.24)
+            elif kind == "gate_skipped":
+                timeout = ev.get("reason") == "timeout"
+                self._add_float(
+                    tr.t("ev.gate_timeout" if timeout else "ev.gate_skip"),
+                    ev["x"],
+                    ev["y"],
+                    (255, 170, 120),
+                    size=22,
+                )
+                audio.play("truncate")
+                self.shake = max(self.shake, 0.16)
+            elif kind == "gate_destroyed":
+                self._add_float(
+                    tr.t("ev.gate_destroyed"),
+                    ev["x"],
+                    float(ev["y"]) - 0.55,
+                    (190, 214, 240),
+                    size=17,
+                    dy=-22.0,
+                )
+            elif kind == "micro_detonate":
+                self._add_float(
+                    tr.t("ev.micro_detonate"),
+                    ev["x"],
+                    ev["y"],
+                    (255, 166, 92),
+                    size=23,
+                )
+                audio.play("explode")
+                self.shake = max(self.shake, 0.34)
+            elif kind == "opponent_split":
+                self._add_float(
+                    tr.t("ev.opponent_split", count=ev.get("count", 0)),
+                    ev["x"],
+                    ev["y"],
+                    (255, 186, 110),
+                    size=20,
+                )
+                audio.play("click")
+                self.shake = max(self.shake, 0.14)
+            elif kind == "opponent_regrow":
+                self._add_float(
+                    tr.t("ev.opponent_regrow", remaining=ev.get("remaining", 0)),
+                    ev["x"],
+                    ev["y"],
+                    (170, 220, 200),
+                    size=15,
+                    dy=-20.0,
+                )
+            elif kind == "upgrade_chosen":
+                choice = str(ev.get("choice", "grow"))
+                upgrades = self.app.settings.get("upgrades", {})
+                speed_pct = int(round(float(upgrades.get("speed_bonus", 0.10)) * 100))
+                slow_pct = int(
+                    round(float(upgrades.get("slow_interval_bonus", 0.15)) * 100)
+                )
+                if choice == "speed":
+                    text = tr.t(
+                        "ev.upgrade_speed",
+                        percent=speed_pct,
+                        stacks=ev.get("stacks", 1),
+                    )
+                elif choice == "slow":
+                    text = tr.t(
+                        "ev.upgrade_slow",
+                        percent=slow_pct,
+                        stacks=ev.get("stacks", 1),
+                    )
+                else:
+                    text = tr.t("ev.upgrade_grow", grow=ev.get("grow", 0))
+                self._add_float(
+                    text,
+                    ev.get("x", head.x),
+                    ev.get("y", head.y),
+                    (255, 232, 140),
+                    size=22,
+                )
+                audio.play("catalyst")
+                self.shake = max(self.shake, 0.10)
             elif kind == "win":
                 audio.play("win")
                 self._finish_timer = self.win_delay
@@ -909,7 +1484,10 @@ class GameScene(Scene):
         self._draw_foods(field, model, settings)
         self._draw_drops(field, model)
         self._draw_crystals(field, model)
+        self._draw_particles(field, model)
         self._draw_fh_pairs(field, model, settings)
+        self._draw_obstacles(field, model)
+        self._draw_gate_walls(field, model)
         self._draw_hazards(field, model)
         self._draw_opponents(field, model)
         self._draw_impurities(field, model)
@@ -1053,10 +1631,18 @@ class GameScene(Scene):
                     border_radius=12,
                 )
             label = str(sdef["label"])
+            if len(label) <= 1:
+                s_font = 16
+            elif len(label) <= 2:
+                s_font = 13
+            elif len(label) <= 3:
+                s_font = 11
+            else:
+                s_font = 9
             ui.draw_text(
                 field,
                 label,
-                16 if len(label) <= 1 else 13,
+                s_font,
                 label_color(fill),
                 (cx_i, cy_i),
                 anchor="center",
@@ -1433,11 +2019,137 @@ class GameScene(Scene):
                 shadow=False,
             )
 
+    # ------------------------------------------------------------ 固相/液相介质元素
+
+    def _draw_particles(self, field: pygame.Surface, model: GameModel) -> None:
+        """液相微粒：琥珀色发光小球，轻微上下浮动与脉冲光晕。"""
+        for index, particle in enumerate(model.particles):
+            cx, cy = self._cc(particle.x, particle.y)
+            cy += math.sin(self.fx_time * 3.2 + index * 1.7) * 2.0
+            cx_i, cy_i = int(round(cx)), int(round(cy))
+            pulse = 0.5 + 0.5 * math.sin(self.fx_time * 5.0 + index * 0.9)
+            glow_r = int(self.cell * 0.34 + 2 * pulse)
+            glow = pygame.Surface((glow_r * 2, glow_r * 2), pygame.SRCALPHA)
+            pygame.draw.circle(glow, (255, 176, 92, 48), (glow_r, glow_r), glow_r)
+            field.blit(glow, (cx_i - glow_r, cy_i - glow_r))
+            draw_sphere(field, (cx, cy), self.cell * 0.19, (255, 196, 120))
+            ring_c = chem.lerp_color((255, 150, 70), (255, 240, 200), pulse)
+            pygame.draw.circle(
+                field, ring_c, (cx_i, cy_i), int(round(self.cell * 0.23)) + 1, 1
+            )
+
+    @staticmethod
+    def _obstacle_shape(
+        cx: float, cy: float, r: float, variant: int
+    ) -> tuple[list[tuple[float, float]], list[tuple[float, float]], RGB, RGB]:
+        """返回障碍晶体轮廓（体/顶面/基色/亮色）。"""
+        if variant == 0:
+            body = [
+                (cx - r * 0.86, cy - r * 0.68),
+                (cx + r * 0.68, cy - r * 0.86),
+                (cx + r * 0.86, cy + r * 0.68),
+                (cx - r * 0.68, cy + r * 0.86),
+            ]
+            top = [
+                body[0],
+                body[1],
+                (cx + r * 0.24, cy - r * 0.32),
+                (cx - r * 0.52, cy - r * 0.20),
+            ]
+            return body, top, (122, 148, 176), (178, 204, 230)
+        if variant == 1:
+            body = hex_points(cx, cy, r)
+            top = [body[3], body[4], body[5], (cx, cy)]
+            return body, top, (110, 140, 176), (164, 196, 228)
+        body = [
+            (cx, cy - r),
+            (cx + r * 0.82, cy - r * 0.08),
+            (cx + r * 0.52, cy + r * 0.86),
+            (cx - r * 0.52, cy + r * 0.86),
+            (cx - r * 0.82, cy - r * 0.08),
+        ]
+        top = [body[4], body[0], body[1], (cx, cy + r * 0.12)]
+        return body, top, (134, 146, 172), (192, 202, 226)
+
+    def _draw_obstacles(self, field: pygame.Surface, model: GameModel) -> None:
+        """固相析出障碍：三种冷色矿物晶块（顶面高光 + 暗边 + 脉冲描边）。"""
+        pulse = 0.5 + 0.5 * math.sin(self.fx_time * 2.4)
+        for obstacle in model.obstacles:
+            cx, cy = self._cc(obstacle.x, obstacle.y)
+            body, top, base_col, hi_col = self._obstacle_shape(
+                cx, cy, self.cell * 0.42, int(obstacle.variant) % OBSTACLE_VARIANTS
+            )
+            shadow = [(px + 2.5, py + 3.0) for px, py in body]
+            pygame.draw.polygon(field, (16, 26, 42, 120), shadow)
+            pygame.draw.polygon(field, base_col, body)
+            fill = chem.lerp_color(base_col, hi_col, 0.35 + 0.30 * pulse)
+            pygame.draw.polygon(field, fill, top)
+            edge = chem.lerp_color((58, 78, 104), (156, 194, 228), pulse)
+            pygame.draw.polygon(field, edge, body, 2)
+            hx0, hy0 = body[0]
+            pygame.draw.line(
+                field,
+                (238, 247, 255),
+                (int(hx0 + 4), int(hy0 + 6)),
+                (int(hx0 + 4), int(hy0 + 14)),
+                2,
+            )
+
+    def _draw_gate_walls(self, field: pygame.Surface, model: GameModel) -> None:
+        """三扉门答题墙：两端晶块间的连轨 + 三扇门格（A/B/C），近身时金色脉冲。"""
+        pulse = 0.5 + 0.5 * math.sin(self.fx_time * 6.0)
+        for wall in model.gate_walls:
+            cells = [*wall.ends[:1], *wall.gates, *wall.ends[1:]]
+            if not cells:
+                continue
+            centers = [self._cc(gx, gy) for gx, gy in cells]
+            for i in range(len(centers) - 1):
+                draw_bond(field, centers[i], centers[i + 1], (88, 118, 154), width=6)
+            active = model.active_gate is wall
+            if active:
+                base_col = chem.lerp_color(
+                    GATE_COLORS["active"], (255, 252, 232), 0.45 * pulse
+                )
+                fill_col = (86, 74, 36)
+            else:
+                base_col = GATE_COLORS["idle"]
+                fill_col = (36, 62, 96)
+            for index, gate in enumerate(wall.gates):
+                gx, gy = self._cc(gate[0], gate[1])
+                half = int(self.cell * 0.42)
+                rect = pygame.Rect(int(gx) - half, int(gy) - half, half * 2, half * 2)
+                ui.draw_panel(
+                    field,
+                    rect,
+                    fill=fill_col,
+                    border=base_col,
+                    radius=8,
+                    alpha=214 if active else 186,
+                    border_width=2,
+                )
+                letter = (
+                    quiz.OPTION_LETTERS[index]
+                    if index < len(quiz.OPTION_LETTERS)
+                    else "?"
+                )
+                ui.draw_text(
+                    field,
+                    letter,
+                    16,
+                    base_col,
+                    rect.center,
+                    anchor="center",
+                    bold=True,
+                    shadow=False,
+                )
+
     # ------------------------------------------------------------ 离子对手蛇
 
     def _draw_opponents(self, field: pygame.Surface, model: GameModel) -> None:
-        interval = max(1e-6, float(model.cfg["opponent"]["move_interval"]))
+        interval = max(1e-6, float(model.opponent_interval))
         pulse = 0.5 + 0.5 * math.sin(self.fx_time * 8.0)
+        mcfg = model.cfg.get("medium", {})
+        stage = model.medium_stage
         for opponent in model.opponents:
             cells = opponent.cells
             n = len(cells)
@@ -1464,14 +2176,20 @@ class GameScene(Scene):
             # 弱键高亮：强氧化性离子之前的键（玩家蛇头穿过此处即可剪断夺取尾段）
             for idx in range(1, n):
                 ion_id = ions[idx] if idx < len(ions) else ""
-                if not chem.OPPONENT_IONS.get(ion_id, {}).get("strong"):
+                idef = chem.OPPONENT_IONS.get(ion_id, {})
+                if not idef.get("strong"):
                     continue
                 a = pts[idx - 1]
                 b = pts[idx]
-                bright = chem.lerp_color((255, 198, 84), (255, 250, 214), pulse)
+                if idef.get("volatile"):
+                    outer_c: RGB = (255, 100, 52)
+                    bright = chem.lerp_color((255, 138, 76), (255, 244, 204), pulse)
+                else:
+                    outer_c = (255, 150, 60)
+                    bright = chem.lerp_color((255, 198, 84), (255, 250, 214), pulse)
                 pygame.draw.line(
                     field,
-                    (255, 150, 60),
+                    outer_c,
                     (int(a[0]), int(a[1])),
                     (int(b[0]), int(b[1])),
                     11,
@@ -1494,15 +2212,70 @@ class GameScene(Scene):
                 idef = chem.OPPONENT_IONS.get(ion_id, chem.OPPONENT_IONS["Na"])
                 color: RGB = tuple(idef["color"])  # type: ignore[assignment]
                 strong = bool(idef.get("strong"))
+                volatile = bool(idef.get("volatile"))
                 if i == 0:
                     r = self.cell * 0.38
                 elif strong:
                     r = self.cell * 0.37
                 else:
                     r = self.cell * 0.34
-                draw_sphere(field, pts[i], r, color)
                 px_i, py_i = int(round(pts[i][0])), int(round(pts[i][1]))
-                if strong:
+                if volatile:
+                    # 微粒段：橙红脉冲光晕
+                    glow_r = int(round(r)) + 8
+                    glow = pygame.Surface((glow_r * 2, glow_r * 2), pygame.SRCALPHA)
+                    pygame.draw.circle(
+                        glow,
+                        (255, 122, 58, int(56 + 54 * pulse)),
+                        (glow_r, glow_r),
+                        glow_r,
+                    )
+                    field.blit(glow, (px_i - glow_r, py_i - glow_r))
+                draw_sphere(field, pts[i], r, color)
+                if volatile:
+                    ring_c = chem.lerp_color((255, 96, 48), (255, 240, 180), pulse)
+                    pygame.draw.circle(
+                        field,
+                        ring_c,
+                        (px_i, py_i),
+                        int(round(r)) + 2,
+                        2,
+                    )
+                    # 引信弧：按剩余时间占比倒计时
+                    timer = (
+                        float(opponent.vol_timers[i])
+                        if i < len(opponent.vol_timers)
+                        else 0.0
+                    )
+                    if timer > 0.0 and stage in ("liquid", "gas"):
+                        fuse_max = float(
+                            mcfg.get(
+                                (
+                                    "micro_fuse_gas"
+                                    if stage == "gas"
+                                    else "micro_fuse_liquid"
+                                ),
+                                3.0 if stage == "gas" else 6.0,
+                            )
+                        )
+                        ratio = max(0.0, min(1.0, timer / max(0.1, fuse_max)))
+                        arc_r = int(round(r)) + 5
+                        arc_rect = pygame.Rect(
+                            px_i - arc_r, py_i - arc_r, arc_r * 2, arc_r * 2
+                        )
+                        arc_col = chem.lerp_color((255, 92, 60), (255, 226, 140), ratio)
+                        if ratio >= 0.995:
+                            pygame.draw.circle(field, arc_col, (px_i, py_i), arc_r, 2)
+                        elif ratio > 0.02:
+                            pygame.draw.arc(
+                                field,
+                                arc_col,
+                                arc_rect,
+                                math.pi / 2.0,
+                                math.pi / 2.0 + math.tau * ratio,
+                                3,
+                            )
+                elif strong:
                     pygame.draw.circle(
                         field,
                         chem.lighten(color, 0.55),
@@ -1510,6 +2283,19 @@ class GameScene(Scene):
                         int(round(r)) + 2,
                         2,
                     )
+                elif i > 0 and idef.get("active"):
+                    # 活性离子：氧化剂橙红、还原剂冰蓝的脉冲警戒环
+                    role = chem.redox_role(ion_id)
+                    if role == "oxidizer":
+                        ring_c = chem.lerp_color((255, 132, 78), (255, 236, 190), pulse)
+                    elif role == "reducer":
+                        ring_c = chem.lerp_color((98, 176, 255), (222, 242, 255), pulse)
+                    else:
+                        ring_c = chem.lerp_color(
+                            (220, 200, 130), (255, 248, 220), pulse
+                        )
+                    rr = int(round(r)) + 4 + int(2 * pulse)
+                    pygame.draw.circle(field, ring_c, (px_i, py_i), rr, 2)
                 symbol = str(idef["symbol"])
                 ui.draw_text(
                     field,
@@ -1747,6 +2533,33 @@ class GameScene(Scene):
                 ring, (150, 245, 185, 225), (c, c), int(self.cell * 0.95), 3
             )
             field.blit(ring, (hx_i - c, hy_i - c))
+        shield_state = model.redox_shield
+        if shield_state is not None and model.redox_shield_active:
+            is_ox = shield_state.get("role") == "oxidizer"
+            role_col: RGB = (255, 170, 110) if is_ox else (140, 206, 255)
+            r_ring = int(self.cell * 1.2)
+            ring_size = r_ring * 2 + 8
+            c = ring_size // 2
+            r_surf = pygame.Surface((ring_size, ring_size), pygame.SRCALPHA)
+            pygame.draw.circle(r_surf, (*role_col, 40), (c, c), r_ring)
+            pygame.draw.circle(r_surf, (*role_col, 220), (c, c), r_ring, 3)
+            ratio = max(
+                0.0,
+                min(
+                    1.0,
+                    float(shield_state.get("timer", 0.0))
+                    / max(1e-6, float(shield_state.get("duration", 8.0))),
+                ),
+            )
+            pygame.draw.arc(
+                r_surf,
+                (255, 250, 230, 235),
+                pygame.Rect(c - r_ring, c - r_ring, r_ring * 2, r_ring * 2),
+                -math.pi / 2,
+                -math.pi / 2 + max(0.04, math.tau * ratio),
+                3,
+            )
+            field.blit(r_surf, (hx_i - c, hy_i - c))
         if toxic_level >= 1:
             aura_col = (170, 96, 232) if toxic_level >= 2 else (126, 210, 120)
             aura_r = int(self.cell * 1.05)
@@ -2020,6 +2833,52 @@ class GameScene(Scene):
         # 状态胶囊
         chip_x = rect.right + 16
         chips: list[tuple[str, RGB]] = []
+        if self.mode == "endless":
+            chips.append(
+                (tr.t("hud.stage", stage=model.endless_stage), (150, 205, 255))
+            )
+        mcfg = settings.get("medium", {})
+        if bool(mcfg.get("enabled", True)):
+            stage = model.medium_stage
+            if stage == "solid":
+                chips.append(
+                    (
+                        tr.t("hud.medium_solid", count=len(model.obstacles)),
+                        (190, 214, 240),
+                    )
+                )
+            elif stage == "liquid":
+                chips.append((tr.t("hud.medium_liquid"), (120, 214, 250)))
+            else:
+                chips.append((tr.t("hud.medium_gas"), (214, 220, 230)))
+        level_title = tr.t(f"level.lv{model.level}")
+        chips.append(
+            (tr.t("hud.level", level=model.level, title=level_title), (255, 226, 140))
+        )
+        shield_state = model.redox_shield
+        if model.redox_shield_active and shield_state is not None:
+            is_ox = shield_state.get("role") == "oxidizer"
+            s_key = "hud.redox_shield" if is_ox else "hud.redox_shield_red"
+            s_col: RGB = (255, 176, 110) if is_ox else (140, 210, 255)
+            chips.append(
+                (
+                    tr.t(
+                        s_key,
+                        label=shield_state.get("label", ""),
+                        sec=f"{shield_state['timer']:.1f}",
+                    ),
+                    s_col,
+                )
+            )
+        if int(model.stats.get("max_carbon_chain", 0)) >= 4:
+            chips.append(
+                (
+                    tr.t("hud.carbon_chain", carbons=model.stats["max_carbon_chain"]),
+                    (150, 250, 190),
+                )
+            )
+        if model.inert_pressure > 0.5:
+            chips.append((tr.t("hud.inert"), (170, 210, 235)))
         if model.catalyst_timer > 0.0:
             chips.append(
                 (
@@ -2236,13 +3095,23 @@ class GameScene(Scene):
             bold=True,
         )
 
+    def _audio_toolbar_label(self, button: ui.Button) -> str | None:
+        tr = self.app.tr
+        if button.text_key == "menu.sound_on":
+            key = "menu.sound_off" if self.app.audio.muted else "menu.sound_on"
+            return tr.t(key)
+        if button.text_key == "menu.music_on":
+            key = "menu.music_on" if self.app.audio.music_on else "menu.music_off"
+            return tr.t(key)
+        return None
+
     def _render_pause(self, surface: pygame.Surface) -> None:
         tr = self.app.tr
         dim = pygame.Surface((self.width, self.height), pygame.SRCALPHA)
         dim.fill((4, 8, 14, 150))
         surface.blit(dim, (0, 0))
         cx = self.width // 2
-        panel = pygame.Rect(cx - 220, 192, 440, 372)
+        panel = pygame.Rect(cx - 240, 172, 480, 408)
         ui.draw_panel(
             surface,
             panel,
@@ -2255,9 +3124,9 @@ class GameScene(Scene):
         ui.draw_text(
             surface,
             tr.t("pause.title"),
-            36,
+            34,
             (244, 248, 252),
-            (cx, 244),
+            (cx, 210),
             anchor="center",
             bold=True,
         )
@@ -2271,7 +3140,7 @@ class GameScene(Scene):
             f"{tr.t(mode_key)} · {tr.t(diff_key)}",
             15,
             ui.TEXT_DIM,
-            (cx, 526),
+            (cx, 466),
             anchor="center",
             shadow=False,
         )
@@ -2280,8 +3149,33 @@ class GameScene(Scene):
             tr.t(control_key),
             15,
             ui.TEXT_DIM,
-            (cx, 546),
+            (cx, 486),
             anchor="center",
+            shadow=False,
+        )
+        ui.draw_panel(
+            surface,
+            self.pause_toolbar_rect,
+            fill=(16, 26, 44),
+            border=(84, 116, 160),
+            radius=18,
+            alpha=220,
+            border_width=1,
+        )
+        for button in self.pause_toolbar:
+            button.draw(surface, tr, label=self._audio_toolbar_label(button))
+        percent = int(round(float(self.app.audio.music_volume) * 100))
+        volume_text = tr.t("menu.music_volume", percent=percent)
+        minus, plus = self.pause_toolbar[2], self.pause_toolbar[3]
+        avail = plus.rect.left - minus.rect.right - 16
+        ui.draw_text(
+            surface,
+            volume_text,
+            ui.fit_font_size(volume_text, avail, 14, bold=True),
+            (214, 228, 246),
+            self.pause_volume_rect.center,
+            anchor="center",
+            bold=True,
             shadow=False,
         )
 
@@ -2333,6 +3227,433 @@ class GameScene(Scene):
             anchor="center",
         )
 
+    def _render_fog(self, surface: pygame.Surface, model: GameModel) -> None:
+        """气相迷雾：以蛇头为中心透明视野，向外渐隐为近不透明灰白雾并带漂移雾丝。"""
+        radius_cells = model.visibility_radius
+        if radius_cells is None:
+            return
+        scale = 4
+        fw, fh = self.field_w, self.field_h
+        lw, lh = max(1, fw // scale), max(1, fh // scale)
+        mcfg = self.settings.get("medium", {})
+        fade = max(0.05, float(mcfg.get("fog_fade", 1.5)))
+        pts = self._snake_points(model)
+        hx = (pts[0][0] - self.pad) / scale
+        hy = (pts[0][1] - self.pad) / scale
+
+        layer = pygame.Surface((lw, lh), pygame.SRCALPHA)
+        layer.fill((*FOG_COLOR, 242))
+        for i in range(7):
+            wx = int(
+                (0.5 + 0.42 * math.sin(self.fx_time * 0.23 + i * 1.9)) * lw
+                + math.cos(self.fx_time * 0.11 + i * 0.7) * 26
+            )
+            wy = int(
+                (0.10 + 0.13 * i) * lh + math.sin(self.fx_time * 0.29 + i * 2.1) * 12
+            )
+            ww, wh = 44 + (i % 3) * 16, 20 + (i % 2) * 9
+            light = pygame.Surface((ww, wh), pygame.SRCALPHA)
+            pygame.draw.ellipse(light, (*FOG_WISP_LIGHT, 44), light.get_rect())
+            layer.blit(light, (wx - ww // 2, wy - wh // 2))
+            dark = pygame.Surface((ww, wh), pygame.SRCALPHA)
+            pygame.draw.ellipse(dark, (*FOG_WISP_DARK, 38), dark.get_rect())
+            layer.blit(dark, (wx - ww // 2 + 16, wy - wh // 2 + 9))
+
+        mask = pygame.Surface((lw, lh), pygame.SRCALPHA)
+        mask.fill((255, 255, 255, 255))
+        cell_l = self.cell / scale
+        steps = int(math.ceil((radius_cells + fade) * 2.0))
+        for k in range(steps, -1, -1):
+            dist_cells = k * 0.5
+            ratio = max(0.0, min(1.0, (dist_cells - radius_cells) / fade))
+            rr = int(round(dist_cells * cell_l))
+            if rr <= 0:
+                continue
+            pygame.draw.circle(
+                mask,
+                (255, 255, 255, int(round(255 * ratio))),
+                (int(round(hx)), int(round(hy))),
+                rr,
+            )
+        layer.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+        fog = pygame.transform.smoothscale(layer, (fw, fh))
+        prev_clip = surface.get_clip()
+        surface.set_clip(pygame.Rect(self.field_x, self.field_y, fw, fh))
+        surface.blit(fog, (self.field_x, self.field_y))
+        surface.set_clip(prev_clip)
+
+    def _render_quiz_modal(self, surface: pygame.Surface, model: GameModel) -> None:
+        """三扉门答题弹窗：冻结对局，展示题干、A/B/C 选项、倒计时与跳过按钮。"""
+        wall = model.active_gate
+        if wall is None or wall.question is None:
+            return
+        tr = self.app.tr
+        prompt_full, options = quiz.question_view(wall.question, tr)
+        dim = pygame.Surface((self.width, self.height), pygame.SRCALPHA)
+        dim.fill((4, 8, 14, 168))
+        surface.blit(dim, (0, 0))
+        card_w = 720
+        cx = self.width // 2
+        left = cx - card_w // 2
+        prompt_text, prompt_size = _fit_font_text(
+            prompt_full, 20, card_w - 40, 13, True
+        )
+        hint_text, hint_size = _fit_font_text(tr.t("quiz.hint"), 12, card_w - 36, 10)
+        opt_h = 46
+        gap = 8
+        col_w = (card_w - 32 - gap * 2) // 3
+        opt_dy = 14 + prompt_size + 12
+        time_dy = opt_dy + opt_h + 12
+        bar_dy = time_dy + 24
+        skip_dy = bar_dy + 8 + 14
+        hint_dy = skip_dy + 36 + 9
+        card_h = hint_dy + hint_size + 10
+        top = self.field_y + max(16, (self.field_h - card_h) // 2)
+        opt_y = top + opt_dy
+        time_y = top + time_dy
+        bar_rect = pygame.Rect(left + 32, top + bar_dy, card_w - 64, 8)
+        skip_w, skip_h = 220, 36
+        skip_rect = pygame.Rect(cx - skip_w // 2, top + skip_dy, skip_w, skip_h)
+        hint_y = top + hint_dy
+        pulse = 0.5 + 0.5 * math.sin(self.fx_time * 5.0)
+        border = chem.lerp_color((255, 200, 110), (255, 240, 186), pulse)
+        ui.draw_panel(
+            surface,
+            pygame.Rect(left, top, card_w, card_h),
+            fill=(10, 18, 34),
+            border=border,
+            radius=16,
+            alpha=244,
+            border_width=2,
+        )
+        ui.draw_text(
+            surface,
+            prompt_text,
+            prompt_size,
+            (255, 244, 214),
+            (cx, top + 13),
+            anchor="midtop",
+            bold=True,
+        )
+        mouse = pygame.mouse.get_pos()
+        option_rects: list[pygame.Rect] = []
+        for index, option in enumerate(options[:3]):
+            col_x = left + 16 + index * (col_w + gap)
+            box = pygame.Rect(col_x, opt_y, col_w, opt_h)
+            option_rects.append(box)
+            hovered = box.collidepoint(mouse)
+            ui.draw_panel(
+                surface,
+                box,
+                fill=(34, 56, 88) if hovered else (20, 34, 56),
+                border=(255, 224, 130) if hovered else (120, 162, 214),
+                radius=10,
+                alpha=240 if hovered else 236,
+                border_width=2 if hovered else 1,
+            )
+            ui.draw_text(
+                surface,
+                quiz.OPTION_LETTERS[index],
+                17,
+                (255, 214, 96),
+                (box.x + 18, box.centery),
+                anchor="center",
+                bold=True,
+                shadow=False,
+            )
+            max_w = col_w - 48
+            lines = _wrap_lines(option, 14, max_w, True, 2)
+            opt_size = 14
+            if lines and lines[-1].endswith("…"):
+                alt = _wrap_lines(option, 12, max_w, True, 2)
+                if (
+                    not alt
+                    or not alt[-1].endswith("…")
+                    or len(alt[-1]) > len(lines[-1])
+                ):
+                    lines, opt_size = alt, 12
+            line_h = opt_size + 4
+            ty = box.centery - (line_h * len(lines)) // 2
+            text_cx = box.x + 36 + max_w // 2
+            for line in lines:
+                ui.draw_text(
+                    surface,
+                    line,
+                    opt_size,
+                    (238, 246, 255),
+                    (text_cx, ty + line_h // 2),
+                    anchor="center",
+                    bold=True,
+                    shadow=False,
+                )
+                ty += line_h
+        remaining = max(0.0, float(model.quiz_timer))
+        ratio = 0.0
+        if model.quiz_time_limit > 0.0:
+            ratio = max(0.0, min(1.0, remaining / model.quiz_time_limit))
+        low = ratio <= 0.3
+        rate = 10.0 if low else 4.0
+        bar_col = chem.lerp_color(
+            (255, 110, 96), (255, 232, 170), 0.5 + 0.5 * math.sin(self.fx_time * rate)
+        )
+        ui.draw_text(
+            surface,
+            tr.t("quiz.time_left", seconds=f"{remaining:.1f}"),
+            15,
+            (255, 150, 128) if low else (255, 226, 150),
+            (cx, time_y),
+            anchor="midtop",
+            bold=True,
+        )
+        ui.draw_panel(
+            surface,
+            bar_rect,
+            fill=(26, 40, 62),
+            border=(70, 96, 128),
+            radius=4,
+            alpha=236,
+            border_width=1,
+        )
+        fill_w = int(round((bar_rect.w - 4) * ratio))
+        if fill_w > 0:
+            pygame.draw.rect(
+                surface,
+                bar_col,
+                pygame.Rect(bar_rect.x + 2, bar_rect.y + 2, fill_w, bar_rect.h - 4),
+                border_radius=3,
+            )
+        skip_hover = skip_rect.collidepoint(mouse)
+        ui.draw_panel(
+            surface,
+            skip_rect,
+            fill=(64, 34, 36) if skip_hover else (40, 24, 30),
+            border=(255, 168, 140) if skip_hover else (196, 120, 110),
+            radius=18,
+            alpha=240,
+            border_width=2 if skip_hover else 1,
+        )
+        ui.draw_text(
+            surface,
+            tr.t("quiz.skip"),
+            15,
+            (255, 224, 204),
+            skip_rect.center,
+            anchor="center",
+            bold=True,
+            shadow=False,
+        )
+        ui.draw_text(
+            surface,
+            hint_text,
+            hint_size,
+            (150, 172, 196),
+            (cx, hint_y),
+            anchor="midtop",
+            shadow=False,
+        )
+        self.quiz_option_rects = option_rects
+        self.quiz_skip_rect = skip_rect
+
+    def _render_badge_popup(self, surface: pygame.Surface) -> None:
+        """成就徽章弹窗：左侧滑入 0.35s → 停留 2.4s → 滑出 0.3s。"""
+        achievement_id = self._badge_current
+        if not achievement_id:
+            return
+        tr = self.app.tr
+        w, h = BADGE_CARD_SIZE
+        t = self._badge_timer
+        if t < BADGE_SLIDE_IN:
+            k = t / BADGE_SLIDE_IN
+            k = k * k * (3.0 - 2.0 * k)
+            dx = -(w + 24) * (1.0 - k)
+        elif t > BADGE_SLIDE_IN + BADGE_HOLD:
+            k = (t - BADGE_SLIDE_IN - BADGE_HOLD) / BADGE_SLIDE_OUT
+            k = max(0.0, min(1.0, k))
+            k = k * k * (3.0 - 2.0 * k)
+            dx = -(w + 24) * k
+        else:
+            dx = 0.0
+        x = int(round(self.width // 2 - w / 2 + dx))
+        y = self.field_y + 66
+        card = pygame.Surface((w, h), pygame.SRCALPHA)
+        rect = card.get_rect()
+        pygame.draw.rect(card, (18, 28, 46, 238), rect, border_radius=16)
+        pygame.draw.rect(card, (255, 214, 96, 252), rect, width=2, border_radius=16)
+        badges.draw_badge(card, (48, h // 2), 28, achievement_id, unlocked=True)
+        ui.draw_text(
+            card,
+            tr.t(f"ach.{achievement_id}.title"),
+            18,
+            (255, 236, 150),
+            (88, 12),
+            anchor="topleft",
+            bold=True,
+            shadow=False,
+        )
+        lines = _wrap_lines(tr.t(f"ach.{achievement_id}.desc"), 13, w - 100, False, 2)
+        for index, line in enumerate(lines):
+            ui.draw_text(
+                card,
+                line,
+                13,
+                (206, 218, 236),
+                (88, 40 + index * 17),
+                anchor="topleft",
+                shadow=False,
+            )
+        surface.blit(card, (x, y))
+
+    def _render_upgrade_modal(self, surface: pygame.Surface, model: GameModel) -> None:
+        """升级三选一弹窗：三张卡片（增殖链节 / 轻快移速 / 阻滞对手），满层置灰。"""
+        tr = self.app.tr
+        ucfg = self.settings.get("upgrades", {})
+        dim = pygame.Surface((self.width, self.height), pygame.SRCALPHA)
+        dim.fill((4, 8, 14, 168))
+        surface.blit(dim, (0, 0))
+        cx = self.width // 2
+        panel = pygame.Rect(cx - 500, 218, 1000, 348)
+        ui.draw_panel(
+            surface,
+            panel,
+            fill=(12, 20, 34),
+            border=(255, 214, 96),
+            radius=20,
+            alpha=244,
+            border_width=2,
+        )
+        ui.draw_text(
+            surface,
+            tr.t("upgrade.title"),
+            34,
+            (255, 226, 140),
+            (cx, 256),
+            anchor="center",
+            bold=True,
+        )
+        grow_segments = int(ucfg.get("grow_segments", 2))
+        speed_pct = int(round(float(ucfg.get("speed_bonus", 0.10)) * 100))
+        slow_pct = int(round(float(ucfg.get("slow_interval_bonus", 0.15)) * 100))
+        speed_max = int(ucfg.get("speed_max_stacks", 3))
+        slow_max = int(ucfg.get("slow_max_stacks", 2))
+        pulse = 0.5 + 0.5 * math.sin(self.fx_time * 5.0)
+        for index, choice in enumerate(UPGRADE_ORDER):
+            button = self.upgrade_buttons[index]
+            rect = button.rect
+            color = UPGRADE_COLORS.get(choice, (140, 210, 250))
+            available = model.upgrade_option_available(choice)
+            hovered = button.hovered and available
+            if not available:
+                fill = (20, 24, 32)
+                border: RGB = (68, 80, 96)
+                title_col: RGB = (128, 140, 158)
+                desc_col: RGB = (104, 116, 134)
+            else:
+                fill = (24, 40, 64) if hovered else (16, 28, 48)
+                if hovered:
+                    border = chem.lerp_color(color, (255, 255, 255), 0.3 + 0.25 * pulse)
+                else:
+                    border = color
+                title_col = (246, 250, 255)
+                desc_col = (200, 216, 236)
+            ui.draw_panel(
+                surface,
+                rect,
+                fill=fill,
+                border=border,
+                radius=18,
+                alpha=244 if hovered else 232,
+                border_width=3 if hovered else 2,
+            )
+            key_rect = pygame.Rect(rect.x + 14, rect.y + 14, 36, 28)
+            ui.draw_panel(
+                surface,
+                key_rect,
+                fill=(36, 30, 12) if available else (26, 30, 38),
+                border=color if available else (74, 84, 100),
+                radius=14,
+                alpha=236,
+                border_width=1,
+            )
+            ui.draw_text(
+                surface,
+                str(index + 1),
+                16,
+                (255, 232, 150) if available else (122, 134, 152),
+                key_rect.center,
+                anchor="center",
+                bold=True,
+                shadow=False,
+            )
+            ui.draw_text(
+                surface,
+                tr.t(f"upgrade.{choice}.title"),
+                22,
+                title_col,
+                (rect.centerx, rect.y + 78),
+                anchor="center",
+                bold=True,
+                shadow=available,
+            )
+            if not available:
+                desc_lines = [tr.t("upgrade.maxed")]
+            elif choice == "grow":
+                desc_lines = _wrap_lines(
+                    tr.t("upgrade.grow.desc", segments=grow_segments),
+                    15,
+                    rect.w - 40,
+                    False,
+                    3,
+                )
+            elif choice == "speed":
+                next_stacks = min(speed_max, model.upgrade_speed_stacks + 1)
+                desc_lines = _wrap_lines(
+                    tr.t(
+                        "upgrade.speed.desc",
+                        percent=speed_pct,
+                        stacks=next_stacks,
+                        max=speed_max,
+                    ),
+                    15,
+                    rect.w - 40,
+                    False,
+                    3,
+                )
+            else:
+                next_stacks = min(slow_max, model.upgrade_slow_stacks + 1)
+                desc_lines = _wrap_lines(
+                    tr.t(
+                        "upgrade.slow.desc",
+                        percent=slow_pct,
+                        stacks=next_stacks,
+                        max=slow_max,
+                    ),
+                    15,
+                    rect.w - 40,
+                    False,
+                    3,
+                )
+            ty = rect.y + 120
+            for line in desc_lines:
+                ui.draw_text(
+                    surface,
+                    line,
+                    15,
+                    desc_col,
+                    (rect.centerx, ty),
+                    anchor="center",
+                    shadow=False,
+                )
+                ty += 22
+        ui.draw_text(
+            surface,
+            tr.t("upgrade.hint"),
+            14,
+            (160, 180, 204),
+            (cx, 534),
+            anchor="center",
+            shadow=False,
+        )
+
     def _render_milestone_toast(self, surface: pygame.Surface) -> None:
         if self._milestone_timer <= 0.0 or not self._milestone_text:
             return
@@ -2371,6 +3692,7 @@ class GameScene(Scene):
             self.field_surface,
             (self.field_x - self.pad + ox, self.field_y - self.pad + oy),
         )
+        self._render_fog(surface, model)
         if self.flash > 0.0 and self.flash_total > 0.0:
             k = max(0.0, min(1.0, self.flash / self.flash_total))
             alpha = int(228 * (k**1.25))
@@ -2384,7 +3706,13 @@ class GameScene(Scene):
         self._render_hud(surface)
         if model.state == "running":
             self._render_milestone_toast(surface)
-        if self.paused:
+        if model.state != "game_over":
+            self._render_badge_popup(surface)
+        if self._quiz_pending():
+            self._render_quiz_modal(surface, model)
+        elif self._upgrade_pending():
+            self._render_upgrade_modal(surface, model)
+        elif self.paused:
             self._render_pause(surface)
         elif model.state == "win_pending":
             self._render_win(surface)

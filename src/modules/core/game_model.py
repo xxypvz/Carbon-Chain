@@ -21,6 +21,24 @@ V1.2 新增：对手蛇更多更快但带转向惯性；非剪断碰撞会解体
 - 易燃与燃烧：乙醇组合获得易燃状态，遇火/镁光/燃气爆燃被引燃；
 - 三态相变：干冰升华、液溴池蒸发、有毒气体云、燃气泄漏云；
 - 过饱和与结晶：浓度超过溶解度时析出可食盐晶，降温促析出、升温促回溶。
+
+第四批新增：
+- 无尽活性梯度：按分数升阶，速度与活性离子比例提升，撞上活性离子触发氧化还原反噬；
+- 化学方程式与工程师等阶：基础方程由组合反应记录，复合方程由自组装触发；
+  等阶提供窗口/得分/毒性/爆炸/反噬等增益；
+- 粒子自组装：周期性扫描稳定碳链（C4/C6/C8 一次性奖励）与游离粒子方程式；
+- 成就系统：27 项成就，事件 kind="achievement"，由应用层统一落盘；
+- 惰性气体（N₂/Ar）：稀释气云、减压解毒；惰性云内免疫点燃、毒性增长与爆炸范围降低；
+- 氧化还原护盾：吃掉强基团截断的同时获得护盾，可吞噬同角色且活性更低的对手/强基团。
+
+第五批新增：
+- 三态环境：按对局时间单向经历固相（晶体障碍 + 三扉门答题墙）→ 液相（可食微粒）→
+  气相（迷雾视野）；玩家/对手速度按介质修正；
+- 敌方蛇微粒体系：对手吃微粒或中段转化出挥发性微粒段（VOL），液/气相引信烧完
+  原地爆燃并炸断自身（头段再生，尾段可分裂为额外对手蛇）；
+- 固相三扉门答题墙：蛇头进入 3 格范围即冻结对局并弹出答题卡（倒计时作答），答对增长
+  加分、答错增加危险品或对手蛇；跳过或超时则链长 −1；随后整墙碎裂；
+- 升级三选一：升到 Lv2~Lv5 时挂起一次三选一（变长 / 提速 / 缓速）。
 """
 
 from __future__ import annotations
@@ -28,10 +46,17 @@ from __future__ import annotations
 import math
 import random
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
-from ..chemistry import OPPONENT_ION_ORDER, OPPONENT_IONS
+from .. import achievements, quiz
+from ..chemistry import (
+    OPPONENT_ION_ORDER,
+    OPPONENT_IONS,
+    redox_label,
+    redox_rank,
+    redox_role,
+)
 from ..config_store import (
     DIFFICULTIES,
     DIFFICULTY_CHOICES,
@@ -74,6 +99,8 @@ TIMED_HAZARDS = (
 )
 CONTACT_HAZARDS = ("mn2o7", "cro3", "dryice")
 MAX_IMPURITIES = 12
+MEDIUM_STAGES: tuple[str, ...] = ("solid", "liquid", "gas")
+UPGRADE_CHOICES: tuple[str, ...] = ("grow", "speed", "slow")
 
 
 def _clamp(value: float, lo: float, hi: float) -> float:
@@ -177,6 +204,9 @@ class OpponentSnake:
     """无机离子对手蛇：cells[0] 为头；ions 与 cells 等长，记录每个节段的离子类型。
 
     turn_straight 是转向惯性：刚转弯后必须直行的剩余步数。
+    vol_timers 与 ions 等长：微粒段（VOL）的引信剩余秒数，非微粒段为 0；
+    vol_grows 记录对手吃微粒后待长出的微粒尾节数；
+    regrow_remaining/regrow_timer 为被炸断后的再生计数与节拍计时。
     """
 
     cells: list[tuple[int, int]]
@@ -186,6 +216,10 @@ class OpponentSnake:
     grow_acc: float = 0.0
     growing: int = 0
     turn_straight: int = 0
+    vol_timers: list[float] = field(default_factory=list)
+    vol_grows: int = 0
+    regrow_remaining: int = 0
+    regrow_timer: float = 0.0
 
 
 @dataclass
@@ -245,6 +279,27 @@ class PendingBurst:
     target: Any = None
 
 
+@dataclass
+class Obstacle:
+    """固相析出的晶体障碍：占一格，玩家撞上受一级截断并击碎，进入液相后溶解。"""
+
+    x: int
+    y: int
+    variant: int = 0
+
+
+@dataclass
+class GateWall:
+    """固相三扉门答题墙：两端为实心墙（同时登记在 obstacles），中间三格为门 A/B/C。"""
+
+    ends: list[tuple[int, int]]
+    gates: list[tuple[int, int]]
+    question: Any = None
+    state: str = "idle"  # idle | active | done
+    penalty: str = "hazard"  # hazard | opponent
+    axis: str = "h"
+
+
 class GameModel:
     """一局游戏的全部规则与状态。
 
@@ -267,6 +322,7 @@ class GameModel:
         mode: str = "goal",
         difficulty: str = "normal",
         custom: dict[str, Any] | None = None,
+        achievement_state: dict[str, Any] | None = None,
     ) -> None:
         self.difficulty = difficulty if difficulty in DIFFICULTY_CHOICES else "normal"
         presets = settings.get("difficulties")
@@ -336,6 +392,17 @@ class GameModel:
         self.pools: list[LiquidPool] = []
         self.crystals: list[SaltCrystal] = []
         self.pending_bursts: list[PendingBurst] = []
+        # 第五批：三态环境 / 微粒 / 答题墙
+        self.obstacles: list[Obstacle] = []
+        self.gate_walls: list[GateWall] = []
+        self.particles: list[FieldItem] = []
+        self._quiz_bank: list[Any] = []
+        self._quiz_used: set[str] = set()
+        self.active_gate: GateWall | None = None
+        self.quiz_time_limit = float(
+            self.cfg.get("medium", {}).get("gate_time_seconds", 15.0)
+        )
+        self.quiz_timer = 0.0
 
         temp_cfg = settings["temperature"]
         self.temp = float(temp_cfg["start"])
@@ -367,6 +434,55 @@ class GameModel:
                 if len(pair) == 2:
                     self._reaction_pairs[frozenset((str(pair[0]), str(pair[1])))] = rid
 
+        # 第四批：方程式 / 等阶 / 无尽活性 / 氧化还原护盾 / 惰性气体 / 自组装 / 成就统计
+        self.achievement_state = achievement_state
+        equations = settings.get("equations", [])
+        self.equations: list[dict[str, Any]] = [
+            eq for eq in equations if isinstance(eq, dict) and "id" in eq
+        ]
+        self._eq_by_id: dict[str, dict[str, Any]] = {
+            str(eq["id"]): eq for eq in self.equations
+        }
+        self.endless_stage = 1
+        self.level = 1
+        self.credits = 0
+        self.equation_counts: dict[str, int] = {}
+        self._equation_cooldown: dict[str, float] = {}
+        self.redox_shield: dict[str, Any] | None = None
+        self.inert_pressure = 0.0
+        self._assembly_timer = float(
+            settings.get("assembly", {}).get("scan_interval", 2.0)
+        )
+        self._chain_rewards: set[int] = set()
+        # 第五批：升级三选一
+        self.upgrade_speed_stacks = 0
+        self.upgrade_slow_stacks = 0
+        self.pending_upgrades: list[int] = []
+        self.stats: dict[str, Any] = {
+            "food_eaten": 0,
+            "drop_eaten": 0,
+            "crystal_eaten": 0,
+            "strong_eaten": 0,
+            "inert_eaten": 0,
+            "equations": 0,
+            "equations_advanced": 0,
+            "equations_precise": 0,
+            "combos": 0,
+            "combos_window": 0,
+            "combos_chain": 0,
+            "equations_assembly": 0,
+            "fuse_disarms": 0,
+            "poison_recoveries": 0,
+            "max_carbon_chain": 0,
+            "max_chain_stability": 0.0,
+            "endless_max_stage": 1,
+            "level": 1,
+            "max_length": length,
+            "swallows": 0,
+            "redox_backlashes": 0,
+            "cleaves": 0,
+        }
+
         self.forced_straight = 0
         self.tension = 0
 
@@ -374,6 +490,7 @@ class GameModel:
         self.won = False
         self.game_over_reason: str | None = None
         self.time = 0.0
+        self._medium_last = self.medium_stage
         self.events: list[dict[str, Any]] = []
 
         if injected_group and injected_group in settings["groups"]:
@@ -460,7 +577,7 @@ class GameModel:
         mult = 1.0
         if self.catalyst_timer > 0:
             mult *= float(self.cfg["catalyst"]["speed_multiplier"])
-        if self.pressure >= float(self.cfg["pressure"]["slow_threshold"]):
+        if self.partial_pressure >= float(self.cfg["pressure"]["slow_threshold"]):
             mult *= float(self.cfg["pressure"]["slow_factor"])
         if self.in_impurity:
             mult *= float(self.cfg["hazards"]["he"].get("impurity_slow", 0.7))
@@ -475,11 +592,138 @@ class GameModel:
             mult *= float(self.cfg["flammable"]["speed_mult"])
         if self._head_in_clouds(tuple(tox_cfg.get("toxic_gases", ()))):
             mult *= float(tox_cfg["cloud_slow"])
+        mult *= self._stage_speed_mult()
+        mult *= self._medium_player_mult()
+        mult *= self._upgrade_speed_mult()
         return base * mult
 
     @property
     def consume_remaining(self) -> float:
         return max(0.0, self.consuming_timer)
+
+    @property
+    def partial_pressure(self) -> float:
+        """有效分压：总压扣除惰性气体压力，用于压力减速与掉尾判定。"""
+        return max(0.0, self.pressure - self.inert_pressure)
+
+    @property
+    def redox_shield_active(self) -> bool:
+        return (
+            self.redox_shield is not None
+            and float(self.redox_shield.get("timer", 0.0)) > 0.0
+        )
+
+    @property
+    def active_ratio(self) -> float:
+        """当前无尽阶数下对手活性离子的占比（达标模式恒为 0）。"""
+        if self.mode != "endless":
+            return 0.0
+        cfg = self.cfg.get("endless", {})
+        base = float(cfg.get("active_ratio_base", 0.15))
+        cap = float(cfg.get("active_ratio_max", 0.85))
+        return _clamp(base * (self.endless_stage - 1), 0.0, cap)
+
+    def _stage_speed_mult(self) -> float:
+        if self.mode != "endless":
+            return 1.0
+        cfg = self.cfg.get("endless", {})
+        per = float(cfg.get("speed_mult_per_stage", 0.06))
+        return 1.0 + per * (self.endless_stage - 1)
+
+    @property
+    def medium_stage(self) -> str:
+        """当前介质：固相 → 液相 → 气相，按对局时间单向推进；关闭时恒为液相。"""
+        mcfg = self.cfg.get("medium", {})
+        if not mcfg.get("enabled", True):
+            return "liquid"
+        solid = float(mcfg.get("solid_duration", 35.0))
+        liquid = float(mcfg.get("liquid_duration", 40.0))
+        if self.time < solid:
+            return "solid"
+        if self.time < solid + liquid:
+            return "liquid"
+        return "gas"
+
+    @property
+    def visibility_radius(self) -> float | None:
+        """气相迷雾视野半径（格）；非气相或关闭介质时为 None。"""
+        mcfg = self.cfg.get("medium", {})
+        if not mcfg.get("enabled", True):
+            return None
+        if self.medium_stage != "gas":
+            return None
+        return float(mcfg.get("fog_radius", 7.0))
+
+    def _medium_mult(self, stage: str, who: str) -> float:
+        mcfg = self.cfg.get("medium", {})
+        if not mcfg.get("enabled", True):
+            return 1.0
+        return max(0.05, float(mcfg.get(f"{stage}_speed_{who}", 1.0)))
+
+    def _medium_player_mult(self) -> float:
+        return self._medium_mult(self.medium_stage, "player")
+
+    def _medium_opponent_mult(self) -> float:
+        return self._medium_mult(self.medium_stage, "opponent")
+
+    def _upgrade_speed_mult(self) -> float:
+        if self.upgrade_speed_stacks <= 0:
+            return 1.0
+        bonus = float(self.cfg.get("upgrades", {}).get("speed_bonus", 0.10))
+        return 1.0 + bonus * self.upgrade_speed_stacks
+
+    def _upgrade_slow_mult(self) -> float:
+        if self.upgrade_slow_stacks <= 0:
+            return 1.0
+        bonus = float(self.cfg.get("upgrades", {}).get("slow_interval_bonus", 0.15))
+        return 1.0 + bonus * self.upgrade_slow_stacks
+
+    @property
+    def opponent_interval(self) -> float:
+        """对手蛇实际移动间隔：基础间隔 ÷ 介质速度系数 × 缓速升级倍率。"""
+        base = max(1e-6, float(self.cfg["opponent"]["move_interval"]))
+        return base / self._medium_opponent_mult() * self._upgrade_slow_mult()
+
+    def _weak_bond_keep(self) -> int:
+        """对手蛇非头部保证保留的强离子（弱键）数量；无尽高阶逐步减少。"""
+        if self.mode != "endless":
+            return 1
+        cfg = self.cfg.get("endless", {})
+        base = int(cfg.get("weak_bond_base", 2))
+        decay = max(1, int(cfg.get("weak_bond_decay_steps", 2)))
+        return max(0, base - (self.endless_stage - 1) // decay)
+
+    def _combo_window(self) -> float:
+        window = float(self.cfg["reactions"]["window"])
+        if self.level >= 2:
+            window *= float(
+                self.cfg.get("levels", {}).get("lv2", {}).get("combo_window_mult", 1.0)
+            )
+        return window
+
+    def _add_score(self, base: float, reaction: bool = False) -> int:
+        """按等阶增益把基础分换算为实际得分并计入总分。"""
+        mult = 1.0
+        levels = self.cfg.get("levels", {})
+        if self.level >= 5:
+            mult *= float(levels.get("lv5", {}).get("score_mult", 1.0))
+        if reaction and self.level >= 2:
+            mult *= float(levels.get("lv2", {}).get("reaction_score_mult", 1.0))
+        gain = int(math.floor(float(base) * mult + 0.5 + 1e-9))
+        if gain < 0:
+            gain = 0
+        self.score += gain
+        return gain
+
+    def _scaled_explosion_temp(self, delta: float) -> float:
+        """Lv4 反应工程师：正升温爆炸折减。"""
+        if delta > 0.0 and self.level >= 4:
+            delta *= float(
+                self.cfg.get("levels", {})
+                .get("lv4", {})
+                .get("explosion_temp_mult", 1.0)
+            )
+        return delta
 
     def _head_in_cloud(self, kind: str) -> bool:
         head = self.segments[0]
@@ -533,7 +777,14 @@ class GameModel:
         """推进一帧逻辑，dt 为秒。仅在 running 状态下模拟。"""
         if self.state != "running" or dt <= 0:
             return
+        if self.active_gate is not None:
+            # 答题弹窗期间冻结全部模拟，只推进倒计时；超时按跳过结算
+            self.quiz_timer = max(0.0, self.quiz_timer - dt)
+            if self.quiz_timer <= 0.0:
+                self.skip_gate("timeout")
+            return
         self.time += dt
+        self._update_medium(dt)
         self.explosions = [
             ExplosionFx(ex.x, ex.y, ex.radius, ex.ttl - dt, ex.total, ex.source)
             for ex in self.explosions
@@ -581,6 +832,10 @@ class GameModel:
         self._update_timers(dt)
         if self.state != "running":
             return
+        self._update_gate_walls()
+        if self.active_gate is not None:
+            return
+        self._update_particles(dt)
         self._update_fh(dt)
         if self.state != "running":
             return
@@ -593,6 +848,18 @@ class GameModel:
             self.move_acc -= 1.0
             self.step()
             guard += 1
+        if self.state != "running":
+            return
+        self._assembly_timer -= dt
+        if self._assembly_timer <= 0.0:
+            interval = max(
+                0.1, float(self.cfg.get("assembly", {}).get("scan_interval", 2.0))
+            )
+            self._assembly_timer = interval
+            self._evaluate_assembly()
+            if self.state != "running":
+                return
+        self._refresh_progress()
 
     def step(self) -> None:
         """执行单步移动（update 按节拍调用；单元测试也可直接调用）。"""
@@ -656,6 +923,10 @@ class GameModel:
         prev_tail_token = self._segment_token(tail)
         self.segments.insert(0, Segment(nx, ny))
 
+        if self._hit_obstacle(nx, ny):
+            if self.state != "running":
+                return
+
         grow = 0
         tag: str | None = None
         ion: str | None = None
@@ -667,7 +938,8 @@ class GameModel:
             if group_def.get("attach") in ("main", "side"):
                 tag = food.type_id
             self._on_eat(food.type_id, nx, ny)
-            token = food.type_id
+            if group_def.get("effect") != "inert":
+                token = food.type_id
             if self.state != "running":
                 return
         drop = self._pop_drop_at(nx, ny)
@@ -684,6 +956,14 @@ class GameModel:
             grow += self._on_eat_crystal(crystal, nx, ny)
             if self.state != "running":
                 return
+        particle = self._pop_item_at(self.particles, nx, ny)
+        if particle is not None:
+            gain = self._add_score(
+                int(self.cfg.get("medium", {}).get("particle_score", 1))
+            )
+            self.events.append(
+                {"kind": "eat_particle", "x": nx, "y": ny, "score": gain}
+            )
         if grow > 0:
             self.segments.append(Segment(tail.x, tail.y, tag, ion))
         if token is not None and self.state == "running":
@@ -693,8 +973,16 @@ class GameModel:
 
         strong = self._pop_item_at(self.strongs, nx, ny)
         if strong is not None:
+            self.stats["strong_eaten"] += 1
             tier = int(self.cfg["strongs"][strong.type_id]["tier"])
-            self._apply_tier(tier)
+            role = redox_role(strong.type_id)
+            rank = redox_rank(strong.type_id)
+            if role is not None and self._redox_shield_swallows(role, rank):
+                self._swallow(strong.type_id, role, rank, nx, ny, "field")
+            else:
+                self._apply_tier(tier)
+                if self.state == "running" and role is not None:
+                    self._grant_redox_shield(role, rank, redox_label(strong.type_id))
             if self.state != "running":
                 return
 
@@ -712,15 +1000,21 @@ class GameModel:
             return
 
         self._check_win()
+        self._refresh_progress()
 
     def _on_eat(self, type_id: str, x: int, y: int) -> None:
         group_def = self.cfg["groups"][type_id]
+        if group_def.get("effect") == "inert" or type_id in self.cfg.get(
+            "inert", {}
+        ).get("gases", []):
+            self._eat_inert(type_id, x, y, group_def)
+            return
         mult = 1
         if self.catalyst_timer > 0:
             mult = int(self.cfg["catalyst"]["score_multiplier"])
-        gain = int(group_def.get("score", 1)) * mult
-        self.score += gain
+        gain = self._add_score(int(group_def.get("score", 1)) * mult)
         self.eaten_count += 1
+        self.stats["food_eaten"] += 1
 
         if self.consuming_timer > 0:
             self.consuming_timer = 0.0
@@ -742,6 +1036,7 @@ class GameModel:
                 float(pressure_cfg["min"]),
                 float(pressure_cfg["max"]),
             )
+            self.inert_pressure = min(self.inert_pressure, self.pressure)
 
         effect = group_def.get("effect")
         if effect == "catalyst":
@@ -783,6 +1078,78 @@ class GameModel:
             if not self._spawn_food():
                 break
 
+    def _eat_inert(
+        self, type_id: str, x: int, y: int, group_def: dict[str, Any]
+    ) -> None:
+        """吃下惰性气体：不计催化倍率、不参与组合反应，稀释场上气云。"""
+        gain = self._add_score(int(group_def.get("score", 1)))
+        self.eaten_count += 1
+        self.stats["food_eaten"] += 1
+        self.stats["inert_eaten"] += 1
+        if self.consuming_timer > 0:
+            self.consuming_timer = 0.0
+            self.consume_tick = 0.0
+            self.events.append({"kind": "consume_end"})
+        diluted = self._apply_inert_dilution(x, y)
+        self.events.append(
+            {
+                "kind": "eat",
+                "group": type_id,
+                "score": gain,
+                "x": x,
+                "y": y,
+                "mult": 1,
+            }
+        )
+        self.events.append(
+            {
+                "kind": "inert",
+                "gas": type_id,
+                "x": x,
+                "y": y,
+                "score": gain,
+                "diluted": diluted,
+                "toxicity": self.toxicity,
+                "pressure": self.pressure,
+                "inert_pressure": self.inert_pressure,
+            }
+        )
+        if self.eaten_count % int(self.cfg["gameplay"]["speed_step_every"]) == 0:
+            self.events.append({"kind": "speed_up"})
+        target = int(self.cfg["spawn"]["food_target"])
+        while len(self.foods) < target:
+            if not self._spawn_food():
+                break
+
+    def _apply_inert_dilution(self, x: int, y: int) -> int:
+        """惰性稀释：非惰性气云半径与时长打折，降浓度/毒性，升总压与惰性分压，并留下惰性云。"""
+        cfg = self.cfg.get("inert", {})
+        shrink = float(cfg.get("cloud_shrink", 0.25))
+        ttl_cut = float(cfg.get("cloud_ttl_cut", 0.25))
+        min_r = float(cfg.get("cloud_min_radius", 0.6))
+        diluted = 0
+        kept: list[GasCloud] = []
+        for cloud in self.clouds:
+            if cloud.kind == "inert":
+                kept.append(cloud)
+                continue
+            cloud.radius = max(min_r, cloud.radius * (1.0 - shrink))
+            cloud.ttl = cloud.ttl * (1.0 - ttl_cut)
+            diluted += 1
+            if cloud.ttl > 0.0:
+                kept.append(cloud)
+        self.clouds = kept
+        self._add_conc(-float(cfg.get("conc_reduce", 8.0)))
+        self._change_toxicity(-float(cfg.get("toxicity_reduce", 4.0)))
+        p_gain = float(cfg.get("pressure_gain", 5.0))
+        p_max = float(self.cfg["pressure"]["max"])
+        self.pressure = min(p_max, self.pressure + p_gain)
+        self.inert_pressure = min(self.pressure, self.inert_pressure + p_gain)
+        radius = float(cfg.get("cloud_radius", 2.4))
+        ttl = float(cfg.get("cloud_ttl", 4.0))
+        self.clouds.append(GasCloud("inert", float(x), float(y), radius, ttl, ttl))
+        return diluted
+
     def _pop_item_at(self, items: list[FieldItem], x: int, y: int) -> FieldItem | None:
         for index, item in enumerate(items):
             if item.x == x and item.y == y:
@@ -800,9 +1167,9 @@ class GameModel:
         mult = 1
         if self.catalyst_timer > 0:
             mult = int(self.cfg["catalyst"]["score_multiplier"])
-        gain = max(1, int(drop.score)) * mult
-        self.score += gain
+        gain = self._add_score(max(1, int(drop.score)) * mult)
         self.eaten_count += 1
+        self.stats["drop_eaten"] += 1
         self._add_conc(float(self.cfg["phase"]["drop_conc"]))
         if self.consuming_timer > 0:
             self.consuming_timer = 0.0
@@ -835,9 +1202,9 @@ class GameModel:
         mult = 1
         if self.catalyst_timer > 0:
             mult = int(self.cfg["catalyst"]["score_multiplier"])
-        gain = int(phase["crystal_score"]) * mult
-        self.score += gain
+        gain = self._add_score(int(phase["crystal_score"]) * mult)
         self.eaten_count += 1
+        self.stats["crystal_eaten"] += 1
         if self.consuming_timer > 0:
             self.consuming_timer = 0.0
             self.consume_tick = 0.0
@@ -863,7 +1230,7 @@ class GameModel:
     # ------------------------------------------------------------------ 组合反应
 
     def _prune_recent(self) -> None:
-        window = float(self.cfg["reactions"]["window"])
+        window = self._combo_window()
         cutoff = self.time - window
         while self.recent_eaten and self.recent_eaten[0][1] < cutoff:
             self.recent_eaten.popleft()
@@ -899,7 +1266,7 @@ class GameModel:
             return
         reactions = self.cfg["reactions"]
         self._prune_recent()
-        window = float(reactions["window"])
+        window = self._combo_window()
         # 1) 时间窗：与最近吃下的未反应搭档配对（倒序取最近一个）
         for index in range(len(self.recent_eaten) - 1, -1, -1):
             other, eaten_at = self.recent_eaten[index]
@@ -949,7 +1316,7 @@ class GameModel:
                 self.shield = True
                 self.events.append({"kind": "shield"})
         gain *= mult
-        self.score += gain
+        gain = self._add_score(gain, reaction=True)
         if rcfg.get("conc"):
             self._add_conc(float(rcfg["conc"]))
         if rcfg.get("temp"):
@@ -966,6 +1333,7 @@ class GameModel:
                 float(pressure_cfg["min"]),
                 float(pressure_cfg["max"]),
             )
+            self.inert_pressure = min(self.inert_pressure, self.pressure)
         if rcfg.get("flammable"):
             self.flammable_timer = max(self.flammable_timer, float(rcfg["flammable"]))
         if rcfg.get("toxicity"):
@@ -973,6 +1341,14 @@ class GameModel:
         self.events.append(
             {"kind": "combo", "id": rid, "x": x, "y": y, "score": gain, "via": via}
         )
+        self.stats["combos"] += 1
+        if via == "window":
+            self.stats["combos_window"] += 1
+        elif via == "chain":
+            self.stats["combos_chain"] += 1
+        eq = self._eq_by_id.get(rid)
+        if eq is not None:
+            self._record_equation(rid, eq, via)
         if rid == "redox":
             self.events.append({"kind": "redox", "x": x, "y": y})
         elif rid == "neutralize" and self.state == "running":
@@ -993,9 +1369,24 @@ class GameModel:
 
     # ------------------------------------------------------------------ 中毒
 
-    def _change_toxicity(self, delta: float) -> None:
+    def _toxicity_gain_mult(self) -> float:
+        """正向毒性增量的折算系数：Lv3 合成技师 ×0.7，惰性云内 ×0.5。"""
+        mult = 1.0
+        if self.level >= 3:
+            mult *= float(
+                self.cfg.get("levels", {})
+                .get("lv3", {})
+                .get("toxicity_growth_mult", 1.0)
+            )
+        if self._head_in_cloud("inert"):
+            mult *= float(self.cfg.get("inert", {}).get("toxicity_gain_mult", 0.5))
+        return mult
+
+    def _change_toxicity(self, delta: float, pre_scaled: bool = False) -> None:
         cfg = self.cfg["toxicity"]
         before = self.toxicity
+        if delta > 0.0 and not pre_scaled:
+            delta *= self._toxicity_gain_mult()
         self.toxicity = _clamp(before + delta, 0.0, float(cfg["max"]))
         if self.toxicity == before:
             return
@@ -1013,6 +1404,8 @@ class GameModel:
                     "y": head.y,
                 }
             )
+        elif old_level > 0 and new_level == 0 and delta < 0.0:
+            self.stats["poison_recoveries"] += 1
         if self.toxicity >= float(cfg["max"]) - 1e-9 and self.state == "running":
             self._game_over("poison")
 
@@ -1072,6 +1465,7 @@ class GameModel:
         self.fuse_kind = None
         self.fuse_timer = 0.0
         self.fuse_total = 0.0
+        self.stats["fuse_disarms"] += 1
         head = self.segments[0]
         self.events.append(
             {"kind": "fuse_disarm", "reason": reason, "x": head.x, "y": head.y}
@@ -1097,6 +1491,8 @@ class GameModel:
         head = self.segments[0]
         cx, cy = float(head.x), float(head.y)
         radius = float(cfg["radius"]) * self.blast_scale
+        if self._head_in_cloud("inert"):
+            radius *= float(self.cfg.get("inert", {}).get("blast_radius_mult", 0.8))
         fx_time = float(self.cfg["fh"]["explosion_fx_time"])
         self.explosions.append(ExplosionFx(cx, cy, radius, fx_time, fx_time, kind))
         self.events.append(
@@ -1111,7 +1507,7 @@ class GameModel:
         )
         temp_cfg = self.cfg["temperature"]
         self.temp = _clamp(
-            self.temp + float(cfg.get("temp", 0.0)),
+            self.temp + self._scaled_explosion_temp(float(cfg.get("temp", 0.0))),
             float(temp_cfg["min"]),
             float(temp_cfg["max"]),
         )
@@ -1137,8 +1533,7 @@ class GameModel:
         self._trigger_chain(cx, cy, radius)
 
     def _add_chain_score(self, x: float, y: float) -> None:
-        score = int(self.cfg["delayed"].get("chain_score", 2))
-        self.score += score
+        score = self._add_score(int(self.cfg["delayed"].get("chain_score", 2)))
         self.events.append(
             {"kind": "chain", "x": float(x), "y": float(y), "score": score}
         )
@@ -1256,6 +1651,9 @@ class GameModel:
     def _ignite_player(self, source: str) -> None:
         if self.burning_timer > 0.0 or self.state != "running":
             return
+        if self._head_in_cloud("inert"):
+            # 惰性气体云内无法被引燃
+            return
         self.burning_timer = float(self.cfg["flammable"]["burn_duration"])
         self.burning_tick = 0.0
         self.flammable_timer = 0.0
@@ -1282,6 +1680,9 @@ class GameModel:
             self.burning_tick = 0.0
             return
         head = self.segments[0]
+        if self._head_in_cloud("inert"):
+            self._extinguish("inert")
+            return
         if self._head_in_cloud("co2"):
             self._extinguish("co2")
             return
@@ -1367,8 +1768,21 @@ class GameModel:
             frac = self.rng.uniform(lo, hi)
             cut = max(1, int(n * frac))
             cut = min(cut, n - 1)
+            softened = False
+            if cut > 1 and self.level >= 4:
+                chance = float(
+                    self.cfg.get("levels", {})
+                    .get("lv4", {})
+                    .get("tier1_soften_chance", 0.0)
+                )
+                if chance > 0.0 and self.rng.random() < chance:
+                    cut = 1
+                    softened = True
             removed = self._remove_tail(cut)
-            self.events.append({"kind": "truncate", "tier": 1, "removed": removed})
+            event: dict[str, Any] = {"kind": "truncate", "tier": 1, "removed": removed}
+            if softened:
+                event["softened"] = True
+            self.events.append(event)
             self._check_length_lost()
             return
         cut = max(1, math.ceil(n * float(gameplay["truncate_tier2_frac"])))
@@ -1428,7 +1842,8 @@ class GameModel:
                 self.pressure - float(pressure_cfg["decay_per_sec"]) * dt,
             )
             self.pressure_drain_acc = 0.0
-        if self.pressure >= float(pressure_cfg["max"]) - 1e-9:
+        self.inert_pressure = min(self.inert_pressure, self.pressure)
+        if self.partial_pressure >= float(pressure_cfg["max"]) - 1e-9:
             self.pressure_drain_acc += dt * float(pressure_cfg["drain_per_sec"])
             while self.pressure_drain_acc >= 1.0 and self.state == "running":
                 self.pressure_drain_acc -= 1.0
@@ -1444,6 +1859,25 @@ class GameModel:
             self.hit_cooldown = max(0.0, self.hit_cooldown - dt)
         if self.protect_timer > 0:
             self.protect_timer = max(0.0, self.protect_timer - dt)
+        if self.redox_shield is not None:
+            self.redox_shield["timer"] = float(self.redox_shield.get("timer", 0.0)) - dt
+            if float(self.redox_shield["timer"]) <= 0.0:
+                info = self.redox_shield
+                self.redox_shield = None
+                head = self.segments[0]
+                self.events.append(
+                    {
+                        "kind": "redox_shield_end",
+                        "role": info.get("role"),
+                        "label": info.get("label"),
+                        "x": head.x,
+                        "y": head.y,
+                    }
+                )
+        if self.inert_pressure > 0.0:
+            decay = float(self.cfg.get("inert", {}).get("pressure_decay_per_sec", 2.0))
+            self.inert_pressure = max(0.0, self.inert_pressure - decay * dt)
+        self.inert_pressure = min(self.inert_pressure, self.pressure)
 
         if self.consuming_timer > 0:
             self.consuming_timer -= dt
@@ -1476,12 +1910,15 @@ class GameModel:
         temp = max(temp - float(node_cfg["cool_amount"]), comfort_min)
         self.temp = min(temp, comfort_max)
         self.pressure = float(self.cfg["pressure"]["min"])
+        self.inert_pressure = 0.0
         self.pressure_drain_acc = 0.0
         self.protect_timer = float(node_cfg["protect_time"])
         self.events.append({"kind": "node"})
         self.node = None
         self.node_cooldown = float(node_cfg["cooldown"])
         # 节点同时解毒清零、拆除随身引信、熄灭燃烧（降温本身也会促成过饱和析晶）
+        if self.toxicity > 0.0:
+            self.stats["poison_recoveries"] += 1
         self.toxicity = 0.0
         self.poison_tick = 0.0
         self._disarm_fuse("node")
@@ -1603,6 +2040,8 @@ class GameModel:
         """通用爆燃结算：特效、蛇头命中（失败/护盾）、蛇身命中（分级截断）、升温、连锁引爆。"""
         if scale:
             radius = radius * self.blast_scale
+        if self._head_in_cloud("inert"):
+            radius *= float(self.cfg.get("inert", {}).get("blast_radius_mult", 0.8))
         if fx_time is None:
             fx_time = float(self.cfg["fh"]["explosion_fx_time"])
         self.explosions.append(ExplosionFx(cx, cy, radius, fx_time, fx_time, source))
@@ -1616,6 +2055,7 @@ class GameModel:
                 "tier": tier,
             }
         )
+        self._clear_obstacles_in_blast(cx, cy, radius)
         if chained:
             self._add_chain_score(cx, cy)
         if temp_delta and any(
@@ -1623,7 +2063,9 @@ class GameModel:
         ):
             temp_cfg = self.cfg["temperature"]
             self.temp = _clamp(
-                self.temp + temp_delta, float(temp_cfg["min"]), float(temp_cfg["max"])
+                self.temp + self._scaled_explosion_temp(temp_delta),
+                float(temp_cfg["min"]),
+                float(temp_cfg["max"]),
             )
         head = self.segments[0]
         if self._in_blast(head.x, head.y, cx, cy, radius):
@@ -1800,7 +2242,8 @@ class GameModel:
             if any(self._in_blast(s.x, s.y, x, y, radius) for s in self.segments):
                 temp_cfg = self.cfg["temperature"]
                 self.temp = _clamp(
-                    self.temp + float(cfg.get("temp", 8.0)),
+                    self.temp
+                    + self._scaled_explosion_temp(float(cfg.get("temp", 8.0))),
                     float(temp_cfg["min"]),
                     float(temp_cfg["max"]),
                 )
@@ -2338,12 +2781,22 @@ class GameModel:
                     self.opponent_respawn_timer = 0.5
         else:
             self.opponent_respawn_timer = 0.0
-        interval = max(1e-6, float(op_cfg["move_interval"]))
+        interval = self.opponent_interval
         grow_interval = max(1e-6, float(op_cfg.get("grow_interval", 7.0)))
         max_len = int(op_cfg.get("max_length", 14))
         for opponent in list(self.opponents):
             if self.state != "running":
                 return
+            if opponent not in self.opponents:
+                continue
+            self._tick_opponent_vol(opponent, dt)
+            if self.state != "running":
+                return
+            if opponent not in self.opponents:
+                continue
+            self._tick_opponent_regrow(opponent, dt)
+            if opponent not in self.opponents:
+                continue
             opponent.move_acc += dt
             guard = 0
             while (
@@ -2357,18 +2810,115 @@ class GameModel:
                     opponent.growing += 1
                 guard += 1
 
+    def _safe_ion(self) -> str:
+        """从稳定旁观离子池随机取一个（非强离子、非活性离子）。"""
+        pool = ("Na", "K", "Cl", "NO3", "SO4")
+        return pool[self.rng.randrange(len(pool))]
+
+    def _active_pool(self) -> list[str]:
+        cfg = self.cfg.get("endless", {})
+        pool = list(cfg.get("active_oxidizers", [])) + list(
+            cfg.get("active_reducers", [])
+        )
+        return [ion for ion in pool if ion in OPPONENT_IONS] or ["act_MnO4"]
+
+    def _random_active_ion(self) -> str:
+        pool = self._active_pool()
+        return pool[self.rng.randrange(len(pool))]
+
+    @staticmethod
+    def _is_strong_ion(ion: str) -> bool:
+        return bool(OPPONENT_IONS.get(ion, {}).get("strong"))
+
+    def _medium_enabled(self) -> bool:
+        return bool(self.cfg.get("medium", {}).get("enabled", True))
+
     def _make_ions(self, length: int) -> list[str]:
-        """按离子循环顺序生成长度为 length 的离子序列，保证非头部至少一个强离子。"""
+        """按离子循环顺序生成长度为 length 的离子序列。
+
+        达标模式与旧版一致：非头部至少一个强离子。
+        无尽模式按阶数控制弱键强离子保留数量，并让部分节段变为活性离子。
+        液/气相（且介质开启）时中段替换为一节挥发性微粒 VOL。
+        """
         order = OPPONENT_ION_ORDER
         offset = self.rng.randrange(len(order))
         ions = [order[(offset + i) % len(order)] for i in range(length)]
-        if length >= 2 and not any(
-            OPPONENT_IONS.get(ions[i], {}).get("strong") for i in range(1, length)
+        if self.mode != "endless":
+            if length >= 2 and not any(
+                self._is_strong_ion(ions[i]) for i in range(1, length)
+            ):
+                ions[min(2, length - 1)] = "MnO4"
+        else:
+            keep = self._weak_bond_keep()
+            strong_pos = [i for i in range(1, length) if self._is_strong_ion(ions[i])]
+            # 超出保留数的强离子改为稳定旁观离子（从尾部先降级）
+            for i in reversed(strong_pos[keep:]):
+                ions[i] = self._safe_ion()
+            # 不足保留数时从靠前位置补上强离子
+            idx = 2
+            while (
+                len([i for i in range(1, length) if self._is_strong_ion(ions[i])])
+                < keep
+                and idx < length
+            ):
+                if not self._is_strong_ion(ions[idx]):
+                    ions[idx] = "MnO4"
+                idx += 1
+            ratio = self.active_ratio
+            if ratio > 0.0 and length >= 2:
+                target = min(length - 1, int(round((length - 1) * ratio)))
+                candidates = [
+                    i for i in range(1, length) if not self._is_strong_ion(ions[i])
+                ]
+                self.rng.shuffle(candidates)
+                for i in candidates[:target]:
+                    ions[i] = self._random_active_ion()
+        if (
+            length >= 2
+            and self._medium_enabled()
+            and self.medium_stage in ("liquid", "gas")
         ):
-            ions[min(2, length - 1)] = "MnO4"
+            ions[min(length // 2, length - 1)] = "VOL"
         return ions
 
+    def _sync_opponent_activity(self, opponent: OpponentSnake) -> None:
+        """升阶后调整场上对手蛇：削减多余弱键强离子，补足活性离子比例。"""
+        if self.mode != "endless":
+            return
+        n = len(opponent.ions)
+        if n < 2:
+            return
+        keep = self._weak_bond_keep()
+        strong_pos = [
+            i
+            for i in range(1, n)
+            if self._is_strong_ion(opponent.ions[i]) and opponent.ions[i] != "VOL"
+        ]
+        for i in reversed(strong_pos[keep:]):
+            opponent.ions[i] = self._safe_ion()
+        ratio = self.active_ratio
+        target = min(n - 1, int(round((n - 1) * ratio)))
+        active_pos = [
+            i
+            for i in range(1, n)
+            if OPPONENT_IONS.get(opponent.ions[i], {}).get("active")
+        ]
+        deficit = target - len(active_pos)
+        if deficit > 0:
+            candidates = [
+                i
+                for i in range(1, n)
+                if not OPPONENT_IONS.get(opponent.ions[i], {}).get("active")
+                and not self._is_strong_ion(opponent.ions[i])
+            ]
+            self.rng.shuffle(candidates)
+            for i in candidates[:deficit]:
+                opponent.ions[i] = self._random_active_ion()
+
     def _new_ion(self) -> str:
+        ratio = self.active_ratio
+        if ratio > 0.0 and self.rng.random() < ratio:
+            return self._random_active_ion()
         return OPPONENT_ION_ORDER[self.rng.randrange(len(OPPONENT_ION_ORDER))]
 
     def _spawn_opponent(self) -> bool:
@@ -2401,7 +2951,12 @@ class GameModel:
                     continue
                 ions = self._make_ions(length)
                 self.opponents.append(
-                    OpponentSnake(cells=cells, ions=ions, direction=direction)
+                    OpponentSnake(
+                        cells=cells,
+                        ions=ions,
+                        direction=direction,
+                        vol_timers=self._new_vol_timers(ions),
+                    )
                 )
                 self.events.append({"kind": "opponent_spawn", "x": sx, "y": sy})
                 return True
@@ -2417,6 +2972,12 @@ class GameModel:
             if other is not opponent:
                 blocked.update(other.cells)
         blocked.update((s.x, s.y) for s in self.segments)
+        # 固相障碍与未解答题墙（实心墙端 + 门格）都不可穿过
+        for obstacle in self.obstacles:
+            blocked.add((obstacle.x, obstacle.y))
+        for wall in self.gate_walls:
+            blocked.update(wall.ends)
+            blocked.update(wall.gates)
         direction = opponent.direction
         perpendicular = [(-direction[1], direction[0]), (direction[1], -direction[0])]
 
@@ -2458,11 +3019,24 @@ class GameModel:
                     inertia=inertia,
                 )
         old_tail = opponent.cells.pop()
-        opponent.cells.insert(0, (head[0] + chosen[0], head[1] + chosen[1]))
+        nx, ny = head[0] + chosen[0], head[1] + chosen[1]
+        opponent.cells.insert(0, (nx, ny))
+        particle = self._pop_item_at(self.particles, nx, ny)
+        if particle is not None:
+            opponent.growing += 1
+            opponent.vol_grows += 1
+            self.events.append({"kind": "opponent_eat_particle", "x": nx, "y": ny})
         if opponent.growing > 0:
             opponent.growing -= 1
             opponent.cells.append(old_tail)
-            opponent.ions.append(self._new_ion())
+            self._ensure_vol_timers(opponent)
+            if opponent.vol_grows > 0:
+                opponent.vol_grows -= 1
+                opponent.ions.append("VOL")
+                opponent.vol_timers.append(self._vol_fuse_for_stage())
+            else:
+                opponent.ions.append(self._new_ion())
+                opponent.vol_timers.append(0.0)
         if chosen == direction:
             if opponent.turn_straight > 0:
                 opponent.turn_straight -= 1
@@ -2652,8 +3226,9 @@ class GameModel:
         return self.rng.choice(best)
 
     def _check_opponent_collision(self) -> None:
-        """蛇头撞上对手蛇：命中强离子前的“弱键”则剪断并夺取尾段；
-        否则玩家受一级截断，对手蛇解体为可吃离子掉落（强离子掉落带引信的易爆物）。"""
+        """蛇头撞上对手蛇：命中强离子前的“弱键”则剪断并夺取尾段；命中活性离子触发
+        氧化还原反噬（或护盾吞噬）；命中微粒段（VOL）直接受一级截断并使其解体
+        （不可剪断、不可被护盾吞噬）；否则玩家受一级截断，对手蛇解体为可吃离子掉落。"""
         if self.state != "running" or self.hit_cooldown > 0.0:
             return
         head = (self.segments[0].x, self.segments[0].y)
@@ -2662,7 +3237,27 @@ class GameModel:
                 continue
             idx = opponent.cells.index(head)
             ion = opponent.ions[idx] if idx < len(opponent.ions) else ""
-            if idx >= 1 and OPPONENT_IONS.get(ion, {}).get("strong"):
+            info = OPPONENT_IONS.get(ion, {})
+            role = redox_role(ion)
+            rank = redox_rank(ion)
+            if idx >= 1 and info.get("active"):
+                if role is not None and self._redox_shield_swallows(role, rank):
+                    self._swallow(ion, role, rank, head[0], head[1], "opponent")
+                    self._remove_opponent_segment(opponent, idx)
+                else:
+                    self._redox_backlash(ion, head[0], head[1])
+                return
+            if info.get("volatile"):
+                self.hit_cooldown = float(self.cfg["opponent"]["hit_cooldown"])
+                self.events.append({"kind": "opponent_hit", "x": head[0], "y": head[1]})
+                self._apply_tier(1)
+                self._shatter_opponent(opponent, skip=head)
+                return
+            if idx >= 1 and info.get("strong"):
+                if role is not None and self._redox_shield_swallows(role, rank):
+                    self._swallow(ion, role, rank, head[0], head[1], "opponent")
+                    self._remove_opponent_segment(opponent, idx)
+                    return
                 self._cleave_opponent(opponent, idx)
                 return
             self.hit_cooldown = float(self.cfg["opponent"]["hit_cooldown"])
@@ -2671,6 +3266,23 @@ class GameModel:
             self._shatter_opponent(opponent, skip=head)
             return
 
+    def _remove_opponent_segment(self, opponent: OpponentSnake, idx: int) -> None:
+        """护盾吞噬对手某一节段：只移除该格离子，其余部分保留。"""
+        self._ensure_vol_timers(opponent)
+        if 0 <= idx < len(opponent.cells):
+            opponent.cells.pop(idx)
+            if idx < len(opponent.ions):
+                opponent.ions.pop(idx)
+            if idx < len(opponent.vol_timers):
+                opponent.vol_timers.pop(idx)
+        if len(opponent.cells) < 2:
+            if opponent in self.opponents:
+                self.opponents.remove(opponent)
+            if self.opponent_respawn_timer <= 0.0:
+                self.opponent_respawn_timer = float(
+                    self.cfg["opponent"]["respawn_delay"]
+                )
+
     def _drop_position(self, x: int, y: int) -> tuple[int, int] | None:
         """为掉落离子寻找落点：优先原地，被占用时就近移到空格。"""
         occupied = {(f.x, f.y) for f in self.foods}
@@ -2678,6 +3290,10 @@ class GameModel:
         occupied |= {(h.x, h.y) for h in self.hazards}
         occupied |= {(d.x, d.y) for d in self.drops}
         occupied |= {(c.x, c.y) for c in self.crystals}
+        occupied |= {(o.x, o.y) for o in self.obstacles}
+        occupied |= {(p.x, p.y) for p in self.particles}
+        for wall in self.gate_walls:
+            occupied.update(wall.gates)
         occupied |= {(s.x, s.y) for s in self.segments}
         if self.node is not None:
             occupied.add((self.node.x, self.node.y))
@@ -2744,15 +3360,19 @@ class GameModel:
         tail = self.segments[-1]
         for _ in range(stolen):
             self.segments.append(Segment(tail.x, tail.y))
+        self._ensure_vol_timers(opponent)
         opponent.cells = opponent.cells[:idx]
         opponent.ions = opponent.ions[:idx]
+        opponent.vol_timers = opponent.vol_timers[:idx]
         mult = (
             int(self.cfg["catalyst"]["score_multiplier"])
             if self.catalyst_timer > 0
             else 1
         )
-        gain = stolen * int(self.cfg["opponent"].get("cleave_score", 1)) * mult
-        self.score += gain
+        gain = self._add_score(
+            stolen * int(self.cfg["opponent"].get("cleave_score", 1)) * mult
+        )
+        self.stats["cleaves"] += 1
         self.events.append(
             {
                 "kind": "cleave",
@@ -2770,6 +3390,1073 @@ class GameModel:
                     self.cfg["opponent"]["respawn_delay"]
                 )
 
+    # ------------------------------------------------------ 氧化还原护盾（第四批）
+
+    def _grant_redox_shield(self, role: str, rank: int, label: str) -> None:
+        """吃下强基团截断后授予（或刷新）对应角色的氧化还原护盾。"""
+        duration = float(self.cfg.get("redox_shield", {}).get("duration", 8.0))
+        self.redox_shield = {
+            "role": role,
+            "rank": int(rank),
+            "label": label,
+            "timer": duration,
+            "duration": duration,
+        }
+        self.events.append(
+            {
+                "kind": "redox_shield_start",
+                "role": role,
+                "rank": int(rank),
+                "label": label,
+                "duration": duration,
+            }
+        )
+
+    def _redox_shield_swallows(self, role: str | None, rank: int) -> bool:
+        """护盾是否可吞噬该离子：同角色且护盾活性等级更高。"""
+        shield = self.redox_shield
+        if shield is None or role is None:
+            return False
+        if float(shield.get("timer", 0.0)) <= 0.0:
+            return False
+        if shield.get("role") != role:
+            return False
+        return int(shield.get("rank", 0)) > int(rank)
+
+    def _swallow(
+        self, ion_id: str, role: str, rank: int, x: int, y: int, source: str
+    ) -> int:
+        """护盾吞噬：不截断反而增长并加分；来源格（场地强基团/对手节段）已被移除。"""
+        cfg = self.cfg.get("redox_shield", {})
+        grow = max(0, int(cfg.get("swallow_grow", 1)))
+        tail = self.segments[-1]
+        for _ in range(grow):
+            self.segments.append(Segment(tail.x, tail.y))
+        gain = self._add_score(int(cfg.get("swallow_score", 2)))
+        self.stats["swallows"] += 1
+        self.stats["max_length"] = max(
+            int(self.stats["max_length"]), len(self.segments)
+        )
+        self.events.append(
+            {
+                "kind": "swallow",
+                "ion": redox_label(ion_id),
+                "ion_id": ion_id,
+                "role": role,
+                "rank": int(rank),
+                "score": gain,
+                "grow": grow,
+                "x": int(x),
+                "y": int(y),
+                "source": source,
+            }
+        )
+        return gain
+
+    def _redox_backlash(self, ion_id: str, x: int, y: int) -> None:
+        """撞上无法吞噬的活性离子：掉尾、升温、增毒，可能引燃易燃状态；
+        长度不足直接以 reason="redox" 判负。"""
+        cfg = self.cfg.get("endless", {})
+        stage = self.endless_stage if self.mode == "endless" else 1
+        base_loss = int(cfg.get("backlash_loss_base", 2)) + stage // 2
+        damage_mult = 1.0
+        if self.level >= 5:
+            damage_mult = float(
+                self.cfg.get("levels", {})
+                .get("lv5", {})
+                .get("backlash_damage_mult", 1.0)
+            )
+        loss_target = max(1, int(math.ceil(base_loss * damage_mult)))
+        removed = self._remove_tail(loss_target)
+        self.stats["redox_backlashes"] += 1
+        tox_delta = (
+            (
+                float(cfg.get("backlash_toxicity", 10.0))
+                + float(cfg.get("backlash_toxicity_per_stage", 1.0)) * (stage - 1)
+            )
+            * damage_mult
+            * self._toxicity_gain_mult()
+        )
+        temp_cfg = self.cfg["temperature"]
+        self.temp = _clamp(
+            self.temp + float(cfg.get("backlash_temp", 4.0)),
+            float(temp_cfg["min"]),
+            float(temp_cfg["max"]),
+        )
+        self.events.append(
+            {
+                "kind": "redox_backlash",
+                "ion": redox_label(ion_id),
+                "ion_id": ion_id,
+                "role": redox_role(ion_id),
+                "loss": removed,
+                "toxicity": tox_delta,
+                "temp": self.temp,
+                "stage": stage,
+                "x": int(x),
+                "y": int(y),
+            }
+        )
+        if self.flammable_timer > 0.0 and self.burning_timer <= 0.0:
+            self._ignite_player("redox")
+        if len(self.segments) <= int(self.cfg["gameplay"]["lose_length"]):
+            self._game_over("redox")
+            return
+        self._change_toxicity(tox_delta, pre_scaled=True)
+
+    # ------------------------------------------------------ 方程式 / 等阶 / 无尽活性
+
+    def _record_equation(self, eq_id: str, eq: dict[str, Any], via: str) -> int:
+        """记录一次方程式完成：次数、学分、冷却、图鉴与统计；返回获得学分。"""
+        self.equation_counts[eq_id] = self.equation_counts.get(eq_id, 0) + 1
+        self.stats["equations"] += 1
+        quality = str(eq.get("quality", "basic"))
+        if quality in ("advanced", "precise"):
+            self.stats["equations_advanced"] += 1
+        if quality == "precise":
+            self.stats["equations_precise"] += 1
+        if via == "assembly":
+            self.stats["equations_assembly"] += 1
+            cooldown = float(self.cfg.get("assembly", {}).get("equation_cooldown", 6.0))
+            self._equation_cooldown[eq_id] = self.time + cooldown
+        credits_cfg = self.cfg.get("assembly", {}).get("equation_credits", {})
+        credits = eq.get("credits")
+        if credits is None:
+            credits = credits_cfg.get(quality, 0)
+        credits = int(credits)
+        self.credits += credits
+        state = self.achievement_state
+        if isinstance(state, dict):
+            codex = state.setdefault("codex", {})
+            codex[eq_id] = int(codex.get(eq_id, 0)) + 1
+        return credits
+
+    def _apply_equation_effects(self, effects: dict[str, Any]) -> int:
+        """结算方程式附带效果（护盾/浓度/温度/压力/易燃/毒性），返回护盾加成分数。"""
+        bonus = 0
+        if effects.get("shield"):
+            if self.shield:
+                bonus += int(effects.get("shield_bonus", 0))
+            else:
+                self.shield = True
+                self.events.append({"kind": "shield"})
+        if effects.get("conc"):
+            self._add_conc(float(effects["conc"]))
+        if effects.get("temp"):
+            temp_cfg = self.cfg["temperature"]
+            self.temp = _clamp(
+                self.temp + float(effects["temp"]),
+                float(temp_cfg["min"]),
+                float(temp_cfg["max"]),
+            )
+        if effects.get("pressure"):
+            pressure_cfg = self.cfg["pressure"]
+            self.pressure = _clamp(
+                self.pressure + float(effects["pressure"]),
+                float(pressure_cfg["min"]),
+                float(pressure_cfg["max"]),
+            )
+            self.inert_pressure = min(self.inert_pressure, self.pressure)
+        if effects.get("flammable"):
+            self.flammable_timer = max(
+                self.flammable_timer, float(effects["flammable"])
+            )
+        if effects.get("toxicity"):
+            self._change_toxicity(float(effects["toxicity"]))
+        return bonus
+
+    def _update_stage(self) -> None:
+        """无尽模式按分数推进活性梯度阶数（第 1 阶无活性离子）。"""
+        if self.mode != "endless" or self.state != "running":
+            return
+        cfg = self.cfg.get("endless", {})
+        stage_score = max(1, int(cfg.get("stage_score", 25)))
+        max_stage = max(1, int(cfg.get("max_stage", 6)))
+        stage = min(max_stage, 1 + int(self.score) // stage_score)
+        if stage <= self.endless_stage:
+            return
+        self.endless_stage = stage
+        self.stats["endless_max_stage"] = max(
+            int(self.stats["endless_max_stage"]), stage
+        )
+        head = self.segments[0]
+        self.events.append(
+            {
+                "kind": "stage_up",
+                "stage": stage,
+                "active_ratio": self.active_ratio,
+                "speed_mult": self._stage_speed_mult(),
+                "x": head.x,
+                "y": head.y,
+            }
+        )
+        for opponent in self.opponents:
+            self._sync_opponent_activity(opponent)
+
+    def _refresh_level(self) -> None:
+        """按当前长度与方程式完成数晋升工程师等阶（本局有效，逐级判定）。"""
+        levels = self.cfg.get("levels", {})
+        while self.level < 5:
+            req = levels.get(f"lv{self.level + 1}")
+            if not isinstance(req, dict):
+                break
+            if len(self.segments) < int(req.get("min_length", 0)):
+                break
+            if self.stats["equations"] < int(req.get("min_equations", 0)):
+                break
+            if self.stats["equations_advanced"] < int(req.get("min_advanced", 0)):
+                break
+            self.level += 1
+            self.stats["level"] = self.level
+            head = self.segments[0]
+            self.events.append(
+                {
+                    "kind": "level_up",
+                    "level": self.level,
+                    "x": head.x,
+                    "y": head.y,
+                }
+            )
+            self.pending_upgrades.append(self.level)
+            grant = int(req.get("shield_grant", 0))
+            if grant > 0 and not self.shield:
+                self.shield = True
+                self.events.append({"kind": "shield"})
+
+    def _refresh_progress(self) -> None:
+        stats = self.stats
+        if len(self.segments) > int(stats["max_length"]):
+            stats["max_length"] = len(self.segments)
+        if self.state != "running":
+            return
+        self._update_stage()
+        self._refresh_level()
+        self._check_achievements()
+
+    def _check_achievements(self) -> None:
+        state = self.achievement_state
+        if state is None:
+            return
+        ready = achievements.evaluate(state, self.run_stats())
+        if not ready:
+            return
+        new_ids = achievements.unlock(state, ready)
+        if not new_ids:
+            return
+        head = self.segments[0]
+        for aid in new_ids:
+            self.events.append(
+                {"kind": "achievement", "id": aid, "x": head.x, "y": head.y}
+            )
+
+    def run_stats(self) -> dict[str, Any]:
+        """本局统计快照（供成就判定、累计记录与结算展示）。"""
+        stats: dict[str, Any] = dict(self.stats)
+        stats["score"] = int(self.score)
+        stats["length"] = len(self.segments)
+        stats["max_length"] = max(int(stats.get("max_length", 0)), len(self.segments))
+        stats["mode"] = self.mode
+        stats["won"] = bool(self.won)
+        stats["credits"] = int(self.credits)
+        stats["survival_time"] = float(self.time)
+        stats["level"] = int(self.level)
+        stats["endless_max_stage"] = int(self.stats.get("endless_max_stage", 1))
+        return stats
+
+    # ------------------------------------------------------ 粒子自组装（第四批）
+
+    def _evaluate_assembly(self) -> None:
+        if self.state != "running":
+            return
+        self._evaluate_carbon_chain()
+        if self.state != "running":
+            return
+        self._evaluate_free_equation()
+
+    def _carbon_chain_runs(self) -> list[tuple[int, float, int]]:
+        """扫描蛇身连续有机基团段：返回 (碳原子数, 稳定度, 段长) 列表。"""
+        asm = self.cfg.get("assembly", {})
+        carbon_atoms = asm.get("carbon_atoms", {})
+        bulky = set(asm.get("bulky_groups", []))
+        nitrogen = set(asm.get("nitrogen_groups", []))
+        unsat = set(asm.get("unsaturation_groups", []))
+        members = set(carbon_atoms) | bulky | nitrogen
+        runs: list[tuple[int, float, int]] = []
+        current: list[str] = []
+
+        def flush() -> None:
+            nonlocal current
+            if current:
+                carbons = sum(int(carbon_atoms.get(g, 0)) for g in current)
+                if carbons > 0:
+                    penalty = 0.0
+                    for index, group in enumerate(current):
+                        if group in bulky:
+                            penalty += float(asm.get("bulky_penalty", 0.10))
+                            if index > 0 and current[index - 1] in bulky:
+                                penalty += float(
+                                    asm.get("bulky_adjacent_penalty", 0.15)
+                                )
+                        if group in unsat:
+                            penalty += float(asm.get("unsaturation_penalty", 0.06))
+                        if group in nitrogen:
+                            penalty += float(asm.get("nitrogen_penalty", 0.05))
+                    stability = max(0.0, 1.0 - penalty)
+                    runs.append((carbons, stability, len(current)))
+            current = []
+
+        for segment in self.segments:
+            group = segment.group
+            if group in members:
+                current.append(group)
+            else:
+                flush()
+        flush()
+        return runs
+
+    def _evaluate_carbon_chain(self) -> None:
+        """稳定碳链：达到 C4/C6/C8 且稳定度达标时给予一次性奖励。"""
+        asm = self.cfg.get("assembly", {})
+        runs = self._carbon_chain_runs()
+        if not runs:
+            return
+        threshold = float(asm.get("stability_threshold", 0.6))
+        stats = self.stats
+        stable_carbons = 0
+        best_stability = 0.0
+        for carbons, stability, _length in runs:
+            stats["max_chain_stability"] = max(
+                float(stats["max_chain_stability"]), stability
+            )
+            if stability >= threshold - 1e-9 and carbons > stable_carbons:
+                stable_carbons = carbons
+                best_stability = stability
+        if stable_carbons > 0:
+            stats["max_carbon_chain"] = max(
+                int(stats["max_carbon_chain"]), stable_carbons
+            )
+        tiers = sorted(int(t) for t in asm.get("chain_tiers", []))
+        rewards = asm.get("rewards", {})
+        head = self.segments[0]
+        for tier in tiers:
+            if tier > stable_carbons or tier in self._chain_rewards:
+                continue
+            self._chain_rewards.add(tier)
+            reward = rewards.get(str(tier), {})
+            base_score = int(reward.get("score", 0))
+            gain = self._add_score(base_score) if base_score > 0 else 0
+            grow = max(0, int(reward.get("grow", 0)))
+            tail = self.segments[-1]
+            for _ in range(grow):
+                self.segments.append(Segment(tail.x, tail.y))
+            if grow > 0:
+                stats["max_length"] = max(int(stats["max_length"]), len(self.segments))
+            shield = bool(reward.get("shield", False))
+            if shield and not self.shield:
+                self.shield = True
+                self.events.append({"kind": "shield"})
+            credits = int(reward.get("credits", 0))
+            self.credits += credits
+            self.events.append(
+                {
+                    "kind": "assembly_chain",
+                    "tier": tier,
+                    "carbons": tier,
+                    "stability": round(best_stability, 2),
+                    "score": gain,
+                    "grow": grow,
+                    "shield": shield,
+                    "credits": credits,
+                    "x": head.x,
+                    "y": head.y,
+                }
+            )
+
+    def _particle_inventory(self) -> dict[str, int]:
+        """游离粒子库存：蛇身节段标记 + 场地食物 + 强基团 + 掉落离子。"""
+        inventory: dict[str, int] = {}
+        for segment in self.segments:
+            token = self._segment_token(segment)
+            if token:
+                inventory[token] = inventory.get(token, 0) + 1
+        for item in self.foods:
+            inventory[item.type_id] = inventory.get(item.type_id, 0) + 1
+        for item in self.strongs:
+            inventory[item.type_id] = inventory.get(item.type_id, 0) + 1
+        for drop in self.drops:
+            inventory[drop.ion] = inventory.get(drop.ion, 0) + 1
+        return inventory
+
+    def _consume_field_particles(self, reactants: dict[str, Any]) -> int:
+        """从场地移除匹配的游离粒子（食物/强基团/掉落物）；蛇身节段只登记不消耗。"""
+        consumed = 0
+        for token, coeff in reactants.items():
+            need = max(0, int(coeff))
+            for items in (self.foods, self.strongs):
+                index = len(items) - 1
+                while need > 0 and index >= 0:
+                    if items[index].type_id == token:
+                        items.pop(index)
+                        need -= 1
+                        consumed += 1
+                    index -= 1
+            index = len(self.drops) - 1
+            while need > 0 and index >= 0:
+                if self.drops[index].ion == token:
+                    self.drops.pop(index)
+                    need -= 1
+                    consumed += 1
+                index -= 1
+        return consumed
+
+    def _evaluate_free_equation(self) -> None:
+        """游离粒子自组装：匹配 reactants ⊆ 库存的复合方程式（assembly=True），
+        按品质优先、分数次之取一条触发，随后按需消耗场地粒子。"""
+        asm = self.cfg.get("assembly", {})
+        if not asm:
+            return
+        quality_order = {"precise": 3, "advanced": 2, "basic": 1}
+        inventory = self._particle_inventory()
+        candidates: list[dict[str, Any]] = []
+        for eq in self.equations:
+            if not eq.get("assembly"):
+                continue
+            eq_id = str(eq.get("id"))
+            if self.time < float(self._equation_cooldown.get(eq_id, -1.0)) - 1e-9:
+                continue
+            reactants = eq.get("reactants", {})
+            if not reactants:
+                continue
+            if all(
+                inventory.get(str(tok), 0) >= int(coeff)
+                for tok, coeff in reactants.items()
+            ):
+                candidates.append(eq)
+        if not candidates:
+            return
+        candidates.sort(
+            key=lambda e: (
+                quality_order.get(str(e.get("quality", "basic")), 0),
+                int(e.get("score", 0)),
+            ),
+            reverse=True,
+        )
+        eq = candidates[0]
+        eq_id = str(eq.get("id"))
+        consumed = self._consume_field_particles(eq.get("reactants", {}))
+        credits = self._record_equation(eq_id, eq, "assembly")
+        effects = eq.get("effects") or {}
+        bonus = self._apply_equation_effects(effects)
+        gain = self._add_score(int(eq.get("score", 0)) + bonus, reaction=True)
+        head = self.segments[0]
+        self.events.append(
+            {
+                "kind": "assembly",
+                "id": eq_id,
+                "text": str(eq.get("text", "")),
+                "x": head.x,
+                "y": head.y,
+                "score": gain,
+                "credits": credits,
+                "consumed": consumed,
+                "quality": str(eq.get("quality", "basic")),
+                "via": "assembly",
+            }
+        )
+
+    # ------------------------------------------------------ 三态环境（第五批）
+
+    def _update_medium(self, dt: float) -> None:
+        """按对局时间检测介质阶段变化，并依次执行跨阶段过渡。"""
+        if not self._medium_enabled():
+            return
+        stage = self.medium_stage
+        if stage == self._medium_last:
+            return
+        start = MEDIUM_STAGES.index(self._medium_last)
+        target = MEDIUM_STAGES.index(stage)
+        for idx in range(start + 1, target + 1):
+            previous = MEDIUM_STAGES[idx - 1]
+            current = MEDIUM_STAGES[idx]
+            self._medium_last = current
+            self._enter_medium_stage(current, previous)
+
+    def _enter_medium_stage(self, stage: str, previous: str) -> None:
+        self.events.append({"kind": "medium_change", "from": previous, "to": stage})
+        if stage == "liquid":
+            self._dissolve_solid_phase()
+        elif stage == "gas":
+            self.particles.clear()
+            fuse = self._vol_fuse_for_stage()
+            for opponent in self.opponents:
+                self._ensure_vol_timers(opponent)
+                for i, ion in enumerate(opponent.ions):
+                    if ion == "VOL" and (
+                        opponent.vol_timers[i] > fuse or opponent.vol_timers[i] <= 0.0
+                    ):
+                        opponent.vol_timers[i] = fuse
+
+    def _dissolve_solid_phase(self) -> None:
+        """固相 → 液相：答题墙与障碍全部溶解，对手蛇中段转为微粒，补充微粒。"""
+        for wall in list(self.gate_walls):
+            if wall.gates:
+                gx, gy = wall.gates[len(wall.gates) // 2]
+            elif wall.ends:
+                gx, gy = wall.ends[0]
+            else:
+                gx, gy = 0, 0
+            self._destroy_gate_wall(wall, gx, gy)
+        count = len(self.obstacles)
+        self.obstacles.clear()
+        if count > 0:
+            self.events.append({"kind": "obstacle_dissolve", "count": count})
+        fuse = self._vol_fuse_for_stage()
+        for opponent in self.opponents:
+            n = len(opponent.cells)
+            if n >= 4:
+                self._convert_opponent_to_vol(opponent, n // 2)
+            self._ensure_vol_timers(opponent)
+            for i, ion in enumerate(opponent.ions):
+                if ion == "VOL" and opponent.vol_timers[i] <= 0.0:
+                    opponent.vol_timers[i] = fuse
+        self._refill_particles()
+
+    # ------------------------------------------------------ 液相微粒
+
+    def _update_particles(self, dt: float) -> None:
+        if not self._medium_enabled() or self.medium_stage != "liquid":
+            return
+        self._refill_particles()
+
+    def _refill_particles(self) -> int:
+        if not self._medium_enabled():
+            return 0
+        target = max(0, int(self.cfg.get("medium", {}).get("particle_target", 10)))
+        added = 0
+        while len(self.particles) < target and added < target + 4:
+            if not self._spawn_particle():
+                break
+            added += 1
+        return added
+
+    def _spawn_particle(self) -> bool:
+        free = self._free_cells()
+        if not free:
+            return False
+        x, y = self.rng.choice(free)
+        self.particles.append(FieldItem("micro", "MICRO", x, y))
+        return True
+
+    # ------------------------------------------------------ 固相障碍与答题墙
+
+    def _obstacle_at(self, x: int, y: int) -> Obstacle | None:
+        for obstacle in self.obstacles:
+            if obstacle.x == x and obstacle.y == y:
+                return obstacle
+        return None
+
+    def _solid_block_cells(self) -> set[tuple[int, int]]:
+        cells = {(o.x, o.y) for o in self.obstacles}
+        for wall in self.gate_walls:
+            cells.update(wall.gates)
+            cells.update(wall.ends)
+        return cells
+
+    def _spawn_initial_obstacles(self) -> None:
+        if not self._medium_enabled():
+            return
+        mcfg = self.cfg.get("medium", {})
+        count = max(0, int(mcfg.get("obstacle_count", 12)))
+        min_dist = int(mcfg.get("obstacle_min_distance", 4))
+        spacing = max(1, int(mcfg.get("obstacle_spacing", 2)))
+        for _ in range(count):
+            self._spawn_obstacle(min_dist, spacing)
+
+    def _spawn_obstacle(self, min_dist: int, spacing: int) -> bool:
+        free = self._free_cells()
+        head = self.segments[0]
+        candidates = [
+            c
+            for c in free
+            if abs(c[0] - head.x) + abs(c[1] - head.y) >= min_dist
+            and all(
+                max(abs(c[0] - o.x), abs(c[1] - o.y)) >= spacing for o in self.obstacles
+            )
+        ]
+        if not candidates:
+            return False
+        x, y = self.rng.choice(candidates)
+        self.obstacles.append(Obstacle(x, y, self.rng.randrange(3)))
+        return True
+
+    def _spawn_gate_walls(self) -> int:
+        if not self._medium_enabled():
+            return 0
+        mcfg = self.cfg.get("medium", {})
+        count = max(0, int(mcfg.get("gate_count", 1)))
+        if count <= 0:
+            return 0
+        if not self._quiz_bank:
+            self._quiz_bank = quiz.build_bank(self.cfg, self.rng)
+        spawned = 0
+        for _ in range(count):
+            if not self._spawn_gate_wall():
+                break
+            spawned += 1
+        return spawned
+
+    def _spawn_gate_wall(self) -> bool:
+        mcfg = self.cfg.get("medium", {})
+        length = max(3, int(mcfg.get("gate_length", 5)))
+        min_dist = int(mcfg.get("gate_min_distance", 8))
+        if self.cols < length + 5 or self.rows < length + 5:
+            return False
+        occupied = self._occupied_cells()
+        head = self.segments[0]
+        for _ in range(200):
+            axis = self.rng.choice(("h", "v"))
+            if axis == "h":
+                x0 = self.rng.randint(2, self.cols - 2 - length)
+                y0 = self.rng.randint(2, self.rows - 3)
+                cells = [(x0 + i, y0) for i in range(length)]
+            else:
+                x0 = self.rng.randint(2, self.cols - 3)
+                y0 = self.rng.randint(2, self.rows - 2 - length)
+                cells = [(x0, y0 + i) for i in range(length)]
+            if any(c in occupied for c in cells):
+                continue
+            if any(abs(c[0] - head.x) + abs(c[1] - head.y) < min_dist for c in cells):
+                continue
+            if any(
+                max(abs(c[0] - o.x), abs(c[1] - o.y)) < 2
+                for c in cells
+                for o in self.obstacles
+            ):
+                continue
+            question = quiz.pick_question(self._quiz_bank, self._quiz_used, self.rng)
+            if question is None:
+                return False
+            penalty = "hazard" if self.rng.random() < 0.5 else "opponent"
+            variant = self.rng.randrange(3)
+            ends = [cells[0], cells[-1]]
+            gates = cells[1:-1]
+            for ex, ey in ends:
+                self.obstacles.append(Obstacle(ex, ey, variant))
+            self.gate_walls.append(
+                GateWall(
+                    ends=ends,
+                    gates=gates,
+                    question=question,
+                    penalty=penalty,
+                    axis=axis,
+                )
+            )
+            return True
+        return False
+
+    def _gate_wall_at(self, x: int, y: int) -> GateWall | None:
+        """蛇头撞上的是答题墙的实心墙端。"""
+        for wall in self.gate_walls:
+            if (x, y) in wall.ends:
+                return wall
+        return None
+
+    def _destroy_gate_wall(self, wall: GateWall, x: int, y: int) -> None:
+        """整面答题墙碎裂：移除墙端障碍与墙记录，门格恢复为普通地面。"""
+        if wall in self.gate_walls:
+            self.gate_walls.remove(wall)
+        wall.state = "done"
+        if self.active_gate is wall:
+            self.active_gate = None
+            self.quiz_timer = 0.0
+        end_set = set(wall.ends)
+        self.obstacles = [o for o in self.obstacles if (o.x, o.y) not in end_set]
+        self.events.append({"kind": "gate_destroyed", "x": int(x), "y": int(y)})
+
+    def _hit_obstacle(self, nx: int, ny: int) -> bool:
+        """蛇头撞上固相障碍：障碍击碎（若属答题墙则整墙碎裂）+ 一级截断。"""
+        obstacle = self._obstacle_at(nx, ny)
+        wall = self._gate_wall_at(nx, ny)
+        if obstacle is None and wall is None:
+            return False
+        if obstacle is not None:
+            self.obstacles.remove(obstacle)
+        self.events.append({"kind": "obstacle_hit", "x": nx, "y": ny})
+        if wall is not None:
+            self._destroy_gate_wall(wall, nx, ny)
+        self._apply_tier(1)
+        return True
+
+    def _clear_obstacles_in_blast(self, cx: float, cy: float, radius: float) -> int:
+        """爆炸清除范围内的障碍；波及答题墙任意一格则整墙静默碎裂。"""
+        removed = 0
+        kept: list[Obstacle] = []
+        for obstacle in self.obstacles:
+            if self._in_blast(obstacle.x, obstacle.y, cx, cy, radius):
+                removed += 1
+            else:
+                kept.append(obstacle)
+        if removed:
+            self.obstacles = kept
+        for wall in list(self.gate_walls):
+            hit = any(
+                self._in_blast(c[0], c[1], cx, cy, radius)
+                for c in (*wall.ends, *wall.gates)
+            )
+            if not hit:
+                continue
+            if wall.gates:
+                gx, gy = wall.gates[len(wall.gates) // 2]
+            elif wall.ends:
+                gx, gy = wall.ends[0]
+            else:
+                gx, gy = int(round(cx)), int(round(cy))
+            self._destroy_gate_wall(wall, gx, gy)
+        return removed
+
+    def _update_gate_walls(self) -> None:
+        """蛇头进入未触发答题墙的触发半径：开启答题弹窗并启动倒计时（同一时刻只开一题）。"""
+        if self.active_gate is not None or not self.gate_walls:
+            return
+        radius = float(self.cfg.get("medium", {}).get("gate_trigger_radius", 3.0))
+        head = self.segments[0]
+        for wall in self.gate_walls:
+            if wall.state != "idle" or not wall.gates:
+                continue
+            nearest = min(
+                wall.gates,
+                key=lambda c: (c[0] - head.x) ** 2 + (c[1] - head.y) ** 2,
+            )
+            dist = math.hypot(nearest[0] - head.x, nearest[1] - head.y)
+            if dist <= radius + 1e-9:
+                wall.state = "active"
+                self.active_gate = wall
+                self.quiz_timer = self.quiz_time_limit
+                self.events.append(
+                    {"kind": "gate_prompt", "x": nearest[0], "y": nearest[1]}
+                )
+                return
+
+    def answer_gate(self, gate_idx: int) -> bool:
+        """作答当前答题墙：答对增长加分，答错按墙预设追加危险品或对手蛇；随后整墙碎裂。"""
+        wall = self.active_gate
+        if self.state != "running" or wall is None:
+            return False
+        if not 0 <= int(gate_idx) < len(wall.gates):
+            return False
+        gate_idx = int(gate_idx)
+        nx, ny = wall.gates[gate_idx]
+        question = wall.question
+        correct = question is not None and gate_idx == int(question.answer)
+        mcfg = self.cfg.get("medium", {})
+        if correct:
+            grow = max(0, int(mcfg.get("gate_reward_grow", 2)))
+            self._grow_now(grow)
+            gain = self._add_score(int(mcfg.get("gate_reward_score", 6)))
+            self.events.append(
+                {
+                    "kind": "gate_correct",
+                    "x": nx,
+                    "y": ny,
+                    "gate": gate_idx,
+                    "grow": grow,
+                    "score": gain,
+                }
+            )
+        else:
+            applied = "none"
+            if wall.penalty == "hazard":
+                if self._spawn_hazard():
+                    applied = "hazard"
+                elif self._spawn_opponent():
+                    applied = "opponent"
+            else:
+                if self._spawn_opponent():
+                    applied = "opponent"
+                elif self._spawn_hazard():
+                    applied = "hazard"
+            self.events.append(
+                {
+                    "kind": "gate_wrong",
+                    "x": nx,
+                    "y": ny,
+                    "gate": gate_idx,
+                    "penalty": applied,
+                }
+            )
+        self._destroy_gate_wall(wall, nx, ny)
+        return True
+
+    def skip_gate(self, reason: str = "skip") -> bool:
+        """跳过或超时未答当前答题墙：链长 −1，不追加惩罚；随后整墙碎裂。"""
+        wall = self.active_gate
+        if self.state != "running" or wall is None:
+            return False
+        if wall.gates:
+            gx, gy = wall.gates[len(wall.gates) // 2]
+        else:
+            gx, gy = self.segments[0].x, self.segments[0].y
+        removed = self._remove_tail(1)
+        self.events.append(
+            {
+                "kind": "gate_skipped",
+                "x": gx,
+                "y": gy,
+                "reason": reason,
+                "removed": removed,
+            }
+        )
+        self._destroy_gate_wall(wall, gx, gy)
+        self._check_length_lost()
+        return True
+
+    # ------------------------------------------------------ 敌方蛇微粒体系（VOL）
+
+    def _vol_fuse_for_stage(self) -> float:
+        mcfg = self.cfg.get("medium", {})
+        if not self._medium_enabled():
+            return 0.0
+        stage = self.medium_stage
+        if stage == "gas":
+            return max(0.1, float(mcfg.get("micro_fuse_gas", 3.0)))
+        if stage == "liquid":
+            return max(0.1, float(mcfg.get("micro_fuse_liquid", 6.0)))
+        return 0.0
+
+    def _new_vol_timers(self, ions: list[str]) -> list[float]:
+        fuse = self._vol_fuse_for_stage()
+        return [fuse if ion == "VOL" else 0.0 for ion in ions]
+
+    def _ensure_vol_timers(self, opponent: OpponentSnake) -> None:
+        n = len(opponent.ions)
+        if len(opponent.vol_timers) < n:
+            opponent.vol_timers.extend([0.0] * (n - len(opponent.vol_timers)))
+        elif len(opponent.vol_timers) > n:
+            del opponent.vol_timers[n:]
+
+    def _convert_opponent_to_vol(self, opponent: OpponentSnake, idx: int) -> bool:
+        """把对手蛇 idx 处（非头部）的节段转为微粒段。"""
+        if idx <= 0 or idx >= len(opponent.ions) or idx >= len(opponent.cells):
+            return False
+        self._ensure_vol_timers(opponent)
+        if opponent.ions[idx] == "VOL":
+            if opponent.vol_timers[idx] <= 0.0:
+                opponent.vol_timers[idx] = self._vol_fuse_for_stage()
+            return False
+        opponent.ions[idx] = "VOL"
+        opponent.vol_timers[idx] = self._vol_fuse_for_stage()
+        return True
+
+    def _tick_opponent_vol(self, opponent: OpponentSnake, dt: float) -> None:
+        """液/气相：推进对手蛇微粒引信；到时引爆一格。固相休眠。"""
+        if not self._medium_enabled() or self.medium_stage == "solid":
+            return
+        if not opponent.cells or not opponent.ions:
+            return
+        self._ensure_vol_timers(opponent)
+        fuse = self._vol_fuse_for_stage()
+        due: int | None = None
+        for idx in range(min(len(opponent.cells), len(opponent.ions))):
+            if opponent.ions[idx] != "VOL":
+                continue
+            timer = opponent.vol_timers[idx]
+            if timer <= 0.0:
+                timer = fuse
+            timer -= dt
+            opponent.vol_timers[idx] = timer
+            if timer <= 0.0 and due is None:
+                due = idx
+        if due is not None:
+            self._detonate_volatile_segment(opponent, due)
+
+    def _detonate_volatile_segment(self, opponent: OpponentSnake, idx: int) -> None:
+        """微粒段引信烧完：原地小范围爆燃，再炸断所在对手蛇。"""
+        if not (0 <= idx < len(opponent.cells)):
+            return
+        x, y = opponent.cells[idx]
+        mcfg = self.cfg.get("medium", {})
+        radius = float(mcfg.get("micro_blast_radius", 1.6))
+        tier = int(mcfg.get("micro_blast_tier", 1))
+        temp_delta = float(mcfg.get("micro_blast_temp", 4.0))
+        effective = radius * self.blast_scale
+        if self._head_in_cloud("inert"):
+            effective *= float(self.cfg.get("inert", {}).get("blast_radius_mult", 0.8))
+        self._blast(
+            float(x),
+            float(y),
+            radius,
+            source="micro",
+            tier=tier,
+            temp_delta=temp_delta,
+        )
+        self.events.append(
+            {"kind": "micro_detonate", "x": int(x), "y": int(y), "source": "fuse"}
+        )
+        self._cut_opponent_by_blast(opponent, float(x), float(y), effective)
+
+    def _cut_opponent_by_blast(
+        self, opponent: OpponentSnake, cx: float, cy: float, radius: float
+    ) -> None:
+        """按爆炸范围炸断对手蛇：头段保留并进入再生；尾段够长则分裂为额外对手蛇。"""
+        if opponent not in self.opponents:
+            return
+        self._ensure_vol_timers(opponent)
+        cells = opponent.cells
+        ions = opponent.ions
+        timers = opponent.vol_timers
+        runs: list[list[int]] = []
+        current: list[int] = []
+        destroyed = 0
+        for i, (x, y) in enumerate(cells):
+            if self._in_blast(x, y, cx, cy, radius):
+                destroyed += 1
+                if current:
+                    runs.append(current)
+                    current = []
+            else:
+                current.append(i)
+        if current:
+            runs.append(current)
+        if destroyed == 0:
+            return
+        mcfg = self.cfg.get("medium", {})
+        op_cfg = self.cfg["opponent"]
+        split_min = max(1, int(mcfg.get("split_min_length", 3)))
+        max_extra = max(0, int(mcfg.get("split_max_extra", 3)))
+        count = int(op_cfg["count"])
+        head_run = runs[0] if runs and runs[0][0] == 0 else []
+        if head_run:
+            new_cells = [cells[i] for i in head_run]
+            new_ions = [ions[i] for i in head_run]
+            new_timers = [timers[i] for i in head_run]
+            if len(new_cells) < 2:
+                self.opponents.remove(opponent)
+                if self.opponent_respawn_timer <= 0.0:
+                    self.opponent_respawn_timer = float(op_cfg["respawn_delay"])
+            else:
+                opponent.cells = new_cells
+                opponent.ions = new_ions
+                opponent.vol_timers = new_timers
+                opponent.regrow_remaining += destroyed
+                opponent.regrow_timer = float(mcfg.get("regrow_delay", 4.0))
+        else:
+            if opponent in self.opponents:
+                self.opponents.remove(opponent)
+            if self.opponent_respawn_timer <= 0.0:
+                self.opponent_respawn_timer = float(op_cfg["respawn_delay"])
+        created = 0
+        for run in runs:
+            if run and run[0] == 0:
+                continue
+            if len(run) < split_min:
+                continue
+            if len(self.opponents) >= count + max_extra:
+                break
+            rc = [cells[i] for i in run]
+            ri = [ions[i] for i in run]
+            rt = [timers[i] for i in run]
+            direction = opponent.direction
+            if len(rc) >= 2:
+                delta = (rc[0][0] - rc[1][0], rc[0][1] - rc[1][1])
+                if delta in DIRECTIONS:
+                    direction = delta
+            self.opponents.append(
+                OpponentSnake(cells=rc, ions=ri, direction=direction, vol_timers=rt)
+            )
+            created += 1
+        if created > 0:
+            self.events.append(
+                {
+                    "kind": "opponent_split",
+                    "x": int(round(cx)),
+                    "y": int(round(cy)),
+                    "count": created,
+                }
+            )
+
+    def _tick_opponent_regrow(self, opponent: OpponentSnake, dt: float) -> None:
+        """被炸断后再生：每 regrow_interval 秒长回一节（受 max_length 限制）。"""
+        if opponent.regrow_remaining <= 0:
+            return
+        mcfg = self.cfg.get("medium", {})
+        interval = max(0.05, float(mcfg.get("regrow_interval", 1.0)))
+        max_len = int(self.cfg["opponent"].get("max_length", 14))
+        opponent.regrow_timer -= dt
+        guard = 0
+        while (
+            opponent.regrow_timer <= 0.0
+            and opponent.regrow_remaining > 0
+            and guard < 16
+        ):
+            guard += 1
+            if len(opponent.cells) + opponent.growing >= max_len:
+                opponent.regrow_remaining = 0
+                break
+            opponent.regrow_timer += interval
+            opponent.regrow_remaining -= 1
+            opponent.growing += 1
+            if opponent.cells:
+                tx, ty = opponent.cells[-1]
+            else:
+                tx, ty = 0, 0
+            self.events.append(
+                {
+                    "kind": "opponent_regrow",
+                    "x": tx,
+                    "y": ty,
+                    "remaining": opponent.regrow_remaining,
+                }
+            )
+
+    # ------------------------------------------------------ 升级三选一（第五批）
+
+    def upgrade_option_available(self, choice: str) -> bool:
+        ucfg = self.cfg.get("upgrades", {})
+        if choice == "grow":
+            return True
+        if choice == "speed":
+            return self.upgrade_speed_stacks < int(ucfg.get("speed_max_stacks", 3))
+        if choice == "slow":
+            return self.upgrade_slow_stacks < int(ucfg.get("slow_max_stacks", 2))
+        return False
+
+    def apply_upgrade(self, choice: str) -> bool:
+        """应用升级三选一（变长 / 提速 / 缓速），消费队首待选升级并发出事件。"""
+        if self.state == "game_over" or not self.upgrade_option_available(choice):
+            return False
+        ucfg = self.cfg.get("upgrades", {})
+        event: dict[str, Any] = {"kind": "upgrade_chosen", "choice": choice}
+        if choice == "grow":
+            event["grow"] = self._grow_now(int(ucfg.get("grow_segments", 2)))
+        elif choice == "speed":
+            self.upgrade_speed_stacks += 1
+            event["stacks"] = self.upgrade_speed_stacks
+        else:
+            self.upgrade_slow_stacks += 1
+            event["stacks"] = self.upgrade_slow_stacks
+        if self.pending_upgrades:
+            self.pending_upgrades.pop(0)
+        head = self.segments[0]
+        event["x"] = head.x
+        event["y"] = head.y
+        self.events.append(event)
+        self._refresh_progress()
+        return True
+
+    def _grow_now(self, count: int) -> int:
+        added = 0
+        for _ in range(max(0, int(count))):
+            if not self.segments:
+                break
+            tail = self.segments[-1]
+            self.segments.append(Segment(tail.x, tail.y))
+            added += 1
+        if added:
+            self.stats["max_length"] = max(
+                int(self.stats["max_length"]), len(self.segments)
+            )
+        return added
+
     # ------------------------------------------------------------------ 场地与生成
 
     def _occupied_cells(self) -> set[tuple[int, int]]:
@@ -2779,6 +4466,11 @@ class GameModel:
         occupied |= {(h.x, h.y) for h in self.hazards}
         occupied |= {(d.x, d.y) for d in self.drops}
         occupied |= {(c.x, c.y) for c in self.crystals}
+        occupied |= {(o.x, o.y) for o in self.obstacles}
+        occupied |= {(p.x, p.y) for p in self.particles}
+        for wall in self.gate_walls:
+            occupied.update(wall.gates)
+            occupied.update(wall.ends)
         if self.node is not None:
             occupied.add((self.node.x, self.node.y))
         for opponent in self.opponents:
@@ -2848,6 +4540,7 @@ class GameModel:
             kind = next(iter(kinds), "hf")
         min_d = float(fh_cfg["min_distance"])
         max_d = float(fh_cfg["max_distance"])
+        forbidden = self._solid_block_cells()
         for _ in range(40):
             mx = self.rng.uniform(3.0, self.cols - 4.0)
             my = self.rng.uniform(3.0, self.rows - 4.0)
@@ -2861,6 +4554,11 @@ class GameModel:
             hy = _clamp(my + dy, 0.5, self.rows - 1.5)
             dist = math.hypot(hx - fx, hy - fy)
             if dist < min_d - 1e-9 or dist > max_d + 1e-9:
+                continue
+            if (int(round(fx)), int(round(fy))) in forbidden or (
+                int(round(hx)),
+                int(round(hy)),
+            ) in forbidden:
                 continue
             self.fh_pairs.append(FhPair(fx, fy, hx, hy, -1.0, kind))
             return True
@@ -2901,6 +4599,8 @@ class GameModel:
         return True
 
     def _spawn_initial_objects(self) -> None:
+        self._spawn_gate_walls()
+        self._spawn_initial_obstacles()
         for _ in range(int(self.cfg["spawn"]["food_target"])):
             if not self._spawn_food():
                 break

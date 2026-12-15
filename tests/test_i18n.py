@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from src.modules import achievements
 from src.modules import chemistry as chem
 from src.modules import config_store as cs
 from src.modules.i18n import LANGS, TEXTS, Translator
@@ -47,7 +48,7 @@ def test_config_ids_have_translations() -> None:
         assert f"skin.{skin['id']}.desc" in TEXTS
     for reagent in chem.REAGENTS:
         assert f"reagent.{reagent['id']}.name" in TEXTS
-    for reason in ("wall", "self", "length", "explosion", "poison"):
+    for reason in ("wall", "self", "length", "explosion", "poison", "redox"):
         assert f"reason.{reason}" in TEXTS
 
 
@@ -144,3 +145,218 @@ def test_five_system_keys_have_translations() -> None:
         "{score}" in TEXTS["ev.eat_crystal"]["zh"]
         and "{score}" in TEXTS["ev.eat_crystal"]["en"]
     )
+
+
+def test_batch4_keys_placeholders_and_achievement_translations() -> None:
+    for key in (
+        "menu.lab",
+        "g.N2",
+        "g.AR",
+        "g.ClO",
+        "g.S2O8",
+        "g.Na",
+        "g.K",
+        "g.Mg",
+        "hud.level",
+        "hud.stage",
+        "hud.redox_shield",
+        "hud.redox_shield_red",
+        "hud.carbon_chain",
+        "hud.inert",
+        "level.lv1",
+        "level.lv2",
+        "level.lv3",
+        "level.lv4",
+        "level.lv5",
+        "eq_quality.basic",
+        "eq_quality.advanced",
+        "eq_quality.precise",
+        "ev.swallow",
+        "ev.redox_shield_start",
+        "ev.redox_shield_end",
+        "ev.redox_backlash",
+        "ev.stage_up",
+        "ev.level_up",
+        "ev.assembly",
+        "ev.assembly_chain",
+        "ev.inert",
+        "ev.achievement",
+        "toast.achievement",
+        "reason.redox",
+        "result.level",
+        "result.credits",
+        "result.achievements",
+        "result.equations",
+        "lab.title",
+        "lab.tab_achievements",
+        "lab.tab_equations",
+        "lab.back",
+        "lab.hint",
+        "lab.locked",
+        "lab.unlocked",
+        "lab.progress",
+        "lab.credits",
+        "lab.ach_count",
+        "lab.eq_count",
+        "lab.codex_times",
+        "lab.discovered",
+        "lab.undiscovered",
+        "lab.unknown_eq",
+        "lab.cat_run",
+        "lab.cat_source",
+        "lab.cat_event",
+        "lab.cat_cumulative",
+        "lab.eq_score",
+        "lab.eq_credit",
+    ):
+        assert key in TEXTS, key
+
+    # 每个成就定义都有中英文标题与描述
+    assert len(achievements.DEFINITIONS) == 27
+    for definition in achievements.DEFINITIONS:
+        assert f"ach.{definition.id}.title" in TEXTS, definition.id
+        assert f"ach.{definition.id}.desc" in TEXTS, definition.id
+    assert "g.ClO" in TEXTS and "g.S2O8" in TEXTS
+
+    # 占位符在两种语言中保持一致
+    placeholders = {
+        "hud.level": ("{level}", "{title}"),
+        "hud.stage": ("{stage}",),
+        "hud.redox_shield": ("{label}", "{sec}"),
+        "hud.redox_shield_red": ("{label}", "{sec}"),
+        "hud.carbon_chain": ("{carbons}",),
+        "ev.swallow": ("{ion}", "{score}"),
+        "ev.redox_shield_start": ("{label}",),
+        "ev.redox_backlash": ("{loss}", "{toxicity}"),
+        "ev.stage_up": ("{stage}",),
+        "ev.level_up": ("{level}", "{title}"),
+        "ev.assembly": ("{text}", "{score}", "{credits}"),
+        "ev.assembly_chain": ("{carbons}", "{stability}"),
+        "ev.inert": ("{diluted}",),
+        "ev.achievement": ("{title}",),
+        "toast.achievement": ("{title}",),
+        "lab.progress": ("{value}", "{target}"),
+        "lab.credits": ("{credits}",),
+        "lab.ach_count": ("{unlocked}", "{total}"),
+        "lab.eq_count": ("{found}", "{total}"),
+        "lab.codex_times": ("{count}",),
+        "lab.eq_score": ("{score}",),
+        "lab.eq_credit": ("{credits}",),
+    }
+    for key, tokens in placeholders.items():
+        for lang in ("zh", "en"):
+            text = TEXTS[key][lang]
+            for token in tokens:
+                assert token in text, f"{key}[{lang}] 缺少 {token}"
+
+    # 新格式键实际可格式化
+    zh = Translator("zh")
+    assert zh.t("hud.level", level=3, title="合成技师") == "Lv.3 合成技师"
+    assert zh.t("hud.stage", stage=4) == "无尽 · 第 4 阶"
+    assert zh.t("ev.swallow", ion="Br", score=2) == "吞噬 Br！+2 增长"
+    assert (
+        zh.t("ev.assembly_chain", carbons=6, stability=94)
+        == "稳定碳链 C6（稳定度 94%）"
+    )
+    en = Translator("en")
+    assert (
+        en.t("ev.redox_backlash", loss=3, toxicity="12")
+        == "Redox backlash! -3 · toxicity +12"
+    )
+    assert en.t("lab.progress", value=2, target=5) == "Progress 2/5"
+
+
+def test_batch5_keys_placeholders_and_formatting() -> None:
+    for key in (
+        "menu.sound_on",
+        "menu.sound_off",
+        "menu.music_on",
+        "menu.music_off",
+        "menu.music_volume",
+        "osd.music_on",
+        "osd.music_off",
+        "osd.music_volume",
+        "osd.sound_on",
+        "osd.sound_off",
+        "hud.medium_solid",
+        "hud.medium_liquid",
+        "hud.medium_gas",
+        "ev.medium_to_solid",
+        "ev.medium_to_liquid",
+        "ev.medium_to_gas",
+        "ev.obstacle_hit",
+        "ev.obstacle_dissolve",
+        "ev.eat_particle",
+        "ev.opponent_eat_particle",
+        "ev.gate_correct",
+        "ev.gate_wrong",
+        "ev.gate_penalty_hazard",
+        "ev.gate_penalty_opponent",
+        "ev.gate_penalty_none",
+        "ev.gate_destroyed",
+        "ev.gate_skip",
+        "ev.gate_timeout",
+        "ev.micro_detonate",
+        "ev.opponent_split",
+        "ev.opponent_regrow",
+        "ion.VOL",
+        "quiz.eq_prompt",
+        "quiz.hint",
+        "quiz.time_left",
+        "quiz.skip",
+        "upgrade.title",
+        "upgrade.grow.title",
+        "upgrade.grow.desc",
+        "upgrade.speed.title",
+        "upgrade.speed.desc",
+        "upgrade.slow.title",
+        "upgrade.slow.desc",
+        "upgrade.maxed",
+        "upgrade.hint",
+        "ev.upgrade_grow",
+        "ev.upgrade_speed",
+        "ev.upgrade_slow",
+    ):
+        assert key in TEXTS, key
+    for i in range(1, 15):
+        for suffix in (".q", ".a", ".b", ".c"):
+            assert f"quiz.p{i}{suffix}" in TEXTS, f"quiz.p{i}{suffix}"
+    assert TEXTS["ion.VOL"]["zh"] == "微粒"
+
+    placeholders = {
+        "hud.medium_solid": ("{count}",),
+        "ev.obstacle_dissolve": ("{count}",),
+        "ev.eat_particle": ("{score}",),
+        "ev.gate_correct": ("{grow}", "{score}"),
+        "ev.gate_wrong": ("{penalty}",),
+        "ev.opponent_split": ("{count}",),
+        "ev.opponent_regrow": ("{remaining}",),
+        "quiz.eq_prompt": ("{lhs}",),
+        "quiz.time_left": ("{seconds}",),
+        "upgrade.grow.desc": ("{segments}",),
+        "upgrade.speed.desc": ("{percent}", "{stacks}", "{max}"),
+        "upgrade.slow.desc": ("{percent}", "{stacks}", "{max}"),
+        "ev.upgrade_grow": ("{grow}",),
+        "ev.upgrade_speed": ("{percent}", "{stacks}"),
+        "ev.upgrade_slow": ("{percent}", "{stacks}"),
+        "osd.music_volume": ("{percent}",),
+        "menu.music_volume": ("{percent}",),
+    }
+    for key, tokens in placeholders.items():
+        for lang in ("zh", "en"):
+            text = TEXTS[key][lang]
+            for token in tokens:
+                assert token in text, f"{key}[{lang}] 缺少 {token}"
+
+    zh = Translator("zh")
+    assert zh.t("hud.medium_solid", count=12) == "固相 · 障碍 12"
+    assert zh.t("osd.music_volume", percent=60) == "音乐音量 60%"
+    assert zh.t("quiz.eq_prompt", lhs="K + Cl") == "K + Cl → ？"
+    assert zh.t("ev.gate_correct", grow=2, score=6) == "答对！+2 节 +6 分"
+    assert zh.t("quiz.time_left", seconds="12.5") == "剩余 12.5 秒"
+    assert zh.t("upgrade.speed.desc", percent=10, stacks=1, max=3) == (
+        "玩家移速 +10%（1/3 层）"
+    )
+    en = Translator("en")
+    assert en.t("osd.music_on") == "Music: On"
+    assert en.t("ev.opponent_regrow", remaining=3) == "Rival regrowing (3 left)"

@@ -77,6 +77,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
                     "cl2": 14,
                 },
             },
+            "medium": {"obstacle_count": 8, "gate_count": 1},
         },
         "normal": {
             "gameplay": {
@@ -123,6 +124,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
                     "cl2": 8,
                 },
             },
+            "medium": {"obstacle_count": 12, "gate_count": 1},
         },
         "hard": {
             "gameplay": {
@@ -169,6 +171,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
                     "cl2": 8,
                 },
             },
+            "medium": {"obstacle_count": 16, "gate_count": 2},
         },
     },
     "gameplay": {
@@ -559,8 +562,22 @@ DEFAULT_SETTINGS: dict[str, Any] = {
             "PO3H2": 3,
             "PEROX": 3,
             "AZIDO": 2,
+            "N2": 5,
+            "AR": 4,
         },
-        "strong_weights": {"F": 26, "Cl": 22, "H": 20, "Br": 14, "I": 10, "OX": 8},
+        "strong_weights": {
+            "F": 22,
+            "Cl": 18,
+            "H": 16,
+            "Br": 12,
+            "I": 9,
+            "OX": 6,
+            "ClO": 8,
+            "S2O8": 4,
+            "Na": 6,
+            "K": 5,
+            "Mg": 4,
+        },
     },
     "groups": {
         "OH": {
@@ -787,6 +804,27 @@ DEFAULT_SETTINGS: dict[str, Any] = {
             "effect": None,
             "color": [230, 140, 200],
         },
+        # 第四批：惰性气体（低饱和灰蓝，通入后稀释气云）
+        "N2": {
+            "label": "N2",
+            "attach": "inert",
+            "score": 1,
+            "grow": 1,
+            "steric": 0,
+            "temp": 0.0,
+            "effect": "inert",
+            "color": [150, 180, 205],
+        },
+        "AR": {
+            "label": "Ar",
+            "attach": "inert",
+            "score": 1,
+            "grow": 1,
+            "steric": 0,
+            "temp": 0.0,
+            "effect": "inert",
+            "color": [178, 196, 216],
+        },
     },
     "strongs": {
         "F": {"label": "F", "tier": 1, "color": [0, 229, 255]},
@@ -795,8 +833,278 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "Br": {"label": "Br", "tier": 1, "color": [196, 120, 74]},
         "I": {"label": "I", "tier": 1, "color": [176, 132, 255]},
         "OX": {"label": "Ox", "tier": 2, "color": [255, 92, 92]},
+        # 第四批：活性氧化剂/还原剂强基团（吃下截断并授予对应氧化还原护盾）
+        "ClO": {"label": "ClO", "tier": 1, "color": [130, 240, 220]},
+        "S2O8": {"label": "S2O8", "tier": 2, "color": [255, 150, 80]},
+        "Na": {"label": "Na", "tier": 1, "color": [255, 205, 90]},
+        "K": {"label": "K", "tier": 1, "color": [201, 160, 255]},
+        "Mg": {"label": "Mg", "tier": 1, "color": [215, 222, 232]},
     },
-    "audio": {"volume": 0.6},
+    # 第四批：无尽模式活性梯度
+    "endless": {
+        "stage_score": 25,
+        "max_stage": 6,
+        "speed_mult_per_stage": 0.06,
+        "active_ratio_base": 0.15,
+        "active_ratio_max": 0.85,
+        "active_oxidizers": ["act_MnO4", "act_Cr2O7", "ClO", "S2O8"],
+        "active_reducers": ["act_Na", "act_K", "Mg", "S2", "SO3"],
+        "backlash_loss_base": 2,
+        "backlash_toxicity": 10.0,
+        "backlash_toxicity_per_stage": 1.0,
+        "backlash_temp": 4.0,
+        "weak_bond_base": 2,
+        "weak_bond_decay_steps": 2,
+    },
+    # 第四批：化学方程式（基础 7 条由组合反应触发，复合 5 条由粒子自组装触发）
+    "equations": [
+        {
+            "id": "kcl",
+            "text": "K + Cl → KCl",
+            "reactants": {"K": 1, "Cl": 1},
+            "products": ["KCl"],
+            "quality": "basic",
+            "score": 5,
+            "effects": {"shield": True, "shield_bonus": 3, "conc": 20.0},
+            "assembly": False,
+        },
+        {
+            "id": "nacl",
+            "text": "Na + Cl → NaCl",
+            "reactants": {"Na": 1, "Cl": 1},
+            "products": ["NaCl"],
+            "quality": "basic",
+            "score": 3,
+            "effects": {"shield": True, "shield_bonus": 2, "conc": 12.0},
+            "assembly": False,
+        },
+        {
+            "id": "neutralize",
+            "text": "COOH + NH2 → CONH + H2O",
+            "reactants": {"COOH": 1, "NH2": 1},
+            "products": ["CONH", "H2O"],
+            "quality": "basic",
+            "score": 2,
+            "effects": {"temp": 4.0, "pressure": -10.0, "conc": 10.0},
+            "assembly": False,
+        },
+        {
+            "id": "methanol",
+            "text": "CH3 + OH → CH3OH",
+            "reactants": {"CH3": 1, "OH": 1},
+            "products": ["CH3OH"],
+            "quality": "basic",
+            "score": 3,
+            "effects": {"toxicity": 20.0},
+            "assembly": False,
+        },
+        {
+            "id": "ethanol",
+            "text": "C2H5 + OH → C2H5OH",
+            "reactants": {"C2H5": 1, "OH": 1},
+            "products": ["C2H5OH"],
+            "quality": "basic",
+            "score": 3,
+            "effects": {"flammable": 6.0},
+            "assembly": False,
+        },
+        {
+            "id": "nitrobenzene",
+            "text": "C6H5 + NO2 → C6H5NO2",
+            "reactants": {"C6H5": 1, "NO2": 1},
+            "products": ["C6H5NO2"],
+            "quality": "basic",
+            "score": 4,
+            "effects": {"toxicity": 25.0},
+            "assembly": False,
+        },
+        {
+            "id": "redox",
+            "text": "C2H3 + MnO4 → C2H3O2 + MnO2",
+            "reactants": {"C2H3": 1, "MnO4": 1},
+            "products": ["C2H3O2", "MnO2"],
+            "quality": "basic",
+            "score": 4,
+            "effects": {"toxicity": -10.0},
+            "assembly": False,
+        },
+        {
+            "id": "esterify",
+            "text": "CH3 + COOH + C2H5 + OH → CH3COOC2H5 + H2O",
+            "reactants": {"CH3": 1, "COOH": 1, "C2H5": 1, "OH": 1},
+            "products": ["CH3COOC2H5", "H2O"],
+            "quality": "advanced",
+            "score": 8,
+            "effects": {"flammable": 6.0, "conc": 15.0, "pressure": -10.0, "temp": 2.0},
+            "assembly": True,
+        },
+        {
+            "id": "nacl2",
+            "text": "2Na + 2Cl → 2NaCl",
+            "reactants": {"Na": 2, "Cl": 2},
+            "products": ["2NaCl"],
+            "quality": "advanced",
+            "score": 6,
+            "effects": {"shield": True, "shield_bonus": 2, "conc": 20.0, "temp": 2.0},
+            "assembly": True,
+        },
+        {
+            "id": "saponify",
+            "text": "COOH + Na + OH → COONa + H2O",
+            "reactants": {"COOH": 1, "Na": 1, "OH": 1},
+            "products": ["COONa", "H2O"],
+            "quality": "advanced",
+            "score": 7,
+            "effects": {"temp": 2.0, "pressure": -12.0, "conc": 15.0},
+            "assembly": True,
+        },
+        {
+            "id": "hydrogenate",
+            "text": "C2H3 + CH3 + H → C3H7",
+            "reactants": {"C2H3": 1, "CH3": 1, "H": 1},
+            "products": ["C3H7"],
+            "quality": "advanced",
+            "score": 6,
+            "effects": {"temp": -4.0, "conc": 10.0},
+            "assembly": True,
+        },
+        {
+            "id": "sulfuric",
+            "text": "SO3H + OH → H2SO4",
+            "reactants": {"SO3H": 1, "OH": 1},
+            "products": ["H2SO4"],
+            "quality": "precise",
+            "score": 9,
+            "effects": {"temp": 6.0, "pressure": -10.0, "conc": 20.0},
+            "assembly": True,
+        },
+    ],
+    # 第四批：工程师等阶（本局有效）
+    "levels": {
+        "lv2": {
+            "min_length": 8,
+            "min_equations": 1,
+            "combo_window_mult": 1.2,
+            "reaction_score_mult": 1.1,
+        },
+        "lv3": {
+            "min_length": 12,
+            "min_equations": 3,
+            "min_advanced": 1,
+            "toxicity_growth_mult": 0.7,
+            "shield_grant": 1,
+        },
+        "lv4": {
+            "min_length": 16,
+            "min_equations": 5,
+            "explosion_temp_mult": 0.7,
+            "tier1_soften_chance": 0.35,
+        },
+        "lv5": {
+            "min_length": 20,
+            "min_equations": 8,
+            "min_advanced": 2,
+            "backlash_damage_mult": 0.5,
+            "score_mult": 1.15,
+        },
+    },
+    # 第四批：粒子自组装（碳链稳定度 + 游离粒子方程式）
+    "assembly": {
+        "scan_interval": 2.0,
+        "chain_tiers": [4, 6, 8],
+        "stability_threshold": 0.6,
+        "carbon_atoms": {
+            "CH3": 1,
+            "C2H5": 2,
+            "C3H7": 3,
+            "C6H5": 6,
+            "C2H3": 2,
+            "COOH": 1,
+            "CHO": 1,
+            "CN": 1,
+        },
+        "bulky_groups": ["IPR", "TBU"],
+        "bulky_penalty": 0.10,
+        "bulky_adjacent_penalty": 0.15,
+        "unsaturation_groups": ["C2H3"],
+        "unsaturation_penalty": 0.06,
+        "nitrogen_groups": ["CN", "NO2", "NH2"],
+        "nitrogen_penalty": 0.05,
+        "rewards": {
+            "4": {"score": 6, "grow": 1, "shield": False, "credits": 2},
+            "6": {"score": 12, "grow": 2, "shield": True, "credits": 4},
+            "8": {"score": 20, "grow": 2, "shield": True, "credits": 6},
+        },
+        "equation_cooldown": 6.0,
+        "equation_credits": {"basic": 1, "advanced": 2, "precise": 3},
+    },
+    # 第四批：氧化还原护盾（吃下强基团截断的同时获得）
+    "redox_shield": {
+        "duration": 8.0,
+        "swallow_score": 2,
+        "swallow_grow": 1,
+    },
+    # 第四批：惰性气体稀释与保护
+    "inert": {
+        "gases": ["N2", "AR"],
+        "cloud_radius": 2.4,
+        "cloud_ttl": 4.0,
+        "cloud_shrink": 0.25,
+        "cloud_ttl_cut": 0.25,
+        "cloud_min_radius": 0.6,
+        "conc_reduce": 8.0,
+        "toxicity_reduce": 4.0,
+        "toxicity_gain_mult": 0.5,
+        "blast_radius_mult": 0.8,
+        "pressure_gain": 5.0,
+        "pressure_decay_per_sec": 2.0,
+    },
+    # 第五批：三态介质（固相 → 液相 → 气相，单向按时间推进）
+    "medium": {
+        "enabled": True,
+        "solid_duration": 35.0,
+        "liquid_duration": 40.0,
+        "solid_speed_player": 0.9,
+        "solid_speed_opponent": 0.75,
+        "liquid_speed_player": 1.0,
+        "liquid_speed_opponent": 1.0,
+        "gas_speed_player": 0.85,
+        "gas_speed_opponent": 1.0,
+        "obstacle_count": 12,
+        "obstacle_min_distance": 4,
+        "obstacle_spacing": 2,
+        "particle_target": 10,
+        "particle_score": 1,
+        "fog_radius": 7.0,
+        "fog_fade": 1.5,
+        "micro_fuse_liquid": 6.0,
+        "micro_fuse_gas": 3.0,
+        "micro_blast_radius": 1.6,
+        "micro_blast_tier": 1,
+        "micro_blast_temp": 4.0,
+        "split_min_length": 3,
+        "split_max_extra": 3,
+        "regrow_delay": 4.0,
+        "regrow_interval": 1.0,
+        "gate_count": 1,
+        "gate_length": 5,
+        "gate_min_distance": 8,
+        "gate_trigger_radius": 3.0,
+        "gate_time_seconds": 15.0,
+        "gate_reward_grow": 2,
+        "gate_reward_score": 6,
+        "gate_penalty_hazards": 1,
+        "gate_penalty_opponents": 1,
+    },
+    # 第五批：升级三选一
+    "upgrades": {
+        "grow_segments": 2,
+        "speed_bonus": 0.10,
+        "speed_max_stacks": 3,
+        "slow_interval_bonus": 0.15,
+        "slow_max_stacks": 2,
+    },
+    "audio": {"volume": 0.6, "music_volume": 0.35},
 }
 
 DEFAULT_RECIPE: dict[str, int] = {
@@ -853,6 +1161,7 @@ CUSTOM_RANGES: dict[str, tuple[float, float, float]] = {
 DEFAULT_PROFILE: dict[str, Any] = {
     "language": "zh",
     "muted": False,
+    "music_on": True,
     "skin": "graphite",
     "mode": "goal",
     "difficulty": "normal",
@@ -1021,6 +1330,7 @@ def load_profile(data_dir: Path = DEFAULT_DATA_DIR) -> dict[str, Any]:
     if merged.get("language") not in ("zh", "en"):
         merged["language"] = "zh"
     merged["muted"] = bool(merged.get("muted", False))
+    merged["music_on"] = bool(merged.get("music_on", True))
     if merged.get("mode") not in MODES:
         merged["mode"] = "goal"
     if merged.get("difficulty") not in DIFFICULTY_CHOICES:
@@ -1061,3 +1371,25 @@ def save_highscore(
     scores[key] = max(scores[key], int(score))
     _write_json(highscore_path(data_dir), scores)
     return scores
+
+
+def achievements_path(data_dir: Path = DEFAULT_DATA_DIR) -> Path:
+    return Path(data_dir) / "achievements.json"
+
+
+def load_achievements(data_dir: Path = DEFAULT_DATA_DIR) -> dict[str, Any]:
+    """读取成就存档；缺失或损坏时回退为空存档并落盘。"""
+    path = achievements_path(data_dir)
+    stored = _read_json(path)
+    from . import achievements
+
+    cleaned = achievements.sanitize_state(stored)
+    if stored is None or stored != cleaned:
+        _write_json(path, cleaned)
+    return cleaned
+
+
+def save_achievements(state: dict[str, Any], data_dir: Path = DEFAULT_DATA_DIR) -> None:
+    from . import achievements
+
+    _write_json(achievements_path(data_dir), achievements.sanitize_state(state))

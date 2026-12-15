@@ -14,9 +14,13 @@ TEXTS: dict[str, dict[str, str]] = {
     "menu.start": {"zh": "开始游戏", "en": "Start Game"},
     "menu.skins": {"zh": "蛇头选择", "en": "Snake Head"},
     "menu.mixing": {"zh": "溶液调配", "en": "Solution Lab"},
+    "menu.lab": {"zh": "实验室手册", "en": "Lab Manual"},
     "menu.language": {"zh": "语言：中文", "en": "Language: English"},
     "menu.sound_on": {"zh": "音效：开", "en": "Sound: On"},
     "menu.sound_off": {"zh": "音效：关", "en": "Sound: Off"},
+    "menu.music_on": {"zh": "音乐：开", "en": "Music: On"},
+    "menu.music_off": {"zh": "音乐：关", "en": "Music: Off"},
+    "menu.music_volume": {"zh": "音乐音量 {percent}%", "en": "Music vol {percent}%"},
     "menu.quit": {"zh": "退出游戏", "en": "Quit"},
     "menu.highscore": {
         "zh": "达标最高 {goal} · 无尽最高 {endless}",
@@ -27,10 +31,13 @@ TEXTS: dict[str, dict[str, str]] = {
         "en": "Eat groups, dodge hazards, cleave ion snakes, grow a stable chain",
     },
     "menu.hint": {
-        "zh": "蛇头选择页可选模式、难度、操控与自定义参数 · L 语言 · M 静音",
+        "zh": (
+            "蛇头选择页可选模式、难度、操控与自定义 · B 音乐 · −/= 音乐音量 · "
+            "L 语言 · M 静音"
+        ),
         "en": (
             "Mode, difficulty, controls & custom tuning on Snake Head page · "
-            "L Lang · M Mute"
+            "B Music · −/= Music vol · L Lang · M Mute"
         ),
     },
     # ---------------- 蛇头选择
@@ -468,6 +475,452 @@ TEXTS: dict[str, dict[str, str]] = {
     "game.pause": {"zh": "暂停", "en": "Pause"},
     "game.consuming_label": {"zh": "消耗中", "en": "Consuming"},
     "game.shield_label": {"zh": "护盾", "en": "Shield"},
+    # ---------------- 第四批：惰性气体 / 活性离子 / 等阶 / 护盾 / 成就
+    "g.N2": {"zh": "氮气", "en": "Nitrogen"},
+    "g.AR": {"zh": "氩气", "en": "Argon"},
+    "g.ClO": {"zh": "次氯酸根", "en": "Hypochlorite"},
+    "g.S2O8": {"zh": "过硫酸根", "en": "Persulfate"},
+    "g.Na": {"zh": "钠", "en": "Sodium"},
+    "g.K": {"zh": "钾", "en": "Potassium"},
+    "g.Mg": {"zh": "镁", "en": "Magnesium"},
+    "hud.level": {"zh": "Lv.{level} {title}", "en": "Level {level} · {title}"},
+    "hud.stage": {"zh": "无尽 · 第 {stage} 阶", "en": "Endless · Stage {stage}"},
+    "hud.redox_shield": {
+        "zh": "氧化护盾 · {label} 级 {sec}s",
+        "en": "Ox Shield · {label} rank {sec}s",
+    },
+    "hud.redox_shield_red": {
+        "zh": "还原护盾 · {label} 级 {sec}s",
+        "en": "Red Shield · {label} rank {sec}s",
+    },
+    "hud.carbon_chain": {"zh": "碳链 C{carbons}", "en": "Chain C{carbons}"},
+    "hud.inert": {
+        "zh": "惰性稀释 总压↑ 分压↓",
+        "en": "Inert dilution: total↑ partial↓",
+    },
+    "level.lv1": {"zh": "碳链新手", "en": "Chain Novice"},
+    "level.lv2": {"zh": "配平学徒", "en": "Balancer Apprentice"},
+    "level.lv3": {"zh": "合成技师", "en": "Synthesis Technician"},
+    "level.lv4": {"zh": "反应工程师", "en": "Reaction Engineer"},
+    "level.lv5": {"zh": "总工程师", "en": "Chief Engineer"},
+    "eq_quality.basic": {"zh": "基础", "en": "Basic"},
+    "eq_quality.advanced": {"zh": "进阶", "en": "Advanced"},
+    "eq_quality.precise": {"zh": "精准", "en": "Precise"},
+    "ev.swallow": {
+        "zh": "吞噬 {ion}！+{score} 增长",
+        "en": "Swallowed {ion}! +{score} & grow",
+    },
+    "ev.redox_shield_start": {
+        "zh": "氧化还原护盾就绪：{label}",
+        "en": "Redox shield ready: {label}",
+    },
+    "ev.redox_shield_end": {
+        "zh": "氧化还原护盾消散",
+        "en": "Redox shield faded",
+    },
+    "ev.redox_backlash": {
+        "zh": "氧化还原反噬！-{loss} · 毒性+{toxicity}",
+        "en": "Redox backlash! -{loss} · toxicity +{toxicity}",
+    },
+    "ev.stage_up": {
+        "zh": "活性提升！无尽第 {stage} 阶",
+        "en": "Activity up! Endless stage {stage}",
+    },
+    "ev.level_up": {
+        "zh": "晋升 Lv.{level} · {title}",
+        "en": "Promoted Lv.{level} · {title}",
+    },
+    "ev.assembly": {
+        "zh": "{text} +{score}（学分+{credits}）",
+        "en": "{text} +{score} (credits +{credits})",
+    },
+    "ev.assembly_chain": {
+        "zh": "稳定碳链 C{carbons}（稳定度 {stability}%）",
+        "en": "Stable chain C{carbons} (stability {stability}%)",
+    },
+    "ev.inert": {
+        "zh": "惰性稀释！气云缩小 ×{diluted}",
+        "en": "Inert dilution! {diluted} clouds shrunk",
+    },
+    "ev.achievement": {
+        "zh": "成就达成：{title}",
+        "en": "Achievement: {title}",
+    },
+    "toast.achievement": {
+        "zh": "成就达成 · {title}",
+        "en": "Achievement unlocked · {title}",
+    },
+    "reason.redox": {
+        "zh": "被氧化还原反噬击穿",
+        "en": "Overwhelmed by redox backlash",
+    },
+    "result.level": {"zh": "最终等阶", "en": "Final level"},
+    "result.credits": {"zh": "学分", "en": "Credits"},
+    "result.achievements": {"zh": "新解锁成就", "en": "New achievements"},
+    "result.equations": {"zh": "完成方程式", "en": "Equations"},
+    # ---------------- 实验室手册
+    "lab.title": {"zh": "实验室手册", "en": "Lab Manual"},
+    "lab.tab_achievements": {"zh": "成就", "en": "Achievements"},
+    "lab.tab_equations": {"zh": "方程式图鉴", "en": "Equation Codex"},
+    "lab.back": {"zh": "返回", "en": "Back"},
+    "lab.hint": {
+        "zh": "Tab / ← → 切换页签 · Esc 返回 · 点击页签切换",
+        "en": "Tab / ← → switch tabs · Esc back · Click tabs",
+    },
+    "lab.locked": {"zh": "未解锁", "en": "Locked"},
+    "lab.unlocked": {"zh": "已解锁", "en": "Unlocked"},
+    "lab.progress": {"zh": "进度 {value}/{target}", "en": "Progress {value}/{target}"},
+    "lab.credits": {"zh": "累计学分 {credits}", "en": "Total credits {credits}"},
+    "lab.ach_count": {
+        "zh": "已解锁成就 {unlocked}/{total}",
+        "en": "Achievements {unlocked}/{total}",
+    },
+    "lab.eq_count": {
+        "zh": "已发现方程式 {found}/{total}",
+        "en": "Equations found {found}/{total}",
+    },
+    "lab.codex_times": {"zh": "完成 {count} 次", "en": "Completed ×{count}"},
+    "lab.discovered": {"zh": "已发现", "en": "Discovered"},
+    "lab.undiscovered": {"zh": "未发现", "en": "Undiscovered"},
+    "lab.unknown_eq": {"zh": "？？？", "en": "???"},
+    "lab.cat_run": {"zh": "单局", "en": "Run"},
+    "lab.cat_source": {"zh": "来源", "en": "Source"},
+    "lab.cat_event": {"zh": "事件", "en": "Event"},
+    "lab.cat_cumulative": {"zh": "累计", "en": "Cumulative"},
+    "lab.eq_score": {"zh": "反应得分 {score}", "en": "Reaction score {score}"},
+    "lab.eq_credit": {"zh": "学分 +{credits}", "en": "Credits +{credits}"},
+    # ---------------- 27 项成就
+    "ach.score_10.title": {"zh": "初露锋芒", "en": "First Spark"},
+    "ach.score_10.desc": {
+        "zh": "单局得分达到 10",
+        "en": "Score 10 in a single run",
+    },
+    "ach.score_30.title": {"zh": "渐入佳境", "en": "Gaining Steam"},
+    "ach.score_30.desc": {
+        "zh": "单局得分达到 30",
+        "en": "Score 30 in a single run",
+    },
+    "ach.length_12.title": {"zh": "长链初成", "en": "Growing Chain"},
+    "ach.length_12.desc": {
+        "zh": "单局碳链长度达到 12",
+        "en": "Reach length 12 in a run",
+    },
+    "ach.length_20.title": {"zh": "长链大师", "en": "Chain Master"},
+    "ach.length_20.desc": {
+        "zh": "单局碳链长度达到 20",
+        "en": "Reach length 20 in a run",
+    },
+    "ach.carbon_c4.title": {"zh": "稳定 C₄", "en": "Stable C₄"},
+    "ach.carbon_c4.desc": {
+        "zh": "自组装出稳定度≥60% 的 C4 碳链",
+        "en": "Assemble a C4 chain with stability ≥60%",
+    },
+    "ach.carbon_c6.title": {"zh": "稳定 C₆", "en": "Stable C₆"},
+    "ach.carbon_c6.desc": {
+        "zh": "自组装出稳定度≥60% 的 C6 碳链",
+        "en": "Assemble a C6 chain with stability ≥60%",
+    },
+    "ach.carbon_c8.title": {"zh": "稳定 C₈", "en": "Stable C₈"},
+    "ach.carbon_c8.desc": {
+        "zh": "自组装出稳定度≥60% 的 C8 碳链",
+        "en": "Assemble a C8 chain with stability ≥60%",
+    },
+    "ach.chemist_lv3.title": {"zh": "合成技师", "en": "Synthesis Technician"},
+    "ach.chemist_lv3.desc": {
+        "zh": "单局晋升到 Lv.3 合成技师",
+        "en": "Reach Lv.3 Synthesis Technician in a run",
+    },
+    "ach.chemist_lv5.title": {"zh": "总工程师", "en": "Chief Engineer"},
+    "ach.chemist_lv5.desc": {
+        "zh": "单局晋升到最高等阶 Lv.5 总工程师",
+        "en": "Reach the top tier Lv.5 in a run",
+    },
+    "ach.endless_stage_4.title": {"zh": "活性第四阶", "en": "Stage Four"},
+    "ach.endless_stage_4.desc": {
+        "zh": "无尽模式达到第 4 阶",
+        "en": "Reach endless stage 4",
+    },
+    "ach.endless_stage_6.title": {"zh": "活性之巅", "en": "Peak Activity"},
+    "ach.endless_stage_6.desc": {
+        "zh": "无尽模式达到第 6 阶",
+        "en": "Reach endless stage 6",
+    },
+    "ach.equation_5.title": {"zh": "配平能手", "en": "Balancer"},
+    "ach.equation_5.desc": {
+        "zh": "单局完成 5 个方程式",
+        "en": "Complete 5 equations in a run",
+    },
+    "ach.equation_advanced_2.title": {"zh": "高阶配方", "en": "Advanced Recipes"},
+    "ach.equation_advanced_2.desc": {
+        "zh": "单局完成 2 个进阶或精准方程式",
+        "en": "Complete 2 advanced or precise equations in a run",
+    },
+    "ach.drop_10.title": {"zh": "离子收集者", "en": "Ion Collector"},
+    "ach.drop_10.desc": {
+        "zh": "单局吃掉 10 个掉落离子",
+        "en": "Eat 10 ion drops in a run",
+    },
+    "ach.crystal_5.title": {"zh": "结晶学家", "en": "Crystallographer"},
+    "ach.crystal_5.desc": {
+        "zh": "单局吃掉 5 枚盐晶",
+        "en": "Eat 5 salt crystals in a run",
+    },
+    "ach.strong_3.title": {"zh": "强基团猎手", "en": "Strong-Group Hunter"},
+    "ach.strong_3.desc": {
+        "zh": "单局吃下 3 个强基团",
+        "en": "Eat 3 strong groups in a run",
+    },
+    "ach.inert_5.title": {"zh": "惰性守护", "en": "Inert Guardian"},
+    "ach.inert_5.desc": {
+        "zh": "单局吃下 5 个惰性气体",
+        "en": "Eat 5 inert gases in a run",
+    },
+    "ach.poison_comeback.title": {"zh": "解毒回春", "en": "Detox Comeback"},
+    "ach.poison_comeback.desc": {
+        "zh": "从中毒状态恢复到无毒",
+        "en": "Recover from poisoning back to zero toxicity",
+    },
+    "ach.disarm_fuse.title": {"zh": "拆弹专家", "en": "Bomb Disposal"},
+    "ach.disarm_fuse.desc": {
+        "zh": "拆除一次随身引信",
+        "en": "Disarm a carried fuse once",
+    },
+    "ach.redox_swallow.title": {"zh": "以强吞弱", "en": "Devour the Weaker"},
+    "ach.redox_swallow.desc": {
+        "zh": "用氧化还原护盾吞噬一次低活性离子",
+        "en": "Swallow a lower-activity ion with the redox shield",
+    },
+    "ach.self_assembly.title": {"zh": "自组装", "en": "Self-Assembly"},
+    "ach.self_assembly.desc": {
+        "zh": "触发一次游离粒子方程式自组装",
+        "en": "Trigger one free-particle equation assembly",
+    },
+    "ach.cum_runs_5.title": {"zh": "常驻实验室", "en": "Lab Regular"},
+    "ach.cum_runs_5.desc": {
+        "zh": "累计完成 5 局游戏",
+        "en": "Finish 5 runs in total",
+    },
+    "ach.cum_food_100.title": {"zh": "百食不厌", "en": "Century Eater"},
+    "ach.cum_food_100.desc": {
+        "zh": "累计吃下 100 个粒子或基团",
+        "en": "Eat 100 particles or groups in total",
+    },
+    "ach.cum_equations_20.title": {"zh": "化学百科", "en": "Chemistry Encyclopedia"},
+    "ach.cum_equations_20.desc": {
+        "zh": "累计完成 20 个方程式",
+        "en": "Complete 20 equations in total",
+    },
+    "ach.cum_score_100.title": {"zh": "百分化学家", "en": "Centenary Chemist"},
+    "ach.cum_score_100.desc": {
+        "zh": "单局最高分达到 100",
+        "en": "Reach a best score of 100",
+    },
+    "ach.cum_carbon_c6.title": {"zh": "稳定链收藏家", "en": "Stable Chain Collector"},
+    "ach.cum_carbon_c6.desc": {
+        "zh": "累计组装出稳定 C6 碳链",
+        "en": "Assemble a stable C6 chain (cumulative)",
+    },
+    "ach.cum_credits_30.title": {"zh": "学分富翁", "en": "Credit Tycoon"},
+    "ach.cum_credits_30.desc": {
+        "zh": "累计获得 30 学分",
+        "en": "Earn 30 credits in total",
+    },
+    # ---------------- 第五批：三态环境 / 微粒 / 三扉门 / 升级 / 音频控制
+    "hud.medium_solid": {"zh": "固相 · 障碍 {count}", "en": "Solid · Blocks {count}"},
+    "hud.medium_liquid": {"zh": "液相 · 微粒", "en": "Liquid · Particles"},
+    "hud.medium_gas": {"zh": "气相 · 迷雾", "en": "Gas · Fog"},
+    "ev.medium_to_solid": {"zh": "环境：固相", "en": "Medium: Solid"},
+    "ev.medium_to_liquid": {
+        "zh": "进入液相！障碍溶解",
+        "en": "Liquid phase! Blocks dissolve",
+    },
+    "ev.medium_to_gas": {"zh": "进入气相！迷雾笼罩", "en": "Gas phase! Fog rolls in"},
+    "ev.obstacle_hit": {"zh": "撞上固相障碍！", "en": "Hit a solid block!"},
+    "ev.obstacle_dissolve": {
+        "zh": "障碍溶解 ×{count}",
+        "en": "Blocks dissolved ×{count}",
+    },
+    "ev.eat_particle": {"zh": "微粒 +{score}", "en": "Particle +{score}"},
+    "ev.opponent_eat_particle": {
+        "zh": "敌方蛇吞噬微粒",
+        "en": "Rival swallowed a particle",
+    },
+    "ev.micro_detonate": {"zh": "敌方微粒爆炸！", "en": "Rival particle burst!"},
+    "ev.opponent_split": {
+        "zh": "敌方蛇分裂 ×{count}！",
+        "en": "Rival split ×{count}!",
+    },
+    "ev.opponent_regrow": {
+        "zh": "敌方蛇再生（余 {remaining}）",
+        "en": "Rival regrowing ({remaining} left)",
+    },
+    "ev.gate_correct": {
+        "zh": "答对！+{grow} 节 +{score} 分",
+        "en": "Correct! +{grow} cells +{score} pts",
+    },
+    "ev.gate_wrong": {"zh": "答错！{penalty}", "en": "Wrong! {penalty}"},
+    "ev.gate_penalty_hazard": {"zh": "危险品 +1", "en": "Hazard +1"},
+    "ev.gate_penalty_opponent": {"zh": "对手蛇 +1", "en": "Rival +1"},
+    "ev.gate_penalty_none": {"zh": "无追加惩罚", "en": "No extra penalty"},
+    "ev.gate_destroyed": {"zh": "门墙崩解", "en": "Gate wall shattered"},
+    "ev.gate_skip": {"zh": "跳过答题：链长 −1", "en": "Skipped: length −1"},
+    "ev.gate_timeout": {"zh": "超时未答：链长 −1", "en": "Time up: length −1"},
+    "ion.VOL": {"zh": "微粒", "en": "Micro"},
+    "quiz.eq_prompt": {"zh": "{lhs} → ？", "en": "{lhs} → ?"},
+    "quiz.hint": {
+        "zh": (
+            "按 1/2/3 或点击选项作答 · 答对成长加分，答错受罚 · "
+            "按 S 或点击按钮跳过（链长 −1）"
+        ),
+        "en": (
+            "Press 1/2/3 or click an option · right grows, wrong penalizes · "
+            "S or button: skip (−1 length)"
+        ),
+    },
+    "quiz.time_left": {"zh": "剩余 {seconds} 秒", "en": "{seconds}s left"},
+    "quiz.skip": {"zh": "跳过（链长 −1） [S]", "en": "Skip (−1 length) [S]"},
+    "quiz.p1.q": {
+        "zh": "能使澄清石灰水变浑浊的气体是？",
+        "en": "Which gas turns clear limewater cloudy?",
+    },
+    "quiz.p1.a": {"zh": "氧气 O₂", "en": "Oxygen O₂"},
+    "quiz.p1.b": {"zh": "二氧化碳 CO₂", "en": "Carbon dioxide CO₂"},
+    "quiz.p1.c": {"zh": "氢气 H₂", "en": "Hydrogen H₂"},
+    "quiz.p2.q": {
+        "zh": "氢氧化钠的化学式是？",
+        "en": "What is the formula of sodium hydroxide?",
+    },
+    "quiz.p2.a": {"zh": "NaOH（烧碱）", "en": "NaOH (caustic soda)"},
+    "quiz.p2.b": {"zh": "Na₂CO₃（纯碱）", "en": "Na₂CO₃ (soda ash)"},
+    "quiz.p2.c": {"zh": "NaCl（食盐）", "en": "NaCl (table salt)"},
+    "quiz.p3.q": {
+        "zh": "铁生锈属于哪种反应？",
+        "en": "Iron rusting belongs to which reaction type?",
+    },
+    "quiz.p3.a": {"zh": "中和反应", "en": "Neutralization"},
+    "quiz.p3.b": {"zh": "氧化还原反应", "en": "Redox reaction"},
+    "quiz.p3.c": {"zh": "复分解反应", "en": "Metathesis"},
+    "quiz.p4.q": {
+        "zh": "电解水时，与电源负极相连的电极产生？",
+        "en": "In water electrolysis, which gas forms at the negative electrode?",
+    },
+    "quiz.p4.a": {"zh": "氢气 H₂", "en": "Hydrogen H₂"},
+    "quiz.p4.b": {"zh": "氧气 O₂", "en": "Oxygen O₂"},
+    "quiz.p4.c": {"zh": "氯气 Cl₂", "en": "Chlorine Cl₂"},
+    "quiz.p5.q": {
+        "zh": "下列物质中属于有机物的是？",
+        "en": "Which of these is an organic compound?",
+    },
+    "quiz.p5.a": {"zh": "二氧化碳 CO₂", "en": "Carbon dioxide CO₂"},
+    "quiz.p5.b": {"zh": "碳酸钙 CaCO₃", "en": "Calcium carbonate CaCO₃"},
+    "quiz.p5.c": {"zh": "甲烷 CH₄", "en": "Methane CH₄"},
+    "quiz.p6.q": {
+        "zh": "纯碱的主要成分是？",
+        "en": "What is the main component of soda ash?",
+    },
+    "quiz.p6.a": {"zh": "NaOH（烧碱）", "en": "NaOH (caustic soda)"},
+    "quiz.p6.b": {"zh": "Na₂CO₃（碳酸钠）", "en": "Na₂CO₃ (sodium carbonate)"},
+    "quiz.p6.c": {"zh": "NaHCO₃（小苏打）", "en": "NaHCO₃ (baking soda)"},
+    "quiz.p7.q": {
+        "zh": "工业炼铁时用什么还原铁矿石？",
+        "en": "In iron smelting, what reduces the iron ore?",
+    },
+    "quiz.p7.a": {"zh": "氧气", "en": "Oxygen"},
+    "quiz.p7.b": {"zh": "一氧化碳", "en": "Carbon monoxide"},
+    "quiz.p7.c": {"zh": "氮气", "en": "Nitrogen"},
+    "quiz.p8.q": {
+        "zh": "下列物质中能用来干燥氧气的是？",
+        "en": "Which substance can be used to dry oxygen gas?",
+    },
+    "quiz.p8.a": {"zh": "浓硫酸", "en": "Concentrated sulfuric acid"},
+    "quiz.p8.b": {"zh": "稀硫酸", "en": "Dilute sulfuric acid"},
+    "quiz.p8.c": {"zh": "澄清石灰水", "en": "Clear limewater"},
+    "quiz.p9.q": {
+        "zh": "下列金属中活动性比铁强的是？",
+        "en": "Which metal is more reactive than iron?",
+    },
+    "quiz.p9.a": {"zh": "铜", "en": "Copper"},
+    "quiz.p9.b": {"zh": "锌", "en": "Zinc"},
+    "quiz.p9.c": {"zh": "银", "en": "Silver"},
+    "quiz.p10.q": {
+        "zh": "酸溶液中都含有的离子是？",
+        "en": "Which ion is present in every acid solution?",
+    },
+    "quiz.p10.a": {"zh": "OH⁻（氢氧根）", "en": "OH⁻ (hydroxide)"},
+    "quiz.p10.b": {"zh": "H⁺（氢离子）", "en": "H⁺ (hydrogen ion)"},
+    "quiz.p10.c": {"zh": "Cl⁻（氯离子）", "en": "Cl⁻ (chloride)"},
+    "quiz.p11.q": {
+        "zh": "检验氨气常用的方法是？",
+        "en": "How is ammonia gas commonly tested?",
+    },
+    "quiz.p11.a": {"zh": "湿润红色石蕊试纸变蓝", "en": "Moist red litmus turns blue"},
+    "quiz.p11.b": {"zh": "带火星木条复燃", "en": "Glowing splint relights"},
+    "quiz.p11.c": {"zh": "澄清石灰水变浑浊", "en": "Limewater turns cloudy"},
+    "quiz.p12.q": {
+        "zh": "天然气的主要成分是？",
+        "en": "What is the main component of natural gas?",
+    },
+    "quiz.p12.a": {"zh": "一氧化碳 CO", "en": "Carbon monoxide CO"},
+    "quiz.p12.b": {"zh": "甲烷 CH₄", "en": "Methane CH₄"},
+    "quiz.p12.c": {"zh": "乙醇 C₂H₅OH", "en": "Ethanol C₂H₅OH"},
+    "quiz.p13.q": {
+        "zh": "铁钉放入硫酸铜溶液中的现象是？",
+        "en": "An iron nail placed in copper sulfate solution shows?",
+    },
+    "quiz.p13.a": {
+        "zh": "析出红色铜，溶液变浅绿",
+        "en": "Red copper deposits, solution turns pale green",
+    },
+    "quiz.p13.b": {"zh": "产生大量气泡", "en": "Lots of bubbles form"},
+    "quiz.p13.c": {"zh": "无明显现象", "en": "No visible change"},
+    "quiz.p14.q": {
+        "zh": "铁丝在氧气中剧烈燃烧的现象是？",
+        "en": "Iron wire burning fiercely in oxygen produces?",
+    },
+    "quiz.p14.a": {"zh": "淡蓝色火焰", "en": "Pale blue flame"},
+    "quiz.p14.b": {"zh": "大量白烟", "en": "Dense white smoke"},
+    "quiz.p14.c": {
+        "zh": "火星四射，生成黑色固体",
+        "en": "Sparks fly, a black solid forms",
+    },
+    "upgrade.title": {"zh": "选择升级", "en": "Choose an Upgrade"},
+    "upgrade.grow.title": {"zh": "增殖链节", "en": "Grow Chain"},
+    "upgrade.grow.desc": {
+        "zh": "碳链立即 +{segments} 节",
+        "en": "Instantly add {segments} segments",
+    },
+    "upgrade.speed.title": {"zh": "轻快移速", "en": "Swift Pace"},
+    "upgrade.speed.desc": {
+        "zh": "玩家移速 +{percent}%（{stacks}/{max} 层）",
+        "en": "Player speed +{percent}% ({stacks}/{max} stacks)",
+    },
+    "upgrade.slow.title": {"zh": "阻滞对手", "en": "Hinder Rivals"},
+    "upgrade.slow.desc": {
+        "zh": "敌方行动间隔延长 {percent}%（{stacks}/{max} 层）",
+        "en": "Rival move interval +{percent}% ({stacks}/{max} stacks)",
+    },
+    "upgrade.maxed": {"zh": "已满级", "en": "Maxed"},
+    "upgrade.hint": {
+        "zh": "按 1 / 2 / 3 或点击卡片选择升级",
+        "en": "Press 1 / 2 / 3 or click a card to upgrade",
+    },
+    "ev.upgrade_grow": {
+        "zh": "升级：碳链 +{grow} 节",
+        "en": "Upgrade: +{grow} segments",
+    },
+    "ev.upgrade_speed": {
+        "zh": "升级：移速 +{percent}%（{stacks} 层）",
+        "en": "Upgrade: speed +{percent}% ({stacks} stacks)",
+    },
+    "ev.upgrade_slow": {
+        "zh": "升级：敌方减速 {percent}%（{stacks} 层）",
+        "en": "Upgrade: rivals slower {percent}% ({stacks} stacks)",
+    },
+    "osd.music_on": {"zh": "音乐：开", "en": "Music: On"},
+    "osd.music_off": {"zh": "音乐：关", "en": "Music: Off"},
+    "osd.music_volume": {"zh": "音乐音量 {percent}%", "en": "Music volume {percent}%"},
+    "osd.sound_on": {"zh": "音效：开", "en": "Sound: On"},
+    "osd.sound_off": {"zh": "音效：关", "en": "Sound: Off"},
 }
 
 

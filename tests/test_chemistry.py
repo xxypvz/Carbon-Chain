@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import pytest
 from src.modules import chemistry as chem
+from src.modules.config_store import DEFAULT_SETTINGS
 
 
 def _dist(a: tuple[int, int, int], b: tuple[int, int, int]) -> float:
@@ -34,9 +36,25 @@ def test_data_tables() -> None:
     assert len(chem.REAGENTS) == 12
     assert len({r["id"] for r in chem.REAGENTS}) == 12
     assert set(chem.REAGENT_BY_ID) == {r["id"] for r in chem.REAGENTS}
-    assert len(chem.OPPONENT_IONS) == 7
+    assert len(chem.OPPONENT_IONS) == 17
     strong = {ion for ion, data in chem.OPPONENT_IONS.items() if data["strong"]}
-    assert strong == {"MnO4", "Cr2O7"}
+    assert strong == {"MnO4", "Cr2O7", "VOL"}
+    volatile = {ion for ion, data in chem.OPPONENT_IONS.items() if data.get("volatile")}
+    assert volatile == {"VOL"}
+    assert "VOL" not in chem.OPPONENT_ION_ORDER
+    assert chem.redox_role("VOL") is None
+    active = {ion for ion, data in chem.OPPONENT_IONS.items() if data.get("active")}
+    assert active == {
+        "ClO",
+        "S2O8",
+        "act_MnO4",
+        "act_Cr2O7",
+        "act_Na",
+        "act_K",
+        "Mg",
+        "S2",
+        "SO3",
+    }
     assert set(chem.OPPONENT_ION_ORDER) <= set(chem.OPPONENT_IONS)
     assert len(chem.OPPONENT_ION_ORDER) >= 4
     assert set(chem.HAZARD_COLORS) >= {
@@ -114,3 +132,88 @@ def test_shift_color_for_temperature() -> None:
 
     mild_cold = chem.shift_color_for_temperature(base, 10.0, 20.0, 60.0)
     assert _dist(mild_cold, base) < _dist(cold, base)
+
+
+def test_redox_scale_roles_ranks_and_labels() -> None:
+    assert chem.redox_role("MnO4") == "oxidizer"
+    assert chem.redox_role("act_MnO4") == "oxidizer"
+    assert chem.redox_role("Na") == "reducer"
+    assert chem.redox_role("act_K") == "reducer"
+    assert chem.redox_role("K") == "reducer"
+    assert chem.redox_role("SO4") is None
+    assert chem.redox_role("unknown") is None
+
+    # 活性越强 rank 越大：同角色内相邻两项差 1
+    oxidizer_ranks = [chem.redox_rank(ion) for ion in chem.REDOX_OXIDIZERS]
+    assert oxidizer_ranks == list(range(len(chem.REDOX_OXIDIZERS), 0, -1))
+    reducer_ranks = [chem.redox_rank(ion) for ion in chem.REDOX_REDUCERS]
+    assert reducer_ranks == list(range(len(chem.REDOX_REDUCERS), 0, -1))
+    assert chem.redox_rank("OX") > chem.redox_rank("S2O8") > chem.redox_rank("MnO4")
+    assert chem.redox_rank("MnO4") == 6
+    assert chem.redox_rank("act_MnO4") == chem.redox_rank("MnO4")
+    assert chem.redox_rank("ClO") == 5
+    assert chem.redox_rank("K") == 6
+    assert chem.redox_rank("SO3") == 2
+    assert chem.redox_rank("H") == 1
+    assert chem.redox_rank("SO4") == 0
+    assert chem.redox_rank("unknown") == 0
+
+    assert chem.redox_label("act_MnO4") == "MnO₄⁻"
+    assert chem.redox_label("MnO4") == "MnO₄⁻"
+    assert chem.redox_label("S2O8") == "S₂O₈²⁻"
+    assert chem.redox_label("Na") == "Na⁺"
+    assert chem.redox_label("H") == "H"
+    assert chem.redox_label("SO4") == chem.OPPONENT_IONS["SO4"]["label"]
+    assert chem.redox_label("act_K") == "K⁺"
+    assert chem.redox_label("ZZ") == "ZZ"
+
+
+def test_parse_formula_and_parse_term() -> None:
+    assert chem.parse_formula("C6H5NO2") == {"C": 6, "H": 5, "N": 1, "O": 2}
+    assert chem.parse_formula("CH3COOC2H5") == {"C": 4, "H": 8, "O": 2}
+    assert chem.parse_formula("H2SO4") == {"H": 2, "S": 1, "O": 4}
+    assert chem.parse_formula("NaCl") == {"Na": 1, "Cl": 1}
+    assert chem.parse_formula(" C3H7 ") == {"C": 3, "H": 7}
+    with pytest.raises(ValueError):
+        chem.parse_formula("")
+    with pytest.raises(ValueError):
+        chem.parse_formula("c6")
+    with pytest.raises(ValueError):
+        chem.parse_formula("C6!")
+    with pytest.raises(ValueError):
+        chem.parse_formula("C6 H5")
+
+    assert chem.parse_term("2NaCl") == (2, {"Na": 1, "Cl": 1})
+    assert chem.parse_term("CH3OH") == (1, {"C": 1, "H": 4, "O": 1})
+    assert chem.parse_term("3H2O") == (3, {"H": 2, "O": 1})
+    assert chem.parse_term("2H2O")[1] == {"H": 2, "O": 1}
+
+
+def test_default_equations_are_balanced_and_mirror_combos() -> None:
+    equations = DEFAULT_SETTINGS["equations"]
+    assert len(equations) == 12
+    ids = [eq["id"] for eq in equations]
+    assert len(set(ids)) == 12
+    for eq in equations:
+        assert eq["reactants"], eq["id"]
+        assert eq["products"], eq["id"]
+        assert eq["quality"] in ("basic", "advanced", "precise"), eq["id"]
+        assert chem.equation_balanced(eq["reactants"], eq["products"]), eq["id"]
+        assert isinstance(eq["text"], str) and eq["text"], eq["id"]
+
+    combo_ids = set(DEFAULT_SETTINGS["reactions"]["kinds"])
+    basic_ids = {eq["id"] for eq in equations if not eq.get("assembly")}
+    assembly_ids = {eq["id"] for eq in equations if eq.get("assembly")}
+    assert basic_ids == combo_ids
+    assert assembly_ids == {
+        "esterify",
+        "nacl2",
+        "saponify",
+        "hydrogenate",
+        "sulfuric",
+    }
+
+    assert chem.equation_balanced({"Na": 1, "Cl": 1}, ["NaCl"]) is True
+    assert chem.equation_balanced({"Na": 2, "Cl": 1}, ["NaCl"]) is False
+    assert chem.equation_balanced({"C2H3": 1, "MnO4": 1}, ["C2H3O2", "MnO2"]) is True
+    assert chem.equation_balanced({"CH3": 1, "OH": 1}, ["C2H5OH"]) is False

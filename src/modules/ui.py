@@ -103,6 +103,15 @@ def text_width(text: str, size: int, bold: bool = False) -> int:
     return total
 
 
+def fit_font_size(
+    text: str, max_width: int, size: int, min_size: int = 11, bold: bool = False
+) -> int:
+    """从 size 起逐级减小，返回首个宽度不超过 max_width 的字号（不小于 min_size）。"""
+    while size > min_size and text_width(text, size, bold) > max_width:
+        size -= 1
+    return size
+
+
 def draw_text(
     surface: pygame.Surface,
     text: str,

@@ -21,13 +21,15 @@ KEY_UP = (pygame.K_UP, pygame.K_w)
 KEY_DOWN = (pygame.K_DOWN, pygame.K_s)
 KEY_CONFIRM = (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE)
 
-PANEL_SIZE = (520, 404)
+PANEL_SIZE = (520, 356)
 PANEL_RADIUS = 28
 PANEL_GLOW_MARGIN = 22
-BUTTON_SIZE = (400, 52)
-BUTTON_GAP = 11
-BUTTON_Y_OFFSET = 74
+BUTTON_SIZE = (400, 42)
+BUTTON_GAP = 8
+BUTTON_Y_OFFSET = 72
 BUTTON_RADIUS = 16
+TOOLBAR_SIZE = (444, 44)
+TOOLBAR_GAP = 20
 HERO_N = 9
 HERO_SPACING = 34.0
 
@@ -48,12 +50,20 @@ class MenuScene(Scene):
         )
         self.pill_rect = pygame.Rect(0, 0, 400, 42)
         self.pill_rect.midtop = (self.width // 2, self.panel_rect.y + 20)
+        self.toolbar_rect = pygame.Rect(
+            (self.width - TOOLBAR_SIZE[0]) // 2,
+            self.panel_rect.bottom + TOOLBAR_GAP,
+            *TOOLBAR_SIZE,
+        )
+        self.volume_rect = pygame.Rect(0, 0, 70, 30)
+        self.toolbar_buttons: list[ui.Button] = []
         self._title_cache: dict[tuple[str, int], tuple[Any, ...]] = {}
         self._glass_cache: dict[str, Any] = {}
         self._button_cache: dict[tuple[bool, bool], tuple[Any, ...]] = {}
         self._footer: pygame.Surface | None = None
         self._bubbles = self._build_bubbles()
         self._build_buttons()
+        self._build_toolbar()
 
     def _build_buttons(self) -> None:
         width, height = BUTTON_SIZE
@@ -62,16 +72,58 @@ class MenuScene(Scene):
         specs = [
             ("menu.start", self._start, True),
             ("menu.mixing", self._mixing, False),
+            ("menu.lab", self._lab, False),
             ("menu.language", self._language, False),
-            ("menu.sound_on", self._sound, False),
             ("menu.quit", self._quit, False),
         ]
         self.buttons = []
         for index, (key, action, primary) in enumerate(specs):
             rect = pygame.Rect(x, y0 + index * (height + BUTTON_GAP), width, height)
             self.buttons.append(
-                ui.Button(rect, text_key=key, action=action, primary=primary, size=22)
+                ui.Button(rect, text_key=key, action=action, primary=primary, size=20)
             )
+
+    def _build_toolbar(self) -> None:
+        """菜单底部音频工具条：音效开关、音乐开关、音乐音量 − 百分比 ＋。"""
+        bar = self.toolbar_rect
+        bh = 30
+        y = bar.y + (bar.h - bh) // 2
+        x = bar.x + 15
+        btn_w, vol_w, pct_w, gap_vol = 100, 30, 70, 32
+        sound = ui.Button(
+            (x, y, btn_w, bh),
+            text_key="menu.sound_on",
+            action=self._sound,
+            size=15,
+            radius=15,
+        )
+        x += btn_w + 8
+        music = ui.Button(
+            (x, y, btn_w, bh),
+            text_key="menu.music_on",
+            action=self._music,
+            size=15,
+            radius=15,
+        )
+        x += btn_w + 12
+        minus = ui.Button(
+            (x, y, vol_w, bh),
+            text="−",
+            action=self._volume_down,
+            size=18,
+            radius=15,
+        )
+        x += vol_w + gap_vol
+        self.volume_rect = pygame.Rect(x, y, pct_w, bh)
+        x += pct_w + gap_vol
+        plus = ui.Button(
+            (x, y, vol_w, bh),
+            text="＋",
+            action=self._volume_up,
+            size=18,
+            radius=15,
+        )
+        self.toolbar_buttons = [sound, music, minus, plus]
 
     # ------------------------------------------------------------------ 行为
 
@@ -83,11 +135,24 @@ class MenuScene(Scene):
         self.app.audio.play("click")  # type: ignore[attr-defined]
         self.app.switch("mixing")  # type: ignore[attr-defined]
 
+    def _lab(self) -> None:
+        self.app.audio.play("click")  # type: ignore[attr-defined]
+        self.app.switch("lab")  # type: ignore[attr-defined]
+
     def _language(self) -> None:
         self.app.toggle_language()  # type: ignore[attr-defined]
 
     def _sound(self) -> None:
         self.app.toggle_mute()  # type: ignore[attr-defined]
+
+    def _music(self) -> None:
+        self.app.toggle_music()  # type: ignore[attr-defined]
+
+    def _volume_down(self) -> None:
+        self.app.change_music_volume(-0.1)  # type: ignore[attr-defined]
+
+    def _volume_up(self) -> None:
+        self.app.change_music_volume(0.1)  # type: ignore[attr-defined]
 
     def _quit(self) -> None:
         self.app.audio.play("click")  # type: ignore[attr-defined]
@@ -95,7 +160,7 @@ class MenuScene(Scene):
 
     def on_enter(self, **kwargs: object) -> None:
         self.selected = 0
-        for button in self.buttons:
+        for button in [*self.buttons, *self.toolbar_buttons]:
             button.hovered = False
 
     def update(self, dt: float) -> None:
@@ -105,6 +170,9 @@ class MenuScene(Scene):
 
     def handle_event(self, event: pygame.event.Event) -> None:
         for button in self.buttons:
+            if button.handle_event(event):
+                return
+        for button in self.toolbar_buttons:
             if button.handle_event(event):
                 return
         if event.type == pygame.KEYDOWN:
@@ -125,6 +193,16 @@ class MenuScene(Scene):
             return tr.t("menu.language")
         if button.text_key == "menu.sound_on":
             key = "menu.sound_off" if self.app.audio.muted else "menu.sound_on"  # type: ignore[attr-defined]
+            return tr.t(key)
+        return None
+
+    def _toolbar_label(self, button: ui.Button) -> str | None:
+        tr = self.app.tr  # type: ignore[attr-defined]
+        if button.text_key == "menu.sound_on":
+            key = "menu.sound_off" if self.app.audio.muted else "menu.sound_on"  # type: ignore[attr-defined]
+            return tr.t(key)
+        if button.text_key == "menu.music_on":
+            key = "menu.music_on" if self.app.audio.music_on else "menu.music_off"  # type: ignore[attr-defined]
             return tr.t(key)
         return None
 
@@ -744,6 +822,8 @@ class MenuScene(Scene):
             if label is None:
                 label = button.label(tr)
             self._draw_button(surface, index, button, label)
+        # 底部音频工具条
+        self._draw_toolbar(surface, tr)
         # 底部标语与操作提示
         surface.blit(self._footer_shade(), (0, self.height - 116))
         ui.draw_text(
@@ -761,4 +841,32 @@ class MenuScene(Scene):
             (176, 198, 224),
             (self.width // 2, 746),
             anchor="center",
+        )
+
+    def _draw_toolbar(self, surface: pygame.Surface, tr: Any) -> None:
+        ui.draw_panel(
+            surface,
+            self.toolbar_rect,
+            fill=(10, 18, 36),
+            border=(120, 164, 220),
+            radius=22,
+            alpha=205,
+            border_width=1,
+        )
+        for button in self.toolbar_buttons:
+            label = self._toolbar_label(button)
+            button.draw(surface, tr, label=label)
+        volume = float(self.app.audio.music_volume)  # type: ignore[attr-defined]
+        text = tr.t("menu.music_volume", percent=int(round(volume * 100)))
+        minus, plus = self.toolbar_buttons[2], self.toolbar_buttons[3]
+        avail = plus.rect.left - minus.rect.right - 16
+        ui.draw_text(
+            surface,
+            text,
+            ui.fit_font_size(text, avail, 15, bold=True),
+            (214, 228, 246),
+            self.volume_rect.center,
+            anchor="center",
+            bold=True,
+            shadow=False,
         )
