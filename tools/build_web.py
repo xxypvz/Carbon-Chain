@@ -14,6 +14,7 @@ cc_net.js、cc_input.js、cdn/、.nojekyll），可直接交给 GitHub Pages 或
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -61,6 +62,19 @@ VIEWPORT_META = (
     '<meta name="viewport" content="width=device-width, initial-scale=1.0, '
     'maximum-scale=1.0, user-scalable=no, viewport-fit=cover">'
 )
+
+
+def web_version() -> str:
+    """带缓存戳的静态资源版本号：改脚本后手机不会继续用旧缓存。"""
+    digest = hashlib.sha1()
+    for name in ("cc_net.js", "cc_input.js", "sw.js"):
+        path = WEB_DIR / name
+        try:
+            digest.update(path.read_bytes())
+        except OSError:
+            continue
+    return digest.hexdigest()[:8]
+
 
 WEB_STYLE = """<style id="cc-web-style">
 html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
@@ -168,9 +182,55 @@ BODY_SCRIPT = """<script id="cc-web-boot">
     var tap = document.getElementById("cc-tap");
     if (tap) { tap.style.display = "block"; }
   }
+  // 把一次点击真正送到游戏画布上：启动页让开、画布拿到焦点并收到 pointer/mouse 事件，
+  // 这样"点击屏幕开始游戏"之后不会再出现点了没反应、必须手动刷新的情况。
+  function gameCanvas() {
+    var c = document.getElementById("canvas3d");
+    if (c && c.getBoundingClientRect().width > 0) { return c; }
+    c = document.getElementById("canvas");
+    if (c) { return c; }
+    return document.querySelector("canvas");
+  }
+  function pokeCanvas() {
+    var canvas = gameCanvas();
+    if (!canvas) { return false; }
+    try { if (canvas.focus) { canvas.focus(); } } catch (e) {}
+    var r = canvas.getBoundingClientRect();
+    var x = r.left + Math.max(1, r.width / 2);
+    var y = r.top + Math.max(1, r.height / 2);
+    var base = { bubbles: true, cancelable: true, view: window };
+    base.clientX = x;
+    base.clientY = y;
+    try {
+      canvas.dispatchEvent(new PointerEvent("pointerdown", {
+        bubbles: true, cancelable: true, clientX: x, clientY: y,
+        pointerId: 1, pointerType: "touch", isPrimary: true
+      }));
+    } catch (e) {}
+    try { canvas.dispatchEvent(new MouseEvent("mousedown", base)); } catch (e) {}
+    try { canvas.dispatchEvent(new MouseEvent("mouseup", base)); } catch (e) {}
+    try { canvas.dispatchEvent(new MouseEvent("click", base)); } catch (e) {}
+    return true;
+  }
+  function startGame() {
+    var tap = document.getElementById("cc-tap");
+    if (tap) { tap.style.display = "none"; }
+    // 画布可能还在等一次点击：连着补发几次，直到 pygbag 真的开始跑
+    var tries = 0;
+    var timer = setInterval(function () {
+      tries += 1;
+      if (started || tries > 12) { clearInterval(timer); return; }
+      pokeCanvas();
+    }, 250);
+    pokeCanvas();
+  }
   window.addEventListener("pointerdown", function () {
     var tap = document.getElementById("cc-tap");
     if (tap) { tap.style.display = "none"; }
+    if (!started) { startGame(); }
+  }, true);
+  document.addEventListener("keydown", function () {
+    if (!started) { startGame(); }
   }, true);
   function mapText(raw) {
     var t = (raw || "").trim();
@@ -567,8 +627,15 @@ def postprocess_index(html: str, relay_url: str = "", self_host: bool = False) -
             "document.baseURI).href;</script>"
         )
     head_parts += [
-        '<script src="cc_net.js"></script>',
-        '<script src="cc_input.js"></script>',
+        f'<script src="cc_net.js?v={web_version()}"></script>',
+        f'<script src="cc_input.js?v={web_version()}"></script>',
+        "<script>"
+        'if ("serviceWorker" in navigator) {'
+        'window.addEventListener("load", function () {'
+        'navigator.serviceWorker.register("sw.js").catch(function () {});'
+        "});"
+        "}"
+        "</script>",
     ]
     head_block = "\n".join(head_parts)
     if "</head>" not in out or "<body>" not in out:
@@ -610,7 +677,7 @@ def build_web(
     relay = normalize_relay_url(relay_url)
     if not (ROOT / "main.py").is_file():
         raise FileNotFoundError("缺少根目录 main.py（pygbag 入口）")
-    for js_name in ("cc_net.js", "cc_input.js"):
+    for js_name in ("cc_net.js", "cc_input.js", "sw.js"):
         if not (WEB_DIR / js_name).is_file():
             raise FileNotFoundError(f"缺少网页桥接脚本：web/{js_name}")
     chars = collect_chars([ROOT / "main.py", ROOT / "src"])
@@ -641,6 +708,7 @@ def build_web(
             shutil.copy2(item, OUT_DIR / item.name)
     shutil.copy2(WEB_DIR / "cc_net.js", OUT_DIR / "cc_net.js")
     shutil.copy2(WEB_DIR / "cc_input.js", OUT_DIR / "cc_input.js")
+    shutil.copy2(WEB_DIR / "sw.js", OUT_DIR / "sw.js")
     if mirror_files:
         copy_cdn(cache_dir, OUT_DIR, mirror_files)
     (OUT_DIR / ".nojekyll").write_text("", encoding="utf-8")

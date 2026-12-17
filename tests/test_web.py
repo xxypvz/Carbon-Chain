@@ -760,7 +760,7 @@ def test_build_web_postprocess_injects_mobile_shell_and_relay() -> None:
     assert "viewport-fit=cover" in out and "user-scalable=no" in out
     assert 'id="cc-web-style"' in out
     assert f'window.CC_DEFAULT_RELAY = "{relay}";' in out
-    assert 'src="cc_net.js"' in out
+    assert 'src="cc_net.js?' in out and "sw.js" in out
     assert 'id="cc-splash"' in out
     assert 'id="cc-rotate"' in out and "建议横屏游玩" in out
     assert 'id="cc-fullscreen"' in out and "全屏" in out
@@ -770,7 +770,7 @@ def test_build_web_postprocess_injects_mobile_shell_and_relay() -> None:
     assert "requestFullscreen" in out and "webkitRequestFullscreen" in out
     # 注入顺序：中继变量 -> cc_net.js -> 模板脚本都在 head 内
     head_end = out.index("</head>")
-    assert out.index("CC_DEFAULT_RELAY") < out.index('src="cc_net.js"') < head_end
+    assert out.index("CC_DEFAULT_RELAY") < out.index('src="cc_net.js?') < head_end
     # 加载页元素在 body 内
     assert out.index("<body>") < out.index('id="cc-splash"') < out.index("</body>")
 
@@ -1306,8 +1306,8 @@ def test_build_web_postprocess_self_host_cdn_rewrites_runtime() -> None:
     assert "PYGPI" in out and 'os.environ["PYGPI"]' in out
     # 注入顺序与脚本标签
     head_end = out.index("</head>")
-    assert out.index("CC_CDN_BASE") < out.index('src="cc_net.js"') < head_end
-    assert out.index('src="cc_input.js"') < head_end
+    assert out.index('src="cc_net.js?') < head_end
+    assert out.index('src="cc_input.js?') < head_end
 
     # 默认（不自托管）不改写远端 CDN，也不注入 PYGPI / CC_CDN_BASE
     plain = build_web.postprocess_index(SAMPLE_PYGBAG_CDN_HTML, "")

@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: carbon-chain-relay
+    runtime: python
+    plan: free
+    buildCommand: "python -V"
+    startCommand: "python server/relay.py"
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.6"
