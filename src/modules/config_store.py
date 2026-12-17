@@ -1,8 +1,15 @@
 """JSON 配置、用户偏好与最高分存档的读写。
 
 所有可调参数、用户偏好（语言、静音、皮肤、背景配方）与最高分都以 JSON
-保存在项目根目录的 data/ 下。默认值内置于本模块，文件缺失或损坏时自动
-回退默认值并重建。
+保存在当前玩家的用户数据目录：
+- Windows：%APPDATA%\\CarbonChain\\
+- macOS：~/Library/Application Support/CarbonChain/
+- Linux：$XDG_DATA_HOME/carbon-chain/（默认 ~/.local/share/carbon-chain/）
+- 环境变量 CARBON_CHAIN_DATA_DIR 可覆盖以上位置。
+
+旧版本把存档放在项目根目录 data/ 下（已加入 .gitignore）；首次启动且未设置
+环境变量时，会把旧档复制到用户目录并保留原文件。默认值内置于本模块，文件
+缺失或损坏时自动回退默认值并重建。
 """
 
 from __future__ import annotations
@@ -10,12 +17,114 @@ from __future__ import annotations
 import copy
 import json
 import math
+import os
 import shutil
+import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_DATA_DIR = PROJECT_ROOT / "data"
+LEGACY_DATA_DIR = PROJECT_ROOT / "data"
+DATA_ENV_VAR = "CARBON_CHAIN_DATA_DIR"
+LEGACY_FILES: tuple[str, ...] = (
+    "settings.json",
+    "profile.json",
+    "highscore.json",
+    "achievements.json",
+)
+
+
+def is_web_runtime(platform: str | None = None) -> bool:
+    """网页版（pygbag / Emscripten）里没有可持久化的用户目录。"""
+    system = sys.platform if platform is None else platform
+    return system == "emscripten" or system == "pyodide"
+
+
+def user_data_dir(
+    env: dict[str, str] | None = None,
+    platform: str | None = None,
+    home: Path | str | None = None,
+) -> Path:
+    """按平台规则解析当前玩家的数据目录；CARBON_CHAIN_DATA_DIR 优先。"""
+    environ = os.environ if env is None else env
+    override = str(environ.get(DATA_ENV_VAR, "") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    if is_web_runtime(platform):
+        return Path(tempfile.gettempdir()) / "carbon-chain"
+    home_dir = Path(home) if home is not None else Path.home()
+    system = sys.platform if platform is None else platform
+    if system.startswith("win"):
+        appdata = str(environ.get("APPDATA", "") or "").strip()
+        base = Path(appdata) if appdata else home_dir / "AppData" / "Roaming"
+        return base / "CarbonChain"
+    if system == "darwin":
+        return home_dir / "Library" / "Application Support" / "CarbonChain"
+    xdg = str(environ.get("XDG_DATA_HOME", "") or "").strip()
+    base = Path(xdg) if xdg else home_dir / ".local" / "share"
+    return base / "carbon-chain"
+
+
+DEFAULT_DATA_DIR = user_data_dir()
+
+
+def migrate_legacy_data(
+    target_dir: Path | str,
+    legacy_dir: Path | str = LEGACY_DATA_DIR,
+    names: tuple[str, ...] = LEGACY_FILES,
+) -> list[str]:
+    """把仓库 data/ 旧档复制到用户目录（只复制目标缺失的文件），返回复制的文件名。"""
+    target = Path(target_dir)
+    legacy = Path(legacy_dir)
+    copied: list[str] = []
+    try:
+        if target.resolve() == legacy.resolve():
+            return copied
+    except OSError:
+        pass
+    if not legacy.is_dir():
+        return copied
+    target.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        source = legacy / name
+        dest = target / name
+        if source.is_file() and not dest.exists():
+            shutil.copy2(source, dest)
+            copied.append(name)
+    return copied
+
+
+def prepare_user_data_dir(
+    env: dict[str, str] | None = None,
+    platform: str | None = None,
+    home: Path | str | None = None,
+    legacy_dir: Path | str = LEGACY_DATA_DIR,
+) -> Path:
+    """首次启动准备用户数据目录：创建目录；未用环境变量覆盖时把仓库旧档复制过来。
+
+    网页版（Emscripten）与只读文件系统下改用临时目录并跳过旧档迁移。
+    """
+    environ = os.environ if env is None else env
+    system = sys.platform if platform is None else platform
+    target = user_data_dir(environ, platform, home)
+    web = is_web_runtime(system)
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        target = Path(tempfile.gettempdir()) / "carbon-chain"
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+    override = str(environ.get(DATA_ENV_VAR, "") or "").strip()
+    if not override and not web:
+        try:
+            migrate_legacy_data(target, legacy_dir)
+        except OSError:
+            pass
+    return target
+
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "display": {
@@ -23,8 +132,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "height": 800,
         "fps": 60,
         "cell": 32,
-        "cols": 36,
-        "rows": 22,
+        # 第六轮：世界 72×46 格，可视窗口 36×22 格（跟随镜头只平移可视区）
+        "cols": 72,
+        "rows": 46,
+        "view_cols": 36,
+        "view_rows": 22,
         "hud_height": 64,
         "field_x": 64,
         "field_y": 80,
@@ -40,16 +152,16 @@ DEFAULT_SETTINGS: dict[str, Any] = {
                 "max_speed": 12.0,
             },
             "opponent": {
-                "count": 2,
-                "move_interval": 0.26,
-                "ai_level": 0,
+                "count": 5,
+                "move_interval": 0.22,
+                "ai_level": 1,
                 "turn_inertia": 2,
             },
             "hazards": {
-                "max_active": 1,
-                "initial": 0,
-                "spawn_delay": 5.0,
-                "spawn_interval": 10.0,
+                "max_active": 3,
+                "initial": 2,
+                "spawn_delay": 3.0,
+                "spawn_interval": 5.0,
                 "weights": {
                     "alkali": 10,
                     "mg": 8,
@@ -66,9 +178,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
                 },
             },
             "fh": {
-                "max_pairs": 1,
-                "initial_pairs": 0,
-                "respawn_delay": 6.0,
+                "max_pairs": 2,
+                "initial_pairs": 1,
+                "respawn_delay": 4.0,
                 "spawn_weights": {
                     "hf": 10,
                     "hcl": 12,
@@ -87,16 +199,16 @@ DEFAULT_SETTINGS: dict[str, Any] = {
                 "max_speed": 14.0,
             },
             "opponent": {
-                "count": 3,
-                "move_interval": 0.19,
-                "ai_level": 1,
+                "count": 7,
+                "move_interval": 0.15,
+                "ai_level": 2,
                 "turn_inertia": 2,
             },
             "hazards": {
-                "max_active": 2,
-                "initial": 1,
-                "spawn_delay": 4.0,
-                "spawn_interval": 7.0,
+                "max_active": 4,
+                "initial": 3,
+                "spawn_delay": 2.5,
+                "spawn_interval": 4.0,
                 "weights": {
                     "alkali": 10,
                     "mg": 8,
@@ -113,9 +225,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
                 },
             },
             "fh": {
-                "max_pairs": 2,
-                "initial_pairs": 1,
-                "respawn_delay": 4.0,
+                "max_pairs": 3,
+                "initial_pairs": 2,
+                "respawn_delay": 3.0,
                 "spawn_weights": {
                     "hf": 10,
                     "hcl": 12,
@@ -134,16 +246,16 @@ DEFAULT_SETTINGS: dict[str, Any] = {
                 "max_speed": 15.0,
             },
             "opponent": {
-                "count": 4,
-                "move_interval": 0.14,
-                "ai_level": 2,
+                "count": 10,
+                "move_interval": 0.11,
+                "ai_level": 3,
                 "turn_inertia": 2,
             },
             "hazards": {
-                "max_active": 3,
-                "initial": 2,
+                "max_active": 5,
+                "initial": 4,
                 "spawn_delay": 2.0,
-                "spawn_interval": 5.0,
+                "spawn_interval": 3.0,
                 "weights": {
                     "alkali": 12,
                     "mg": 8,
@@ -160,9 +272,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
                 },
             },
             "fh": {
-                "max_pairs": 2,
-                "initial_pairs": 2,
-                "respawn_delay": 3.0,
+                "max_pairs": 4,
+                "initial_pairs": 3,
+                "respawn_delay": 2.0,
                 "spawn_weights": {
                     "hf": 14,
                     "hcl": 16,
@@ -257,12 +369,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         },
     },
     "opponent": {
-        "count": 3,
+        "count": 4,
         "length": 7,
         "length_jitter": 1,
         "max_length": 14,
-        "move_interval": 0.19,
-        "ai_level": 0,
+        "move_interval": 0.15,
+        "ai_level": 2,
         "turn_inertia": 2,
         "grow_interval": 7.0,
         "respawn_delay": 4.0,
@@ -286,10 +398,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         },
     },
     "hazards": {
-        "max_active": 2,
-        "initial": 1,
-        "spawn_delay": 4.0,
-        "spawn_interval": 7.0,
+        "max_active": 4,
+        "initial": 2,
+        "spawn_delay": 2.5,
+        "spawn_interval": 4.0,
         "weights": {
             "alkali": 10,
             "mg": 8,
@@ -1062,8 +1174,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # 第五批：三态介质（固相 → 液相 → 气相，单向按时间推进）
     "medium": {
         "enabled": True,
-        "solid_duration": 35.0,
-        "liquid_duration": 40.0,
+        "solid_duration": 50.0,
+        "liquid_duration": 60.0,
+        # 相变时间倍率：温度超过舒适上限 / 压力超过减速阈值后线性加速
+        "time_scale_max_extra": 1.5,
+        "time_scale_cap": 2.5,
         "solid_speed_player": 0.9,
         "solid_speed_opponent": 0.75,
         "liquid_speed_player": 1.0,
@@ -1077,6 +1192,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "particle_score": 1,
         "fog_radius": 7.0,
         "fog_fade": 1.5,
+        "fog_vignette": 64,
+        # 相变进程：时间基线 1 秒 ≈ 1 单位（受温度/压力加速），事件额外加速
+        # 上限 = solid + liquid = 110
+        "progress_grow_every": 4,
+        "progress_grow_bonus": 1.5,
+        "progress_cut_bonus": 2.0,
+        "progress_kill_bonus": 4.0,
+        "progress_reaction_bonus": 2.0,
         "micro_fuse_liquid": 6.0,
         "micro_fuse_gas": 3.0,
         "micro_blast_radius": 1.6,
@@ -1096,6 +1219,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "gate_penalty_hazards": 1,
         "gate_penalty_opponents": 1,
     },
+    # 我方蛇速度随对局时间缓慢提升（幅度很小，只作用于真人玩家）
+    "speed_ramp": {
+        "enabled": True,
+        "window_seconds": 60.0,
+        "per_minute": 0.02,
+        "cap": 0.10,
+    },
     # 第五批：升级三选一
     "upgrades": {
         "grow_segments": 2,
@@ -1104,7 +1234,47 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "slow_interval_bonus": 0.15,
         "slow_max_stacks": 2,
     },
+    # 第五轮：复活答题与延迟伤害拆弹答题
+    "quiz": {
+        "revive_enabled": True,
+        "revive_total": 3,
+        "revive_needed": 2,
+        "revive_time_seconds": 12.0,
+        "revive_max_per_run": 1,
+        "revive_grace_seconds": 3.0,
+        "revive_min_length": 6,
+        "fuse_quiz_enabled": True,
+        "fuse_time_seconds": 10.0,
+        "fuse_reward_score": 2,
+    },
+    # 第五轮：元素晶片、化学史事件与危险科普
+    "collection": {
+        "element_crystals": True,
+        "element_spawn_interval": 10.0,
+        "element_first_delay": 6.0,
+        "element_max_active": 2,
+        "element_score": 1,
+        "history_enabled": True,
+        "history_pause_seconds": 6.0,
+        "hazard_tips": True,
+    },
+    # 第六轮：特殊物质微粒桥段（纯表现 + 科普提示，不改变主流程）
+    "episodes": {
+        "enabled": True,
+        "first_delay": 8.0,
+        "interval": 18.0,
+        "duration": 6.0,
+        "tip_seconds": 6.0,
+    },
     "audio": {"volume": 0.6, "music_volume": 0.35},
+    # 第六轮：联机对战（中继服务器地址与主机快照频率）
+    "online": {
+        "server_url": "ws://127.0.0.1:8765",
+        "snapshot_hz": 15,
+        # 联机里的智能敌人蛇数量（房主端模拟并同步给加入者）
+        "opponent_count": 2,
+        "opponent_max": 4,
+    },
 }
 
 DEFAULT_RECIPE: dict[str, int] = {
@@ -1130,15 +1300,15 @@ DIFFICULTY_CHOICES: tuple[str, ...] = ("easy", "normal", "hard", "custom")
 # 自定义难度：可调旋钮的默认值与取值范围 (最小值, 最大值, 步进)
 CUSTOM_DEFAULTS: dict[str, Any] = {
     "player_speed": 6.0,
-    "opponent_interval": 0.19,
-    "opponent_count": 3,
+    "opponent_interval": 0.15,
+    "opponent_count": 7,
     "opponent_inertia": 2,
-    "opponent_ai": 1,
+    "opponent_ai": 2,
     "blast_scale": 1.0,
-    "hazard_max": 2,
-    "hazard_initial": 1,
-    "pair_max": 2,
-    "pair_initial": 1,
+    "hazard_max": 4,
+    "hazard_initial": 3,
+    "pair_max": 3,
+    "pair_initial": 2,
     "food_target": 8,
     "strong_target": 4,
 }
@@ -1146,14 +1316,14 @@ CUSTOM_DEFAULTS: dict[str, Any] = {
 CUSTOM_RANGES: dict[str, tuple[float, float, float]] = {
     "player_speed": (3.0, 12.0, 0.5),
     "opponent_interval": (0.10, 0.40, 0.02),
-    "opponent_count": (1, 6, 1),
+    "opponent_count": (1, 12, 1),
     "opponent_inertia": (0, 4, 1),
-    "opponent_ai": (0, 2, 1),
+    "opponent_ai": (0, 3, 1),
     "blast_scale": (0.5, 2.0, 0.1),
-    "hazard_max": (0, 6, 1),
-    "hazard_initial": (0, 6, 1),
-    "pair_max": (0, 4, 1),
-    "pair_initial": (0, 4, 1),
+    "hazard_max": (0, 8, 1),
+    "hazard_initial": (0, 8, 1),
+    "pair_max": (0, 6, 1),
+    "pair_initial": (0, 6, 1),
     "food_target": (2, 14, 1),
     "strong_target": (0, 8, 1),
 }
@@ -1168,6 +1338,7 @@ DEFAULT_PROFILE: dict[str, Any] = {
     "control_mode": "arrows",
     "initial_length": 4,
     "injected_group": "none",
+    "environment": "classic",
     "custom": dict(CUSTOM_DEFAULTS),
     "background": {
         "recipe": dict(DEFAULT_RECIPE),
@@ -1269,6 +1440,14 @@ def _write_json(path: Path, data: dict[str, Any]) -> None:
         handle.write("\n")
 
 
+def _safe_write_json(path: Path, data: dict[str, Any]) -> None:
+    """写入 JSON；在只读/受限文件系统（如网页版）下静默跳过。"""
+    try:
+        _write_json(path, data)
+    except OSError:
+        pass
+
+
 def settings_path(data_dir: Path = DEFAULT_DATA_DIR) -> Path:
     return Path(data_dir) / "settings.json"
 
@@ -1281,18 +1460,43 @@ def highscore_path(data_dir: Path = DEFAULT_DATA_DIR) -> Path:
     return Path(data_dir) / "highscore.json"
 
 
+# 第六轮开发过程中的过渡默认（世界 54×34 + 可视 36×22）：存档若正好停在这组
+# 未被玩家改动过的值，直接升级到当前默认，避免试玩档看不到更大的地图。
+INTERIM_WORLD_DEFAULT = {"cols": 54, "rows": 34, "view_cols": 36, "view_rows": 22}
+
+
 def load_settings(data_dir: Path = DEFAULT_DATA_DIR) -> dict[str, Any]:
-    """加载 settings.json 并与默认值合并；文件缺失时生成默认文件。"""
+    """加载 settings.json 并与默认值合并；文件缺失时生成默认文件。
+
+    旧版 display 没有 view_cols（地图仍是 36×22），检测到后把棋盘尺寸
+    迁移为新的世界 + 可视窗口；停留在过渡默认 54×34 的存档升级到当前世界尺寸。
+    """
     path = settings_path(data_dir)
     stored = _read_json(path)
     merged = deep_merge(DEFAULT_SETTINGS, stored or {})
+    stored_display = stored.get("display") if isinstance(stored, dict) else None
+    if isinstance(stored_display, dict):
+        if "view_cols" not in stored_display:
+            for key in ("cols", "rows", "view_cols", "view_rows"):
+                merged["display"][key] = DEFAULT_SETTINGS["display"][key]
+        elif all(
+            int(stored_display.get(key, -1)) == value
+            for key, value in INTERIM_WORLD_DEFAULT.items()
+        ):
+            merged["display"].update(
+                {
+                    key: DEFAULT_SETTINGS["display"][key]
+                    for key in INTERIM_WORLD_DEFAULT
+                    if key in DEFAULT_SETTINGS["display"]
+                }
+            )
     if stored is None or stored != merged:
-        _write_json(path, merged)
+        _safe_write_json(path, merged)
     return merged
 
 
 def save_settings(settings: dict[str, Any], data_dir: Path = DEFAULT_DATA_DIR) -> None:
-    _write_json(settings_path(data_dir), settings)
+    _safe_write_json(settings_path(data_dir), settings)
 
 
 def load_profile(data_dir: Path = DEFAULT_DATA_DIR) -> dict[str, Any]:
@@ -1337,14 +1541,18 @@ def load_profile(data_dir: Path = DEFAULT_DATA_DIR) -> dict[str, Any]:
         merged["difficulty"] = "normal"
     if merged.get("control_mode") not in CONTROL_MODES:
         merged["control_mode"] = "arrows"
+    from . import environments
+
+    if not environments.is_valid_environment(merged.get("environment")):
+        merged["environment"] = environments.DEFAULT_ENVIRONMENT_ID
     merged["custom"] = sanitize_custom(merged.get("custom"))
     if stored is None or stored != merged:
-        _write_json(path, merged)
+        _safe_write_json(path, merged)
     return merged
 
 
 def save_profile(profile: dict[str, Any], data_dir: Path = DEFAULT_DATA_DIR) -> None:
-    _write_json(profile_path(data_dir), profile)
+    _safe_write_json(profile_path(data_dir), profile)
 
 
 def load_highscores(data_dir: Path = DEFAULT_DATA_DIR) -> dict[str, int]:
@@ -1369,7 +1577,7 @@ def save_highscore(
     scores = load_highscores(data_dir)
     key = mode if mode in MODES else "goal"
     scores[key] = max(scores[key], int(score))
-    _write_json(highscore_path(data_dir), scores)
+    _safe_write_json(highscore_path(data_dir), scores)
     return scores
 
 
@@ -1385,11 +1593,11 @@ def load_achievements(data_dir: Path = DEFAULT_DATA_DIR) -> dict[str, Any]:
 
     cleaned = achievements.sanitize_state(stored)
     if stored is None or stored != cleaned:
-        _write_json(path, cleaned)
+        _safe_write_json(path, cleaned)
     return cleaned
 
 
 def save_achievements(state: dict[str, Any], data_dir: Path = DEFAULT_DATA_DIR) -> None:
     from . import achievements
 
-    _write_json(achievements_path(data_dir), achievements.sanitize_state(state))
+    _safe_write_json(achievements_path(data_dir), achievements.sanitize_state(state))

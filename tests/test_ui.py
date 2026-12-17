@@ -232,3 +232,82 @@ def test_group_branches_cover_all_side_groups() -> None:
     # 零向量外伸方向走兜底分支也不报错
     sprites.draw_group_branch(surface, (200, 280), (0.0, 0.0), 8.0, "OH", (200, 80, 70))
     sprites.clear_caches()
+
+
+def test_draw_text_cache_reuses_layers_and_clear_restores_output() -> None:
+    ui.clear_font_cache()
+    surface = pygame.Surface((320, 120))
+    surface.fill((0, 0, 0))
+    key = ("缓存测试 H₂O", 22, (220, 230, 240), False, True, True)
+    ui.draw_text(
+        surface, "缓存测试 H₂O", 22, (220, 230, 240), (160, 30), anchor="center"
+    )
+    assert key in ui._text_cache
+    image, shadow = ui._text_cache[key]
+    assert shadow is not None
+    cached_bytes = pygame.image.tobytes(surface, "RGB")
+    keys_after_first = set(ui._text_cache)
+    surface.fill((0, 0, 0))
+    ui.draw_text(
+        surface, "缓存测试 H₂O", 22, (220, 230, 240), (160, 30), anchor="center"
+    )
+    assert set(ui._text_cache) == keys_after_first
+    assert ui._text_cache[key][0] is image
+    assert pygame.image.tobytes(surface, "RGB") == cached_bytes
+    # 无阴影文字走普通字体渲染分支并单独缓存
+    rect = ui.draw_text(
+        surface, "CO₂", 22, (200, 220, 240), (10, 90), anchor="bottomleft", shadow=False
+    )
+    assert rect.bottomleft == (10, 90)
+    assert ("CO₂", 22, (200, 220, 240), False, False, True) in ui._text_cache
+    assert ui._text_cache[("CO₂", 22, (200, 220, 240), False, False, True)][1] is None
+    # 清空字体缓存会同时清掉文字图层缓存，重绘后像素完全一致
+    ui.clear_font_cache()
+    assert ui._text_cache == {} and ui._width_cache == {} and ui._panel_cache == {}
+    surface.fill((0, 0, 0))
+    ui.draw_text(
+        surface, "缓存测试 H₂O", 22, (220, 230, 240), (160, 30), anchor="center"
+    )
+    assert pygame.image.tobytes(surface, "RGB") == cached_bytes
+
+
+def test_draw_panel_cache_and_text_width_cache() -> None:
+    ui.clear_font_cache()
+    surface = pygame.Surface((260, 120))
+    rect = pygame.Rect(20, 10, 160, 44)
+    panel_key = (160, 44, (12, 20, 34), (90, 140, 200), 12, 215, 2)
+    surface.fill((0, 0, 0))
+    ui.draw_panel(surface, rect, fill=(12, 20, 34), border=(90, 140, 200), radius=12)
+    panel = ui._panel_cache[panel_key]
+    panel_bytes = pygame.image.tobytes(surface, "RGB")
+    surface.fill((0, 0, 0))
+    ui.draw_panel(
+        surface,
+        pygame.Rect(20, 10, 160, 44),
+        fill=(12, 20, 34),
+        border=(90, 140, 200),
+        radius=12,
+    )
+    assert ui._panel_cache[panel_key] is panel
+    assert pygame.image.tobytes(surface, "RGB") == panel_bytes
+    ui.clear_font_cache()
+    surface.fill((0, 0, 0))
+    ui.draw_panel(surface, rect, fill=(12, 20, 34), border=(90, 140, 200), radius=12)
+    assert ui._panel_cache[panel_key] is not panel
+    assert pygame.image.tobytes(surface, "RGB") == panel_bytes
+
+    ui.clear_font_cache()
+    assert ui.text_width("宽度缓存", 20) == ui.text_width("宽度缓存", 20)
+    assert ("宽度缓存", 20, False) in ui._width_cache
+    assert ui.text_width("H₂O", 24) == ui.text_width("H₂O", 24)
+    assert all(key[0] != "H₂O" for key in ui._width_cache)
+    ui.clear_font_cache()
+    assert ui._width_cache == {}
+
+
+def test_store_cached_evicts_oldest_entries_when_full() -> None:
+    cache: dict[str, int] = {}
+    for index in range(20):
+        ui._store_cached(cache, f"k{index}", index, 8)
+    assert len(cache) == 8
+    assert "k0" not in cache and cache["k19"] == 19

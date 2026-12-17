@@ -11,12 +11,13 @@ from src.modules.i18n import TEXTS, Translator
 
 def test_build_bank_composition_and_answers() -> None:
     bank = quiz.build_bank(DEFAULT_SETTINGS, random.Random(7))
-    assert len(bank) == 26
-    assert len({q.id for q in bank}) == 26
+    assert len(bank) == 80
+    assert len({q.id for q in bank}) == 80
     equation_qs = [q for q in bank if q.is_equation]
     curated = [q for q in bank if not q.is_equation]
     assert len(equation_qs) == 12
-    assert [q.id for q in curated] == [f"p{i}" for i in range(1, 15)]
+    assert len(curated) == 68
+    assert [q.id for q in curated] == [f"p{i}" for i in range(1, 69)]
     for question in bank:
         assert len(question.options) == 3
         assert len(set(question.options)) == 3
@@ -46,7 +47,9 @@ def test_curated_answers_match_translations() -> None:
             key = f"quiz.{pid}{suffix}"
             assert key in TEXTS, key
             assert TEXTS[key]["zh"] and TEXTS[key]["en"]
-            assert TEXTS[key]["zh"] != TEXTS[key]["en"]
+            # 题干必须中英不同；化学式类选项（如 NaHCO₃）中英相同属正常
+            if suffix == ".q":
+                assert TEXTS[key]["zh"] != TEXTS[key]["en"], key
 
 
 def test_question_view_translates_zh_and_en() -> None:
@@ -87,4 +90,44 @@ def test_build_bank_skips_malformed_equations() -> None:
     }
     bank = quiz.build_bank(cfg, random.Random(5))
     assert all(not q.is_equation for q in bank)
-    assert len(bank) == 14
+    assert len(bank) == 68
+
+
+def test_topic_priority_sets_and_pick_helpers() -> None:
+    bank = quiz.build_bank(DEFAULT_SETTINGS, random.Random(9))
+    by_id = {q.id: q for q in bank}
+    assert quiz.FUSE_TOPIC_IDS == ("p63", "p64", "p65", "p66", "p67", "p68")
+    for kind in ("peroxide", "azide"):
+        order = quiz.FUSE_TOPIC_BY_KIND[kind]
+        assert set(order) == set(quiz.FUSE_TOPIC_IDS)
+        # 每类危险品的第一顺位题各不相同，优先贴近该危险品
+        assert order[0] in quiz.FUSE_TOPIC_IDS
+    assert quiz.FUSE_TOPIC_BY_KIND["peroxide"][0] == "p63"
+    assert quiz.FUSE_TOPIC_BY_KIND["azide"][0] == "p64"
+    for qid in quiz.FUSE_TOPIC_IDS:
+        assert by_id[qid].is_equation is False
+        assert by_id[qid].text == f"quiz.{qid}"
+
+    rng = random.Random(21)
+    used: set[str] = set()
+    picked = quiz.pick_many(bank, used, rng, 3)
+    assert len(picked) == 3 and len({q.id for q in picked}) == 3
+    assert all(q.id in used for q in picked)
+    # 余量不足 3 题时清空已用记录再抽，仍保证本次不重复
+    used = {q.id for q in bank[:-1]}
+    picked = quiz.pick_many(bank, used, rng, 3)
+    assert len(picked) == 3 and len({q.id for q in picked}) == 3
+    assert quiz.pick_many(bank, set(), rng, 0) == []
+    assert quiz.pick_many([], set(), rng, 3) == []
+
+    used = set()
+    first = quiz.pick_from_topics(bank, quiz.FUSE_TOPIC_BY_KIND["peroxide"], used, rng)
+    assert first is not None and first.id == "p63"
+    second = quiz.pick_from_topics(bank, quiz.FUSE_TOPIC_BY_KIND["peroxide"], used, rng)
+    assert second is not None and second.id == "p66"
+    assert quiz.pick_from_topics(bank, ["missing", "p2"], used, rng).id == "p2"
+    used.update(quiz.FUSE_TOPIC_IDS)
+    assert (
+        quiz.pick_from_topics(bank, quiz.FUSE_TOPIC_BY_KIND["peroxide"], used, rng)
+        is None
+    )

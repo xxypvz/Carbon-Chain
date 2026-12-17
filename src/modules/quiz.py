@@ -1,9 +1,11 @@
-"""固相三扉门答题题库（纯逻辑，不依赖 pygame）。
+"""化学知识题库（纯逻辑，不依赖 pygame）。
 
-题库共 26 题：
+题库共 80 题：
 - 12 道方程式产物题：由 settings 的 equations 表自动生成（`{lhs} → ?`），
   正确项为该方程式的产物，干扰项为其它方程式的产物，选项顺序随机；
-- 14 道化学性质判断题：题干与选项文案在 i18n（quiz.p1..p14），正确项在本模块。
+- 68 道化学判断题：涵盖方程式应用、实验安全、生活化学、化学史与化学家、
+  元素周期表与元素性质、危险品处置，题干与选项文案在 i18n
+  （quiz.p1..p68），正确项在本模块。
 """
 
 from __future__ import annotations
@@ -28,9 +30,73 @@ CURATED_ANSWERS: tuple[tuple[str, int], ...] = (
     ("p12", 1),
     ("p13", 0),
     ("p14", 2),
+    ("p15", 0),
+    ("p16", 1),
+    ("p17", 1),
+    ("p18", 0),
+    ("p19", 1),
+    ("p20", 1),
+    ("p21", 0),
+    ("p22", 1),
+    ("p23", 0),
+    ("p24", 1),
+    ("p25", 0),
+    ("p26", 1),
+    ("p27", 0),
+    ("p28", 1),
+    ("p29", 0),
+    ("p30", 1),
+    ("p31", 0),
+    ("p32", 0),
+    ("p33", 0),
+    ("p34", 1),
+    ("p35", 0),
+    ("p36", 0),
+    ("p37", 1),
+    ("p38", 1),
+    # 化学史与化学家
+    ("p39", 0),
+    ("p40", 1),
+    ("p41", 2),
+    ("p42", 0),
+    ("p43", 1),
+    ("p44", 0),
+    ("p45", 1),
+    ("p46", 2),
+    ("p47", 0),
+    ("p48", 1),
+    ("p49", 0),
+    ("p50", 2),
+    # 元素周期表与元素性质
+    ("p51", 0),
+    ("p52", 1),
+    ("p53", 1),
+    ("p54", 2),
+    ("p55", 0),
+    ("p56", 1),
+    ("p57", 0),
+    ("p58", 1),
+    ("p59", 2),
+    ("p60", 0),
+    ("p61", 2),
+    ("p62", 1),
+    # 实验安全与生活化学
+    ("p63", 1),
+    ("p64", 0),
+    ("p65", 1),
+    ("p66", 1),
+    ("p67", 1),
+    ("p68", 2),
 )
 
 OPTION_LETTERS: tuple[str, ...] = ("A", "B", "C")
+
+# 延迟伤害拆弹题优先从安全/危险品题中抽取
+FUSE_TOPIC_IDS: tuple[str, ...] = ("p63", "p64", "p65", "p66", "p67", "p68")
+FUSE_TOPIC_BY_KIND: dict[str, tuple[str, ...]] = {
+    "peroxide": ("p63", "p66", "p65", "p67", "p68", "p64"),
+    "azide": ("p64", "p65", "p66", "p67", "p68", "p63"),
+}
 
 
 @dataclass(frozen=True)
@@ -54,7 +120,9 @@ def question_view(question: Question, translator: Any) -> tuple[str, list[str]]:
 
 
 def build_bank(cfg: dict[str, Any], rng: random.Random) -> list[Question]:
-    """由方程式表生成产物题，并入 14 道化学性质题，返回完整题库。"""
+    """由方程式表生成产物题，并入 68 道化学判断题
+    （性质、化学史与化学家、元素周期、实验安全与生活化学），返回完整题库。
+    """
     equations = cfg.get("equations", [])
     parsed: list[tuple[str, str, str]] = []
     for eq in equations:
@@ -104,6 +172,40 @@ def build_bank(cfg: dict[str, Any], rng: random.Random) -> list[Question]:
             )
         )
     return questions
+
+
+def pick_many(
+    bank: list[Question], used_ids: set[str], rng: random.Random, count: int
+) -> list[Question]:
+    """一次抽多道不重复的题（如复活考核）；余量不足时清空已用记录。"""
+    if not bank or count <= 0:
+        return []
+    need = min(int(count), len(bank))
+    available = [q for q in bank if q.id not in used_ids]
+    if len(available) < need:
+        used_ids.clear()
+        available = list(bank)
+    rng.shuffle(available)
+    picked = available[:need]
+    for q in picked:
+        used_ids.add(q.id)
+    return picked
+
+
+def pick_from_topics(
+    bank: list[Question],
+    topic_ids: tuple[str, ...] | list[str],
+    used_ids: set[str],
+    rng: random.Random,
+) -> Question | None:
+    """按给定题号顺序优先抽未用过的题（拆弹考核），都没有则返回 None。"""
+    index = {q.id: q for q in bank}
+    for qid in topic_ids:
+        q = index.get(qid)
+        if q is not None and q.id not in used_ids:
+            used_ids.add(q.id)
+            return q
+    return None
 
 
 def pick_question(

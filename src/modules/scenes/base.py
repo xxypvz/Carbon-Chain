@@ -13,6 +13,9 @@ if TYPE_CHECKING:
 class Scene:
     """所有游戏场景的基类；app 提供 settings / profile / tr / audio 等共享对象。"""
 
+    # 场景正在接收文字输入时置 True：App 据此让出 B/L/M 等单键全局快捷键
+    text_input_active = False
+
     def __init__(self, app: App) -> None:
         self.app = app
 

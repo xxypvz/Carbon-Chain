@@ -367,3 +367,118 @@ def test_render_draws_vapors_over_background() -> None:
     bg.render(surface)
     bg.vapors = [make_vapor(age=5.99, life=6.0)]
     bg.render(surface)
+
+
+def make_low_power_background(profile: dict | None = None) -> Background:
+    return Background(
+        DEFAULT_SETTINGS, profile, width=320, height=200, seed=7, low_power=True
+    )
+
+
+def test_low_power_render_reuses_frame_and_throttles_overlay() -> None:
+    profile = {
+        "background": {"recipe": dict(DEFAULT_RECIPE), "particles": 12, "stars": 6}
+    }
+    bg = make_low_power_background(profile)
+    assert bg.low_power is True
+    surface = pygame.Surface((320, 200))
+    surface.fill((0, 0, 0))
+    bg.render(surface)
+    frame = bg._lp_frame
+    assert frame is not None and bg._lp_bases
+    first = pygame.image.tobytes(surface, "RGB")
+    top = surface.get_at((160, 4))[:3]
+    bottom = surface.get_at((160, 196))[:3]
+    assert top != bottom and top != (0, 0, 0)
+    # 节流窗口内直接复用上次合成帧，不重画叠加层
+    redraws = 0
+    original = bg._draw_lp_overlay
+
+    def counting(*args, **kwargs):
+        nonlocal redraws
+        redraws += 1
+        return original(*args, **kwargs)
+
+    bg._draw_lp_overlay = counting  # type: ignore[method-assign]
+    bg.time = 3.0
+    bg.render(surface)
+    assert redraws == 0
+    assert bg._lp_frame is frame
+    assert pygame.image.tobytes(surface, "RGB") == first
+    # 越过节流间隔后重画叠加层（星点闪烁随时间变化）
+    bg._lp_last_draw -= 1.0
+    bg.render(surface)
+    assert redraws == 1
+    assert bg._lp_frame is frame
+    assert pygame.image.tobytes(surface, "RGB") != first
+
+
+def test_low_power_render_draws_vapors_and_honors_saturation() -> None:
+    profile = {
+        "background": {"recipe": dict(DEFAULT_RECIPE), "particles": 0, "stars": 0}
+    }
+    plain = make_low_power_background(profile)
+    surface_plain = pygame.Surface((320, 200))
+    plain.render(surface_plain)
+
+    bg = make_low_power_background(profile)
+    bg.vapors = [
+        make_vapor(kind="mist", x=160.0, y=100.0, radius=40.0, age=1.0, life=6.0)
+    ]
+    surface = pygame.Surface((320, 200))
+    bg.render(surface)
+    assert surface.get_at((160, 100))[:3] != surface_plain.get_at((160, 100))[:3]
+
+    clear = pygame.Surface((320, 200))
+    bg.vapors = []
+    bg.render(clear, saturation=0.0)
+    cloudy = pygame.Surface((320, 200))
+    bg.render(cloudy, saturation=0.9)
+    assert pygame.image.tobytes(clear, "RGB") != pygame.image.tobytes(cloudy, "RGB")
+    clamped = pygame.Surface((320, 200))
+    bg.render(clamped, saturation=-2.0)
+    assert pygame.image.tobytes(clamped, "RGB") == pygame.image.tobytes(clear, "RGB")
+
+
+def test_low_power_quantizes_temperature_and_limits_vapors() -> None:
+    from src.modules.background import (
+        LOW_POWER_VAPOR_INTERVAL,
+        LOW_POWER_VAPOR_MAX,
+        VAPOR_INTERVAL,
+        VAPOR_MAX,
+    )
+
+    assert LOW_POWER_VAPOR_MAX < VAPOR_MAX
+    assert LOW_POWER_VAPOR_INTERVAL > VAPOR_INTERVAL
+
+    profile = {
+        "background": {"recipe": dict(DEFAULT_RECIPE), "particles": 0, "stars": 0}
+    }
+    bg = make_low_power_background(profile)
+    # 低功耗下温度按 2℃ 步长量化：同一步长内复用同一底图，跨步长后更新
+    warm_a = pygame.Surface((320, 200))
+    warm_b = pygame.Surface((320, 200))
+    bg.render(warm_a, temp=95.2)
+    bg.render(warm_b, temp=95.8)
+    assert pygame.image.tobytes(warm_a, "RGB") == pygame.image.tobytes(warm_b, "RGB")
+    hotter = pygame.Surface((320, 200))
+    bg.render(hotter, temp=97.5)
+    assert pygame.image.tobytes(hotter, "RGB") != pygame.image.tobytes(warm_a, "RGB")
+    # 初始累计 0.22 秒，update(1.0) 按 0.40 秒间隔只补 3 个雾气
+    bg2 = make_low_power_background(profile)
+    bg2.update(1.0)
+    assert len(bg2.vapors) == 3
+    bg2.vapors = [
+        make_vapor(
+            kind="bubble",
+            x=10.0 + i * 6.0,
+            y=120.0,
+            vy=-4.0,
+            radius=5.0,
+            life=999.0,
+        )
+        for i in range(LOW_POWER_VAPOR_MAX)
+    ]
+    bg2._vapor_spawn_acc = 0.0
+    bg2.update(7.0)
+    assert len(bg2.vapors) == LOW_POWER_VAPOR_MAX

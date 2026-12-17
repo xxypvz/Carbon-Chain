@@ -47,6 +47,7 @@ class AudioManager:
         music_volume: float = 0.35,
         music_on: bool = True,
         music_dir: Path | None = None,
+        defer_load: bool = False,
     ) -> None:
         self.volume = max(0.0, min(1.0, float(volume)))
         self.muted = bool(muted)
@@ -57,6 +58,9 @@ class AudioManager:
         self._music_playing = False
         self.sounds: dict[str, pygame.mixer.Sound] = {}
         self.available = False
+        self.preload_done = True
+        self._sound_paths: dict[str, Path] = {}
+        self._pending: list[str] = []
         try:
             if not pygame.mixer.get_init():
                 pygame.mixer.init()
@@ -77,14 +81,43 @@ class AudioManager:
         )
         for name, filename in SOUND_FILES.items():
             path = base / filename
-            if not path.exists():
-                continue
-            try:
-                sound = pygame.mixer.Sound(str(path))
-            except pygame.error:
-                continue
-            sound.set_volume(self.volume)
-            self.sounds[name] = sound
+            if path.exists():
+                self._sound_paths[name] = path
+        if defer_load:
+            # 网页版首帧前不做同步解码，交给 pump_preload 分帧加载
+            self._pending = list(self._sound_paths)
+            self.preload_done = not self._pending
+            return
+        for name in self._sound_paths:
+            self._load_sound(name)
+
+    def _load_sound(self, name: str) -> pygame.mixer.Sound | None:
+        if name in self.sounds:
+            return self.sounds[name]
+        path = self._sound_paths.get(name)
+        if path is None:
+            return None
+        try:
+            sound = pygame.mixer.Sound(str(path))
+        except pygame.error:
+            return None
+        sound.set_volume(self.volume)
+        self.sounds[name] = sound
+        return sound
+
+    def pump_preload(self, max_count: int = 2) -> bool:
+        """网页版分帧预加载剩余音效；返回是否全部加载完成。"""
+        if not self.available or self.preload_done:
+            self.preload_done = True
+            return True
+        loaded = 0
+        while self._pending and loaded < max_count:
+            name = self._pending.pop(0)
+            self._load_sound(name)
+            loaded += 1
+        if not self._pending:
+            self.preload_done = True
+        return self.preload_done
 
     # ------------------------------------------------------------------ 音效
 
@@ -92,6 +125,13 @@ class AudioManager:
         if self.muted or not self.available:
             return
         sound = self.sounds.get(name)
+        if sound is None:
+            if name in self._pending:
+                try:
+                    self._pending.remove(name)
+                except ValueError:
+                    pass
+                sound = self._load_sound(name)
         if sound is not None:
             try:
                 sound.play()

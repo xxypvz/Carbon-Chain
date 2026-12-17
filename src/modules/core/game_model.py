@@ -43,13 +43,14 @@ V1.2 新增：对手蛇更多更快但带转向惯性；非剪断碰撞会解体
 
 from __future__ import annotations
 
+import copy
 import math
 import random
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
-from .. import achievements, quiz
+from .. import achievements, quiz, science
 from ..chemistry import (
     OPPONENT_ION_ORDER,
     OPPONENT_IONS,
@@ -64,6 +65,7 @@ from ..config_store import (
     deep_merge,
     sanitize_custom,
 )
+from ..environments import get_environment
 
 DIR_UP = (0, -1)
 DIR_DOWN = (0, 1)
@@ -98,7 +100,15 @@ TIMED_HAZARDS = (
     "toxic",
 )
 CONTACT_HAZARDS = ("mn2o7", "cro3", "dryice")
+# 第六轮联机对战：同场双人，仅接触型危险品；只有房主端跑规则
+ONLINE_ROLES = ("host", "guest")
+ONLINE_CONTACT_HAZARDS = ("mn2o7", "cro3", "dryice")
+ONLINE_MIN_HAZARD_DIST = 8
 MAX_IMPURITIES = 12
+# 玩法数值的调校基准：最初整屏可见的 36×22 棋盘
+BASE_COLS = 36
+BASE_ROWS = 22
+MAX_SPAWN_DENSITY = 3.0
 MEDIUM_STAGES: tuple[str, ...] = ("solid", "liquid", "gas")
 UPGRADE_CHOICES: tuple[str, ...] = ("grow", "speed", "slow")
 
@@ -300,6 +310,32 @@ class GateWall:
     axis: str = "h"
 
 
+@dataclass
+class RivalSnake:
+    """联机对手蛇：房主端模拟加入者的蛇，加入者端由快照重建。"""
+
+    segments: list[Segment]
+    direction: tuple[int, int] = DIR_LEFT
+    pending_dirs: deque[tuple[int, int]] = field(default_factory=deque)
+    move_acc: float = 0.0
+    score: int = 0
+    eaten_count: int = 0
+    alive: bool = True
+    revive_used: int = 0
+
+    @property
+    def head(self) -> Segment:
+        return self.segments[0]
+
+    @property
+    def cells(self) -> list[tuple[int, int]]:
+        return [(seg.x, seg.y) for seg in self.segments]
+
+    @property
+    def length(self) -> int:
+        return len(self.segments)
+
+
 class GameModel:
     """一局游戏的全部规则与状态。
 
@@ -310,7 +346,7 @@ class GameModel:
         events = model.pop_events() # 取事件给界面层
     """
 
-    MODES = ("goal", "endless")
+    MODES = ("goal", "endless", "online")
     DIFFICULTIES = DIFFICULTIES
 
     def __init__(
@@ -323,6 +359,8 @@ class GameModel:
         difficulty: str = "normal",
         custom: dict[str, Any] | None = None,
         achievement_state: dict[str, Any] | None = None,
+        environment: str | None = None,
+        online_role: str | None = None,
     ) -> None:
         self.difficulty = difficulty if difficulty in DIFFICULTY_CHOICES else "normal"
         presets = settings.get("difficulties")
@@ -336,7 +374,8 @@ class GameModel:
             override = deep_merge(base_override, custom_overrides(custom, base_cfg))
             self.cfg = deep_merge(settings, override)
             self.custom: dict[str, Any] | None = sanitize_custom(custom)
-        elif isinstance(preset, dict) and preset:
+        elif isinstance(preset, dict) and preset and mode != "online":
+            # 联机不吃难度预设：1v1 只用顶层基线，保证两端配置一致
             self.cfg = deep_merge(settings, preset)
             self.custom = None
         else:
@@ -347,10 +386,32 @@ class GameModel:
             0.05, float(settings["gameplay"].get("blast_scale", 1.0))
         )
         self.rng = rng or random.Random()
+        try:
+            clone = copy.deepcopy(self.rng)
+            self._science_rng = random.Random(clone.getrandbits(64))
+        except Exception:
+            self._science_rng = random.Random()
         self.mode = mode if mode in self.MODES else "goal"
+        self.online_role: str | None = None
+        if self.mode == "online":
+            self.online_role = online_role if online_role in ONLINE_ROLES else "host"
+        self.rival: RivalSnake | None = None
+        self.online_winner: str | None = None
+        self.online_reason: str | None = None
+        self.online_dead: set[str] = set()
+        # 联机复活考核：待答的玩家队列、本轮出局原因、已确认出局的玩家
+        self.online_revive_queue: list[str] = []
+        self.online_crash_pending: dict[str, str] = {}
+        self.online_dead_now: dict[str, str] = {}
         display = settings["display"]
         self.cols = int(display["cols"])
         self.rows = int(display["rows"])
+        # 玩法数值按最初的 36×22 单屏棋盘调校；地图放大后按比例补足可吃物与
+        # 地形密度，保证同一屏内看到的东西不变稀（上限 3×，避免满屏刷满）
+        self.density = min(
+            MAX_SPAWN_DENSITY,
+            max(1.0, (self.cols * self.rows) / (BASE_COLS * BASE_ROWS)),
+        )
         gameplay = settings["gameplay"]
         lo = int(gameplay["min_initial_length"])
         hi = int(gameplay["max_initial_length"])
@@ -358,6 +419,7 @@ class GameModel:
             initial_length if initial_length is not None else gameplay["initial_length"]
         )
         length = int(_clamp(length, lo, hi))
+        self._initial_length = length
 
         # 初始碳链：蛇头朝右，身体向左延伸
         head_x = self.cols // 4
@@ -403,6 +465,30 @@ class GameModel:
             self.cfg.get("medium", {}).get("gate_time_seconds", 15.0)
         )
         self.quiz_timer = 0.0
+        self.fuse_quiz: dict[str, Any] | None = None
+        self.revive_quiz: dict[str, Any] | None = None
+        self.revive_used = 0
+        self.revive_grace_timer = 0.0
+        self.element_chips: list[FieldItem] = []
+        self._element_spawn_timer = float(
+            self.cfg.get("collection", {}).get("element_first_delay", 6.0)
+        )
+        self.run_elements: set[int] = set()
+        self.current_event: science.HistoryEvent | None = None
+        self.history_triggered = False
+        # 第六轮：场景专属特殊物质微粒桥段（纯表现 + 科普提示，不改主流程）
+        self.environment = get_environment(environment).id
+        ep_cfg = self.cfg.get("episodes")
+        if not isinstance(ep_cfg, dict):
+            ep_cfg = {}
+        self._episodes_enabled = bool(ep_cfg.get("enabled", True))
+        self.episode_interval = max(2.0, float(ep_cfg.get("interval", 18.0)))
+        self.episode_duration = max(1.0, float(ep_cfg.get("duration", 6.0)))
+        self.episode_next_timer = max(0.5, float(ep_cfg.get("first_delay", 8.0)))
+        self.episode_kind: str | None = None
+        self.episode_remaining = 0.0
+        self.episode_count = 0
+        self.episode_pos: tuple[float, float] | None = None
 
         temp_cfg = settings["temperature"]
         self.temp = float(temp_cfg["start"])
@@ -481,6 +567,8 @@ class GameModel:
             "swallows": 0,
             "redox_backlashes": 0,
             "cleaves": 0,
+            "revives": 0,
+            "elements_collected": 0,
         }
 
         self.forced_straight = 0
@@ -490,15 +578,21 @@ class GameModel:
         self.won = False
         self.game_over_reason: str | None = None
         self.time = 0.0
+        self.medium_bonus = 0.0
+        self._medium_extra = 0.0
+        self._medium_growth_credit = 0
         self._medium_last = self.medium_stage
         self.events: list[dict[str, Any]] = []
 
-        if injected_group and injected_group in settings["groups"]:
-            group_def = settings["groups"][injected_group]
-            self.segments[-1].group = injected_group
-            self.score += int(group_def.get("score", 0))
+        if self.online_role is not None:
+            self._init_online()
+        else:
+            if injected_group and injected_group in settings["groups"]:
+                group_def = settings["groups"][injected_group]
+                self.segments[-1].group = injected_group
+                self.score += int(group_def.get("score", 0))
 
-        self._spawn_initial_objects()
+            self._spawn_initial_objects()
 
     # ------------------------------------------------------------------ 属性
 
@@ -566,6 +660,18 @@ class GameModel:
         span = max(1e-6, float(phase["conc_max"]) - self.saturation_limit)
         return _clamp((self.conc - self.saturation_limit) / span, 0.0, 1.0)
 
+    def _speed_ramp_mult(self) -> float:
+        """我方蛇随对局时间缓慢提速：每 60 秒 +2%，5 分钟封顶 +10%。"""
+        cfg = self.cfg.get("speed_ramp", {})
+        if not bool(cfg.get("enabled", True)):
+            return 1.0
+        window = max(1e-6, float(cfg.get("window_seconds", 60.0)))
+        per = max(0.0, float(cfg.get("per_minute", 0.02)))
+        cap = max(0.0, float(cfg.get("cap", 0.10)))
+        if per <= 0.0 or cap <= 0.0:
+            return 1.0
+        return 1.0 + min(cap, max(0.0, self.time) / window * per)
+
     @property
     def current_speed(self) -> float:
         """当前移动速度（格/秒），叠加逐级加速、催化、压力、杂质、雾气与状态修正。"""
@@ -595,6 +701,7 @@ class GameModel:
         mult *= self._stage_speed_mult()
         mult *= self._medium_player_mult()
         mult *= self._upgrade_speed_mult()
+        mult *= self._speed_ramp_mult()
         return base * mult
 
     @property
@@ -631,16 +738,62 @@ class GameModel:
         return 1.0 + per * (self.endless_stage - 1)
 
     @property
-    def medium_stage(self) -> str:
-        """当前介质：固相 → 液相 → 气相，按对局时间单向推进；关闭时恒为液相。"""
+    def medium_progress_cap(self) -> float:
+        """相变进程上限：固相时长 + 液相时长（默认 50 + 60 = 110）。"""
         mcfg = self.cfg.get("medium", {})
         if not mcfg.get("enabled", True):
+            return 0.0
+        return max(
+            0.0,
+            float(mcfg.get("solid_duration", 50.0))
+            + float(mcfg.get("liquid_duration", 60.0)),
+        )
+
+    @property
+    def medium_time_scale(self) -> float:
+        """相变进程的时间倍率（≥1）：高温、高压会让相变明显加快。
+
+        温度超过舒适上限、或压力超过减速阈值后线性加速，单项最多 +1.5，
+        合计封顶 2.5（即最短约为标准时长的 40%）。低温/低压不加速。
+        """
+        mcfg = self.cfg.get("medium", {})
+        extra_max = max(0.0, float(mcfg.get("time_scale_max_extra", 1.5)))
+        cap = max(1.0, float(mcfg.get("time_scale_cap", 2.5)))
+        scale = 1.0
+        tcfg = self.cfg.get("temperature", {})
+        comfort_max = float(tcfg.get("comfort_max", 60.0))
+        temp_max = float(tcfg.get("max", 100.0))
+        span = max(1e-6, temp_max - comfort_max)
+        if self.temp > comfort_max:
+            scale += extra_max * min(1.0, (self.temp - comfort_max) / span)
+        pcfg = self.cfg.get("pressure", {})
+        threshold = float(pcfg.get("slow_threshold", 50.0))
+        pressure_max = float(pcfg.get("max", 100.0))
+        pspan = max(1e-6, pressure_max - threshold)
+        if self.pressure > threshold:
+            scale += extra_max * min(1.0, (self.pressure - threshold) / pspan)
+        return min(scale, cap)
+
+    @property
+    def medium_progress(self) -> float:
+        """相变进程：对局时间 + 环境加速补偿 + 事件加速，封顶 solid + liquid。"""
+        if not self._medium_enabled():
+            return 0.0
+        cap = self.medium_progress_cap
+        return _clamp(self.time + self._medium_extra + self.medium_bonus, 0.0, cap)
+
+    @property
+    def medium_stage(self) -> str:
+        """当前介质：固相 → 液相 → 气相，按相变进程单向推进；关闭时恒为液相。"""
+        mcfg = self.cfg.get("medium", {})
+        if not self._medium_enabled():
             return "liquid"
-        solid = float(mcfg.get("solid_duration", 35.0))
-        liquid = float(mcfg.get("liquid_duration", 40.0))
-        if self.time < solid:
+        solid = float(mcfg.get("solid_duration", 50.0))
+        liquid = float(mcfg.get("liquid_duration", 60.0))
+        progress = self.time + self._medium_extra + self.medium_bonus
+        if progress < solid:
             return "solid"
-        if self.time < solid + liquid:
+        if progress < solid + liquid:
             return "liquid"
         return "gas"
 
@@ -648,7 +801,7 @@ class GameModel:
     def visibility_radius(self) -> float | None:
         """气相迷雾视野半径（格）；非气相或关闭介质时为 None。"""
         mcfg = self.cfg.get("medium", {})
-        if not mcfg.get("enabled", True):
+        if not self._medium_enabled():
             return None
         if self.medium_stage != "gas":
             return None
@@ -771,19 +924,118 @@ class GameModel:
         self.events = []
         return events
 
+    @property
+    def quiz_mode(self) -> str | None:
+        """当前答题弹窗类型：gate（三扉门）/ fuse（拆弹）/ revive（复活）。"""
+        if self.active_gate is not None:
+            return "gate"
+        if self.fuse_quiz is not None:
+            return "fuse"
+        if self.revive_quiz is not None:
+            return "revive"
+        return None
+
+    def _halted(self) -> bool:
+        """对局已结束或进入复活考核（不能再继续推进伤害连锁）。"""
+        return self.state != "running" or self.revive_quiz is not None
+
+    def _stopped(self) -> bool:
+        """对局已结束或任意答题弹窗冻结中。"""
+        return self.state != "running" or self.quiz_mode is not None
+
+    def current_quiz_question(self) -> quiz.Question | None:
+        mode = self.quiz_mode
+        if mode == "gate":
+            wall = self.active_gate
+            return wall.question if wall is not None else None
+        if mode == "fuse":
+            fq = self.fuse_quiz
+            if isinstance(fq, dict):
+                q = fq.get("question")
+                return q if isinstance(q, quiz.Question) else None
+            return None
+        if mode == "revive":
+            rq = self.revive_quiz
+            if isinstance(rq, dict):
+                questions = rq.get("questions") or []
+                index = int(rq.get("index", 0))
+                if 0 <= index < len(questions):
+                    return questions[index]
+            return None
+        return None
+
+    def answer_quiz(self, option_idx: int) -> bool:
+        """统一作答入口：按当前弹窗类型路由（0/1/2 对应 A/B/C）。"""
+        mode = self.quiz_mode
+        if mode == "gate":
+            return self.answer_gate(option_idx)
+        if mode == "fuse":
+            return self._answer_fuse_quiz(option_idx)
+        if mode == "revive":
+            return self._resolve_revive(option_idx)
+        return False
+
+    def skip_quiz(self, reason: str = "skip") -> bool:
+        """统一跳过/超时入口。"""
+        mode = self.quiz_mode
+        if mode == "gate":
+            return self.skip_gate(reason)
+        if mode == "fuse":
+            return self._resolve_fuse_quiz(False, reason)
+        if mode == "revive":
+            return self._resolve_revive(None, reason)
+        return False
+
+    # ------------------------------------------------------------------ 微粒桥段
+
+    def _update_episode(self, dt: float) -> None:
+        """推进环境专属微粒桥段计时；到点发出表现事件，不改动任何玩法状态。"""
+        if self.episode_kind is not None:
+            self.episode_remaining = max(0.0, self.episode_remaining - dt)
+            if self.episode_remaining <= 0.0:
+                self.episode_kind = None
+                self.episode_pos = None
+            else:
+                self.episode_pos = (float(self.head.x), float(self.head.y))
+            return
+        if not self._episodes_enabled:
+            return
+        self.episode_next_timer -= dt
+        if self.episode_next_timer > 0.0:
+            return
+        self.episode_next_timer = self.episode_interval
+        self.episode_kind = get_environment(self.environment).episode_kind
+        self.episode_remaining = self.episode_duration
+        self.episode_count += 1
+        self.episode_pos = (float(self.head.x), float(self.head.y))
+        self.events.append(
+            {
+                "kind": "particle_episode",
+                "episode": self.episode_kind,
+                "x": float(self.head.x),
+                "y": float(self.head.y),
+                "duration": self.episode_duration,
+            }
+        )
+
     # ------------------------------------------------------------------ 主循环
 
     def update(self, dt: float) -> None:
         """推进一帧逻辑，dt 为秒。仅在 running 状态下模拟。"""
         if self.state != "running" or dt <= 0:
             return
-        if self.active_gate is not None:
-            # 答题弹窗期间冻结全部模拟，只推进倒计时；超时按跳过结算
+        if self.online_role is not None:
+            self._update_online(dt)
+            return
+        if self.quiz_mode is not None:
+            # 答题弹窗（三扉门 / 拆弹 / 复活）期间冻结全部模拟，只推进倒计时
             self.quiz_timer = max(0.0, self.quiz_timer - dt)
             if self.quiz_timer <= 0.0:
-                self.skip_gate("timeout")
+                self.skip_quiz("timeout")
             return
         self.time += dt
+        self._advance_medium_clock(dt)
+        self._update_episode(dt)
         self._update_medium(dt)
         self.explosions = [
             ExplosionFx(ex.x, ex.y, ex.radius, ex.ttl - dt, ex.total, ex.source)
@@ -805,50 +1057,51 @@ class GameModel:
             if cloud.ttl - dt > 0
         ]
         self._update_pending_bursts(dt)
-        if self.state != "running":
+        if self._stopped():
             return
         self._update_hazards(dt)
-        if self.state != "running":
+        if self._stopped():
             return
         self._update_phase(dt)
-        if self.state != "running":
+        if self._stopped():
             return
         self._update_drops(dt)
-        if self.state != "running":
+        if self._stopped():
             return
         self._update_fuse(dt)
-        if self.state != "running":
+        if self._stopped():
             return
         self._update_status(dt)
-        if self.state != "running":
+        if self._stopped():
             return
         self._update_toxicity(dt)
-        if self.state != "running":
+        if self._stopped():
             return
         self._update_impurities(dt)
         self._update_temperature(dt)
-        if self.state != "running":
+        if self._stopped():
             return
         self._update_timers(dt)
-        if self.state != "running":
+        if self._stopped():
             return
         self._update_gate_walls()
-        if self.active_gate is not None:
+        if self.quiz_mode is not None:
             return
+        self._update_element_chips(dt)
         self._update_particles(dt)
         self._update_fh(dt)
-        if self.state != "running":
+        if self._stopped():
             return
         self._update_opponents(dt)
-        if self.state != "running":
+        if self._stopped():
             return
         self.move_acc += dt * self.current_speed
         guard = 0
-        while self.move_acc >= 1.0 and self.state == "running" and guard < 64:
+        while self.move_acc >= 1.0 and not self._stopped() and guard < 64:
             self.move_acc -= 1.0
             self.step()
             guard += 1
-        if self.state != "running":
+        if self._stopped():
             return
         self._assembly_timer -= dt
         if self._assembly_timer <= 0.0:
@@ -857,13 +1110,13 @@ class GameModel:
             )
             self._assembly_timer = interval
             self._evaluate_assembly()
-            if self.state != "running":
+            if self._stopped():
                 return
         self._refresh_progress()
 
     def step(self) -> None:
         """执行单步移动（update 按节拍调用；单元测试也可直接调用）。"""
-        if self.state != "running":
+        if self._stopped():
             return
         crowded = self.crowded
         if not crowded:
@@ -924,7 +1177,7 @@ class GameModel:
         self.segments.insert(0, Segment(nx, ny))
 
         if self._hit_obstacle(nx, ny):
-            if self.state != "running":
+            if self._halted():
                 return
 
         grow = 0
@@ -940,7 +1193,7 @@ class GameModel:
             self._on_eat(food.type_id, nx, ny)
             if group_def.get("effect") != "inert":
                 token = food.type_id
-            if self.state != "running":
+            if self._halted():
                 return
         drop = self._pop_drop_at(nx, ny)
         if drop is not None:
@@ -949,12 +1202,12 @@ class GameModel:
             if drop_grow > 0:
                 ion = drop.ion
             token = drop.ion
-            if self.state != "running":
+            if self._halted():
                 return
         crystal = self._pop_crystal_at(nx, ny)
         if crystal is not None:
             grow += self._on_eat_crystal(crystal, nx, ny)
-            if self.state != "running":
+            if self._halted():
                 return
         particle = self._pop_item_at(self.particles, nx, ny)
         if particle is not None:
@@ -964,11 +1217,22 @@ class GameModel:
             self.events.append(
                 {"kind": "eat_particle", "x": nx, "y": ny, "score": gain}
             )
+        chip = self._pop_item_at(self.element_chips, nx, ny)
+        if chip is not None:
+            try:
+                z = int(chip.type_id)
+            except (TypeError, ValueError):
+                z = 0
+            if z > 0:
+                self._collect_element(z, nx, ny)
         if grow > 0:
             self.segments.append(Segment(tail.x, tail.y, tag, ion))
-        if token is not None and self.state == "running":
+            self._note_medium_growth(grow)
+        if self.quiz_mode is not None:
+            return
+        if token is not None and not self._halted():
             self._try_combo(token, nx, ny, grew=grow > 0, prev_tail=prev_tail_token)
-            if self.state != "running":
+            if self._halted():
                 return
 
         strong = self._pop_item_at(self.strongs, nx, ny)
@@ -981,22 +1245,22 @@ class GameModel:
                 self._swallow(strong.type_id, role, rank, nx, ny, "field")
             else:
                 self._apply_tier(tier)
-                if self.state == "running" and role is not None:
+                if not self._halted() and role is not None:
                     self._grant_redox_shield(role, rank, redox_label(strong.type_id))
-            if self.state != "running":
+            if self._halted():
                 return
 
         contact = self._pop_contact_hazard(nx, ny)
         if contact is not None:
             self._trigger_contact_hazard(contact)
-            if self.state != "running":
+            if self._halted():
                 return
 
         if self.node is not None and (self.node.x, self.node.y) == (nx, ny):
             self._trigger_node()
 
         self._check_opponent_collision()
-        if self.state != "running":
+        if self._halted():
             return
 
         self._check_win()
@@ -1073,7 +1337,7 @@ class GameModel:
         if self.eaten_count % int(self.cfg["gameplay"]["speed_step_every"]) == 0:
             self.events.append({"kind": "speed_up"})
 
-        target = int(self.cfg["spawn"]["food_target"])
+        target = self._scaled_count(self.cfg["spawn"]["food_target"])
         while len(self.foods) < target:
             if not self._spawn_food():
                 break
@@ -1116,7 +1380,7 @@ class GameModel:
         )
         if self.eaten_count % int(self.cfg["gameplay"]["speed_step_every"]) == 0:
             self.events.append({"kind": "speed_up"})
-        target = int(self.cfg["spawn"]["food_target"])
+        target = self._scaled_count(self.cfg["spawn"]["food_target"])
         while len(self.foods) < target:
             if not self._spawn_food():
                 break
@@ -1346,6 +1610,8 @@ class GameModel:
             self.stats["combos_window"] += 1
         elif via == "chain":
             self.stats["combos_chain"] += 1
+        # 组合反应推进相变进程；同一反应若同时完成方程式也只计一次
+        self._add_medium_bonus("reaction")
         eq = self._eq_by_id.get(rid)
         if eq is not None:
             self._record_equation(rid, eq, via)
@@ -1406,7 +1672,7 @@ class GameModel:
             )
         elif old_level > 0 and new_level == 0 and delta < 0.0:
             self.stats["poison_recoveries"] += 1
-        if self.toxicity >= float(cfg["max"]) - 1e-9 and self.state == "running":
+        if self.toxicity >= float(cfg["max"]) - 1e-9 and not self._halted():
             self._game_over("poison")
 
     def _update_toxicity(self, dt: float) -> None:
@@ -1418,12 +1684,12 @@ class GameModel:
             self._change_toxicity(float(cfg["cloud_per_sec"]) * dt)
         else:
             self._change_toxicity(-float(cfg["decay_per_sec"]) * dt)
-        if self.state != "running":
+        if self._halted():
             return
         if self.toxicity >= float(cfg["severe_threshold"]) - 1e-9:
             self.poison_tick += dt
             interval = max(1e-6, float(cfg["severe_interval"]))
-            while self.poison_tick >= interval and self.state == "running":
+            while self.poison_tick >= interval and not self._halted():
                 self.poison_tick -= interval
                 removed = self._remove_tail(int(cfg["severe_tail_loss"]))
                 head = self.segments[0]
@@ -1458,6 +1724,24 @@ class GameModel:
                 "y": head.y,
             }
         )
+        self.fuse_quiz = None
+        quiz_cfg = self.cfg.get("quiz", {})
+        if bool(quiz_cfg.get("fuse_quiz_enabled", False)):
+            if not self._quiz_bank:
+                self._quiz_bank = quiz.build_bank(self.cfg, self._science_rng)
+            topics = quiz.FUSE_TOPIC_BY_KIND.get(kind, quiz.FUSE_TOPIC_IDS)
+            question = quiz.pick_from_topics(
+                self._quiz_bank, topics, self._quiz_used, self._science_rng
+            )
+            if question is None:
+                question = quiz.pick_question(
+                    self._quiz_bank, self._quiz_used, self._science_rng
+                )
+            if question is not None:
+                self.fuse_quiz = {"kind": kind, "question": question}
+                seconds = max(1.0, float(quiz_cfg.get("fuse_time_seconds", 10.0)))
+                self.quiz_time_limit = seconds
+                self.quiz_timer = seconds
 
     def _disarm_fuse(self, reason: str) -> None:
         if self.fuse_kind is None:
@@ -1470,6 +1754,63 @@ class GameModel:
         self.events.append(
             {"kind": "fuse_disarm", "reason": reason, "x": head.x, "y": head.y}
         )
+
+    def _answer_fuse_quiz(self, option_idx: int) -> bool:
+        fq = self.fuse_quiz
+        if self.state != "running" or not isinstance(fq, dict):
+            return False
+        question = fq.get("question")
+        if not isinstance(question, quiz.Question):
+            return False
+        try:
+            idx = int(option_idx)
+        except (TypeError, ValueError):
+            return False
+        if not 0 <= idx < len(question.options):
+            return False
+        return self._resolve_fuse_quiz(idx == int(question.answer), "answer")
+
+    def _resolve_fuse_quiz(self, correct: bool, reason: str) -> bool:
+        fq = self.fuse_quiz
+        if self.state != "running" or not isinstance(fq, dict):
+            return False
+        question = fq.get("question")
+        kind = str(fq.get("kind", "peroxide"))
+        qid = question.id if isinstance(question, quiz.Question) else ""
+        self.fuse_quiz = None
+        self.quiz_timer = 0.0
+        head = self.segments[0]
+        if correct and self.fuse_kind == kind and kind in ("peroxide", "azide"):
+            self._disarm_fuse("quiz")
+            gain = self._add_score(
+                int(self.cfg.get("quiz", {}).get("fuse_reward_score", 2))
+            )
+            self.events.append(
+                {
+                    "kind": "fuse_quiz_result",
+                    "correct": True,
+                    "reason": reason,
+                    "qid": qid,
+                    "fuse": kind,
+                    "score": gain,
+                    "x": head.x,
+                    "y": head.y,
+                }
+            )
+        else:
+            self.events.append(
+                {
+                    "kind": "fuse_quiz_result",
+                    "correct": False,
+                    "reason": reason,
+                    "qid": qid,
+                    "fuse": kind,
+                    "remaining": max(0.0, self.fuse_timer),
+                    "x": head.x,
+                    "y": head.y,
+                }
+            )
+        return True
 
     def _update_fuse(self, dt: float) -> None:
         if self.fuse_kind is None:
@@ -1515,7 +1856,7 @@ class GameModel:
             if any(self._in_blast(ox, oy, cx, cy, radius) for ox, oy in opponent.cells):
                 self._shatter_opponent(opponent, skip=None)
         self._apply_tier(1)
-        if self.state != "running":
+        if self._halted():
             return
         smoke_r = float(cfg.get("smoke_radius", 1.6))
         smoke_t = float(cfg.get("smoke_ttl", 1.4))
@@ -1610,7 +1951,7 @@ class GameModel:
                 kept.append(burst)
         self.pending_bursts = kept
         for burst in ready:
-            if self.state != "running":
+            if self._halted():
                 return
             self._resolve_burst(burst)
 
@@ -1706,7 +2047,7 @@ class GameModel:
         self.burning_tick += dt
         while (
             self.burning_tick >= interval
-            and self.state == "running"
+            and not self._halted()
             and self.burning_timer > 0.0
         ):
             self.burning_tick -= interval
@@ -1733,17 +2074,296 @@ class GameModel:
         return removed
 
     def _check_length_lost(self) -> bool:
+        if self.revive_grace_timer > 0.0:
+            return False
         if len(self.segments) <= int(self.cfg["gameplay"]["lose_length"]):
             self._game_over("length")
             return True
         return False
 
     def _game_over(self, reason: str) -> None:
+        if self.state == "game_over" or self.revive_quiz is not None:
+            return
+        if self.revive_grace_timer > 0.0:
+            return
+        quiz_cfg = self.cfg.get("quiz", {})
+        max_revives = int(quiz_cfg.get("revive_max_per_run", 1))
+        if bool(quiz_cfg.get("revive_enabled", False)) and self.revive_used < max(
+            0, max_revives
+        ):
+            self._begin_revive(reason)
+            return
+        self._finalize_game_over(reason)
+
+    def _finalize_game_over(self, reason: str) -> None:
         if self.state == "game_over":
             return
         self.state = "game_over"
         self.game_over_reason = reason
+        self.active_gate = None
+        self.fuse_quiz = None
+        self.revive_quiz = None
+        self.quiz_timer = 0.0
         self.events.append({"kind": "game_over", "reason": reason})
+
+    def _begin_revive(self, reason: str) -> None:
+        quiz_cfg = self.cfg.get("quiz", {})
+        self.revive_used += 1
+        if not self._quiz_bank:
+            self._quiz_bank = quiz.build_bank(self.cfg, self._science_rng)
+        total = max(1, int(quiz_cfg.get("revive_total", 3)))
+        needed = min(total, max(1, int(quiz_cfg.get("revive_needed", 2))))
+        seconds = max(1.0, float(quiz_cfg.get("revive_time_seconds", 12.0)))
+        questions = quiz.pick_many(
+            self._quiz_bank, self._quiz_used, self._science_rng, total
+        )
+        if not questions:
+            self._finalize_game_over(reason)
+            return
+        self.revive_quiz = {
+            "questions": questions,
+            "index": 0,
+            "correct": 0,
+            "wrong": 0,
+            "needed": needed,
+            "total": len(questions),
+            "time_seconds": seconds,
+            "reason": reason,
+        }
+        self.quiz_time_limit = seconds
+        self.quiz_timer = seconds
+        head = self.segments[0] if self.segments else None
+        self.events.append(
+            {
+                "kind": "revive_prompt",
+                "reason": reason,
+                "total": len(questions),
+                "needed": needed,
+                "seconds": seconds,
+                "x": head.x if head is not None else 0,
+                "y": head.y if head is not None else 0,
+            }
+        )
+
+    def _resolve_revive(self, option_idx: int | None, reason: str = "") -> bool:
+        rq = self.revive_quiz
+        if self.state != "running" or not isinstance(rq, dict):
+            return False
+        questions = rq.get("questions") or []
+        index = int(rq.get("index", 0))
+        if not 0 <= index < len(questions):
+            return False
+        question = questions[index]
+        if option_idx is None:
+            correct = False
+        else:
+            try:
+                idx = int(option_idx)
+            except (TypeError, ValueError):
+                return False
+            if not 0 <= idx < len(question.options):
+                return False
+            correct = idx == int(question.answer)
+        needed = int(rq.get("needed", 2))
+        total = int(rq.get("total", len(questions)))
+        if correct:
+            rq["correct"] = int(rq.get("correct", 0)) + 1
+        else:
+            rq["wrong"] = int(rq.get("wrong", 0)) + 1
+        who = str(rq.get("who", "host"))
+        head = (
+            self._online_head(who) if bool(rq.get("online")) else self._own_head_cell()
+        )
+        self.events.append(
+            {
+                "kind": "revive_answer",
+                "who": who,
+                "qid": question.id,
+                "correct": bool(correct),
+                "reason": reason,
+                "index": index,
+                "total": total,
+                "correct_count": int(rq["correct"]),
+                "wrong_count": int(rq["wrong"]),
+                "needed": needed,
+                "x": head[0] if head is not None else 0,
+                "y": head[1] if head is not None else 0,
+            }
+        )
+        if int(rq["correct"]) >= needed:
+            self._finish_revive(True)
+            return True
+        remaining = total - index - 1
+        if remaining <= 0 or int(rq["correct"]) + remaining < needed:
+            self._finish_revive(False)
+            return True
+        rq["index"] = index + 1
+        seconds = max(1.0, float(rq.get("time_seconds", 12.0)))
+        self.quiz_time_limit = seconds
+        self.quiz_timer = seconds
+        return True
+
+    def _finish_revive(self, success: bool) -> None:
+        rq = self.revive_quiz
+        if not isinstance(rq, dict):
+            return
+        origin = str(rq.get("reason", "wall"))
+        online = bool(rq.get("online"))
+        who = str(rq.get("who", "host"))
+        self.revive_quiz = None
+        self.quiz_timer = 0.0
+        head = self._online_head(who) if online else self._own_head_cell()
+        if success:
+            self.stats["revives"] = int(self.stats.get("revives", 0)) + 1
+            if online:
+                self._restore_online_revive(who)
+                head = self._online_head(who)
+            else:
+                self._restore_after_revive()
+                head = self._own_head_cell() or head
+            self.events.append(
+                {
+                    "kind": "revive_success",
+                    "who": who,
+                    "grace": self.revive_grace_timer,
+                    "x": head[0] if head is not None else 0,
+                    "y": head[1] if head is not None else 0,
+                }
+            )
+            if online:
+                self._continue_online_revive(origin)
+            return
+        self.events.append(
+            {
+                "kind": "revive_failed",
+                "who": who,
+                "reason": origin,
+                "x": head[0] if head is not None else 0,
+                "y": head[1] if head is not None else 0,
+            }
+        )
+        if online:
+            self.online_dead_now[who] = origin
+            self.online_revive_queue = []
+            self._online_settle_crash()
+            return
+        self._finalize_game_over(origin)
+
+    def _own_head_cell(self) -> tuple[int, int] | None:
+        if not self.segments:
+            return None
+        head = self.segments[0]
+        return (head.x, head.y)
+
+    def _online_head(self, who: str) -> tuple[int, int] | None:
+        """联机中某位玩家的蛇头坐标（host = 本机蛇，guest = 对手蛇）。"""
+        if who == "guest":
+            rival = self.rival
+            if rival is None or not rival.segments:
+                return None
+            head = rival.segments[0]
+            return (head.x, head.y)
+        return self._own_head_cell()
+
+    def _restore_after_revive(self) -> None:
+        """复活成功：回到安全位置，恢复初始/保底长度，清除随身引信与负面状态。"""
+        quiz_cfg = self.cfg.get("quiz", {})
+        min_length = max(1, int(quiz_cfg.get("revive_min_length", 6)))
+        target = max(min_length, int(getattr(self, "_initial_length", min_length)))
+        target = min(target, max(1, self.cols - 2))
+        blocked = self._revive_blocked_cells()
+        candidates: list[tuple[int, int]] = []
+        for y in range(self.rows):
+            for x0 in range(target - 1, self.cols):
+                cells = [(x0 - i, y) for i in range(target)]
+                if any(c in blocked for c in cells):
+                    continue
+                candidates.append((x0, y))
+        if candidates:
+            x0, y0 = self._science_rng.choice(candidates)
+        else:
+            y0 = self.rows // 2
+            x0 = min(self.cols - 1, max(target - 1, self.cols // 4))
+            cells_set = {(x0 - i, y0) for i in range(target)}
+            self.obstacles = [o for o in self.obstacles if (o.x, o.y) not in cells_set]
+            self.hazards = [h for h in self.hazards if (h.x, h.y) not in cells_set]
+            self.element_chips = [
+                c for c in self.element_chips if (c.x, c.y) not in cells_set
+            ]
+            for opponent in self.opponents:
+                opponent.cells = [c for c in opponent.cells if c not in cells_set]
+            self.opponents = [op for op in self.opponents if op.cells]
+        self.segments = [Segment(x0 - i, y0) for i in range(target)]
+        self.direction = DIR_RIGHT
+        self.hit_cooldown = 0.0
+        self.pending_dirs.clear()
+        self.move_acc = 0.0
+        self.forced_straight = 0
+        self.tension = 0
+        self.fuse_kind = None
+        self.fuse_timer = 0.0
+        self.fuse_total = 0.0
+        self.fuse_quiz = None
+        self.consuming_timer = 0.0
+        self.consume_tick = 0.0
+        self.burning_timer = 0.0
+        self.burning_tick = 0.0
+        self.flammable_timer = 0.0
+        self.toxicity = float(self.cfg["toxicity"].get("start", 0.0))
+        self.poison_tick = 0.0
+        self.pressure = float(self.cfg["pressure"]["min"])
+        self.pressure_drain_acc = 0.0
+        self.inert_pressure = 0.0
+        temp_cfg = self.cfg["temperature"]
+        self.temp = _clamp(
+            self.temp,
+            float(temp_cfg["comfort_min"]),
+            float(temp_cfg["comfort_max"]),
+        )
+        self.revive_grace_timer = max(
+            0.0, float(quiz_cfg.get("revive_grace_seconds", 3.0))
+        )
+        self.stats["max_length"] = max(
+            int(self.stats.get("max_length", self.length)), self.length
+        )
+
+    def _revive_blocked_cells(self) -> set[tuple[int, int]]:
+        blocked: set[tuple[int, int]] = set()
+        for obstacle in self.obstacles:
+            blocked.add((obstacle.x, obstacle.y))
+        for wall in self.gate_walls:
+            blocked.update(wall.ends)
+            blocked.update(wall.gates)
+        for opponent in self.opponents:
+            blocked.update(opponent.cells)
+        for hazard in self.hazards:
+            blocked.add((hazard.x, hazard.y))
+        for chip in self.element_chips:
+            blocked.add((chip.x, chip.y))
+        for drop in self.drops:
+            blocked.add((drop.x, drop.y))
+        for crystal in self.crystals:
+            blocked.add((crystal.x, crystal.y))
+        for strong in self.strongs:
+            blocked.add((strong.x, strong.y))
+        zones: list[tuple[float, float, float]] = []
+        for fire in self.fires:
+            zones.append((fire.x, fire.y, fire.radius + 0.5))
+        for pool in self.pools:
+            zones.append((pool.x, pool.y, pool.radius + 0.5))
+        for cloud in self.clouds:
+            if cloud.kind in ("cl2", "br2", "fuel", "toxic", "smoke"):
+                zones.append((cloud.x, cloud.y, cloud.radius + 0.5))
+        for imp in self.impurities:
+            zones.append((imp.x, imp.y, imp.radius + 0.5))
+        if zones:
+            for y in range(self.rows):
+                for x in range(self.cols):
+                    if any(
+                        (x - zx) ** 2 + (y - zy) ** 2 <= r * r for zx, zy, r in zones
+                    ):
+                        blocked.add((x, y))
+        return blocked
 
     def _apply_tier(
         self,
@@ -1752,6 +2372,8 @@ class GameModel:
         hi_frac: float | None = None,
     ) -> None:
         """应用分级截断：一级随机切尾（默认 30%~50%）；二级切 50% 并进入消耗状态。"""
+        if self.revive_grace_timer > 0.0:
+            return
         if self.shield:
             self.shield = False
             self.events.append({"kind": "shield_block", "tier": tier})
@@ -1845,7 +2467,7 @@ class GameModel:
         self.inert_pressure = min(self.inert_pressure, self.pressure)
         if self.partial_pressure >= float(pressure_cfg["max"]) - 1e-9:
             self.pressure_drain_acc += dt * float(pressure_cfg["drain_per_sec"])
-            while self.pressure_drain_acc >= 1.0 and self.state == "running":
+            while self.pressure_drain_acc >= 1.0 and not self._halted():
                 self.pressure_drain_acc -= 1.0
                 self._remove_tail(1)
                 self.events.append({"kind": "pressure_drain"})
@@ -1853,6 +2475,8 @@ class GameModel:
                     return
 
     def _update_timers(self, dt: float) -> None:
+        if self.revive_grace_timer > 0.0:
+            self.revive_grace_timer = max(0.0, self.revive_grace_timer - dt)
         if self.catalyst_timer > 0:
             self.catalyst_timer = max(0.0, self.catalyst_timer - dt)
         if self.hit_cooldown > 0:
@@ -1883,7 +2507,7 @@ class GameModel:
             self.consuming_timer -= dt
             self.consume_tick += dt
             interval = float(self.cfg["gameplay"]["consume_interval"])
-            while self.consume_tick >= interval and self.state == "running":
+            while self.consume_tick >= interval and not self._halted():
                 self.consume_tick -= interval
                 self._remove_tail(
                     int(self.cfg["gameplay"]["consume_segments_per_tick"])
@@ -1891,7 +2515,7 @@ class GameModel:
                 self.events.append({"kind": "consume_tick"})
                 if self._check_length_lost():
                     break
-            if self.consuming_timer <= 0 and self.state == "running":
+            if self.consuming_timer <= 0 and not self._halted():
                 self.consuming_timer = 0.0
                 self.consume_tick = 0.0
                 self.events.append({"kind": "consume_end"})
@@ -1937,7 +2561,7 @@ class GameModel:
                 pair.fuse -= dt
                 if pair.fuse <= 0.0:
                     self._resolve_pair(pair)
-                    if self.state != "running":
+                    if self._halted():
                         kept.extend(pairs[index + 1 :])
                         stopped = True
                         break
@@ -1968,7 +2592,7 @@ class GameModel:
                     pair.fuse = float(kcfg.get("fuse_time", 0.5))
             kept.append(pair)
         self.fh_pairs = kept
-        if stopped or self.state != "running":
+        if stopped or self._halted():
             return
         if self.fh_spawn_timer > 0:
             self.fh_spawn_timer = max(0.0, self.fh_spawn_timer - dt)
@@ -2077,9 +2701,9 @@ class GameModel:
                 return
         elif any(self._in_blast(s.x, s.y, cx, cy, radius) for s in self.segments[1:]):
             self._apply_tier(tier, lo, hi)
-            if self.state != "running":
+            if self._halted():
                 return
-        if self.state == "running":
+        if not self._halted():
             self._trigger_chain(cx, cy, radius)
 
     @staticmethod
@@ -2118,7 +2742,7 @@ class GameModel:
         in_fire = any(
             self._in_blast(head.x, head.y, f.x, f.y, f.radius) for f in self.fires
         )
-        if in_fire and self.state == "running":
+        if in_fire and not self._halted():
             if self.flammable_timer > 0.0 and self.burning_timer <= 0.0:
                 self._ignite_player("fire")
             temp_cfg = self.cfg["temperature"]
@@ -2129,7 +2753,7 @@ class GameModel:
             )
             self.fire_tick_acc += dt
             interval = max(1e-6, float(fire_cfg.get("tick_interval", 0.5)))
-            while self.fire_tick_acc >= interval and self.state == "running":
+            while self.fire_tick_acc >= interval and not self._halted():
                 self.fire_tick_acc -= interval
                 batch = max(1, int(fire_cfg.get("tail_loss", 1)))
                 removed = self._remove_tail(batch)
@@ -2147,7 +2771,7 @@ class GameModel:
             if cloud.kind == "cl2" and self._in_blast(
                 head.x, head.y, cloud.x, cloud.y, cloud.radius
             ):
-                if self.consuming_timer <= 0.0 and self.state == "running":
+                if self.consuming_timer <= 0.0 and not self._halted():
                     self.consuming_timer = float(cl2_cfg.get("cl2_consume", 5.0))
                     self.consume_tick = 0.0
                     self.events.append({"kind": "consume_start", "source": "cl2"})
@@ -2172,11 +2796,11 @@ class GameModel:
             hazard.timer -= dt
             if hazard.timer <= 0.0:
                 self._trigger_hazard(hazard)
-                if self.state != "running":
+                if self._halted():
                     return
 
         # 危险品补货
-        if self.state != "running":
+        if self._halted():
             return
         if self.hazard_spawn_timer > 0:
             self.hazard_spawn_timer = max(0.0, self.hazard_spawn_timer - dt)
@@ -2204,7 +2828,7 @@ class GameModel:
                 tier=int(cfg.get("tier", 1)),
                 temp_delta=float(cfg.get("temp", 0.0)),
             )
-            if self.state != "running":
+            if self._halted():
                 return
             self._add_fire(
                 x, y, float(cfg["fire_radius"]), float(cfg["fire_ttl"]), "alkali"
@@ -2314,7 +2938,7 @@ class GameModel:
                 tier=int(cfg.get("tier", 1)),
                 temp_delta=float(cfg.get("temp", 10.0)),
             )
-            if self.state != "running":
+            if self._halted():
                 return
             smoke_r = float(cfg.get("smoke_radius", 1.8))
             smoke_t = float(cfg.get("smoke_ttl", 1.5))
@@ -2477,7 +3101,7 @@ class GameModel:
 
     def _ignite_fuel_cloud(self, cloud: GasCloud, chained: bool = False) -> None:
         """燃气云爆燃：半径 = 云半径 × blast_factor，一级截断、升温、留火区。"""
-        if self.state != "running":
+        if self._halted():
             return
         cfg = self.cfg["hazards"]["fuel"]
         if chained:
@@ -2492,7 +3116,7 @@ class GameModel:
             temp_delta=float(cfg.get("temp", 6.0)),
             scale=False,
         )
-        if self.state != "running":
+        if self._halted():
             return
         self._ignite_flammable_in_radius(cloud.x, cloud.y, radius, "fuel")
         self._add_fire(
@@ -2541,10 +3165,10 @@ class GameModel:
             if hot:
                 self._evaporate_pool(pool, "heat")
         # 池内腐蚀：蛇头在池内每 corrode_interval 秒掉尾（中毒由 _update_toxicity 叠加）
-        if self._head_in_pool() and self.state == "running":
+        if self._head_in_pool() and not self._halted():
             self.pool_tick += dt
             interval = max(1e-6, float(br2_cfg.get("corrode_interval", 0.5)))
-            while self.pool_tick >= interval and self.state == "running":
+            while self.pool_tick >= interval and not self._halted():
                 self.pool_tick -= interval
                 removed = self._remove_tail(int(br2_cfg.get("tail_loss", 1)))
                 head = self.segments[0]
@@ -2574,7 +3198,7 @@ class GameModel:
             if hot:
                 self.hazards.remove(hazard)
                 self._sublimate_dryice(float(hazard.x), float(hazard.y))
-                if self.state != "running":
+                if self._halted():
                     return
         # 燃气云：被火区或燃烧中的蛇头触及 → 0.3 秒后爆燃
         head = self.segments[0]
@@ -2662,7 +3286,7 @@ class GameModel:
                 drop.fuse -= dt
                 if drop.fuse <= 0.0:
                     self._explode_volatile_drop(drop)
-                    if self.state != "running":
+                    if self._halted():
                         kept.extend(pending[index + 1 :])
                         break
                     continue
@@ -2684,7 +3308,7 @@ class GameModel:
             temp_delta=temp_delta,
             chained=chained,
         )
-        if self.state != "running":
+        if self._halted():
             return
         if drop.ion == "Cr2O7":
             self._add_fire(
@@ -2728,7 +3352,7 @@ class GameModel:
         )
         if hazard.kind == "dryice":
             self._apply_tier(1)
-            if self.state == "running":
+            if not self._halted():
                 self._sublimate_dryice(float(hazard.x), float(hazard.y))
             return
         if hazard.kind == "mn2o7":
@@ -2752,7 +3376,7 @@ class GameModel:
                 }
             )
             self._apply_tier(tier)
-            if self.state == "running":
+            if not self._halted():
                 self.consuming_timer = float(cfg.get("consume", 5.0))
                 self.consume_tick = 0.0
                 self.events.append({"kind": "consume_start", "source": "mn2o7"})
@@ -2760,7 +3384,7 @@ class GameModel:
         elif hazard.kind == "cro3":
             cfg = hz_cfg["cro3"]
             self._apply_tier(int(cfg.get("tier", 2)))
-            if self.state == "running":
+            if not self._halted():
                 pressure_cfg = self.cfg["pressure"]
                 self.pressure = min(
                     float(pressure_cfg["max"]),
@@ -2785,12 +3409,12 @@ class GameModel:
         grow_interval = max(1e-6, float(op_cfg.get("grow_interval", 7.0)))
         max_len = int(op_cfg.get("max_length", 14))
         for opponent in list(self.opponents):
-            if self.state != "running":
+            if self._halted():
                 return
             if opponent not in self.opponents:
                 continue
             self._tick_opponent_vol(opponent, dt)
-            if self.state != "running":
+            if self._halted():
                 return
             if opponent not in self.opponents:
                 continue
@@ -2799,9 +3423,7 @@ class GameModel:
                 continue
             opponent.move_acc += dt
             guard = 0
-            while (
-                opponent.move_acc >= interval and self.state == "running" and guard < 64
-            ):
+            while opponent.move_acc >= interval and not self._halted() and guard < 64:
                 opponent.move_acc -= interval
                 self._opponent_step(opponent)
                 opponent.grow_acc += interval
@@ -2831,6 +3453,9 @@ class GameModel:
         return bool(OPPONENT_IONS.get(ion, {}).get("strong"))
 
     def _medium_enabled(self) -> bool:
+        # 联机对局不启用单机的三态环境（不刷晶体障碍/答题墙/微粒/迷雾）
+        if self.online_role is not None:
+            return False
         return bool(self.cfg.get("medium", {}).get("enabled", True))
 
     def _make_ions(self, length: int) -> list[str]:
@@ -2972,6 +3597,8 @@ class GameModel:
             if other is not opponent:
                 blocked.update(other.cells)
         blocked.update((s.x, s.y) for s in self.segments)
+        if self.rival is not None:
+            blocked.update(self.rival.cells)
         # 固相障碍与未解答题墙（实心墙端 + 门格）都不可穿过
         for obstacle in self.obstacles:
             blocked.add((obstacle.x, obstacle.y))
@@ -3173,23 +3800,67 @@ class GameModel:
         inertia: int = 0,
     ) -> tuple[int, int]:
         if level <= 1:
-            # 标准级：避开一步内明显危险，仍有小概率失误
+            # 轻松级：避开一步内明显危险，仍有小概率失误
             if self.rng.random() < 0.15:
                 return self._legacy_opponent_choice(direction, candidates, straight_ok)
             margin, horizon = 0.0, 0.0
-        else:
+        elif level == 2:
             margin, horizon = 0.6, 1.5
+        else:
+            # 挑战级（Lv.3）：更大危险余量与更远前瞻，三步搜索并避开死角
+            margin, horizon = 1.0, 2.5
         zones = self._opponent_danger_zones(margin, horizon)
         player_head = self.segments[0]
         eyes = (
             player_head.x + self.direction[0],
             player_head.y + self.direction[1],
         )
+        eyes2 = (
+            player_head.x + 2 * self.direction[0],
+            player_head.y + 2 * self.direction[1],
+        )
+
+        def free_cell(x: int, y: int) -> bool:
+            return (
+                0 <= x < self.cols
+                and 0 <= y < self.rows
+                and (x, y) not in body
+                and (x, y) not in blocked
+            )
+
+        def l3_paths(
+            x: int, y: int, d: tuple[int, int], forced: int
+        ) -> tuple[list[int], list[int], int]:
+            """Lv.3 前瞻：返回（第 2、3 步可达格的危险度列表，第二层可达格数）。"""
+            layer2: list[tuple[int, int, tuple[int, int], int]] = []
+            layer2_danger: list[int] = []
+            for nd in ((d,) if forced > 0 else (d, (-d[1], d[0]), (d[1], -d[0]))):
+                x2, y2 = x + nd[0], y + nd[1]
+                if not free_cell(x2, y2):
+                    continue
+                if forced > 0:
+                    f2 = forced - 1
+                else:
+                    f2 = inertia if nd != d else 0
+                layer2.append((x2, y2, nd, f2))
+                layer2_danger.append(self._cell_danger(x2, y2, zones))
+            layer2_cells = {(x2, y2) for x2, y2, _, _ in layer2}
+            layer3_danger: list[int] = []
+            seen3: set[tuple[int, int]] = set()
+            for x2, y2, d2, f2 in layer2:
+                for nd in ((d2,) if f2 > 0 else (d2, (-d2[1], d2[0]), (d2[1], -d2[0]))):
+                    x3, y3 = x2 + nd[0], y2 + nd[1]
+                    if not free_cell(x3, y3):
+                        continue
+                    if (x3, y3) not in seen3:
+                        seen3.add((x3, y3))
+                        layer3_danger.append(self._cell_danger(x3, y3, zones))
+            return layer2_danger, layer3_danger, len(layer2_cells)
 
         def score(d: tuple[int, int]) -> float:
             nx, ny = head[0] + d[0], head[1] + d[1]
             value = 10.0 * self._cell_danger(nx, ny, zones)
-            if level >= 2:
+            if level == 2:
                 follow: list[int] = []
                 if inertia > 0 and d != direction:
                     # 转向后下一步仍须直行（转向惯性）
@@ -3216,6 +3887,25 @@ class GameModel:
                 if (nx, ny) == eyes:
                     value += 8.0
                 value += max(0, 6 - dist) * 0.4
+            elif level >= 3:
+                forced = inertia if (inertia > 0 and d != direction) else 0
+                layer2, layer3, mobility = l3_paths(nx, ny, d, forced)
+                if not layer2:
+                    value += 40.0
+                else:
+                    value += 5.0 * min(layer2)
+                if not layer3:
+                    value += 12.0
+                else:
+                    value += 3.0 * min(layer3)
+                if forced == 0 and mobility == 1:
+                    value += 4.0
+                dist = abs(nx - player_head.x) + abs(ny - player_head.y)
+                if (nx, ny) == eyes:
+                    value += 10.0
+                elif (nx, ny) == eyes2:
+                    value += 8.0
+                value += max(0, 8 - dist) * 0.6
             return value
 
         scored = [(score(d), d) for d in candidates]
@@ -3251,6 +3941,9 @@ class GameModel:
                 self.hit_cooldown = float(self.cfg["opponent"]["hit_cooldown"])
                 self.events.append({"kind": "opponent_hit", "x": head[0], "y": head[1]})
                 self._apply_tier(1)
+                # 仅复活答题冻结期间跳过解体；没有复活时沿用旧行为（阵亡也解体对手）
+                if self.revive_quiz is not None:
+                    return
                 self._shatter_opponent(opponent, skip=head)
                 return
             if idx >= 1 and info.get("strong"):
@@ -3263,6 +3956,8 @@ class GameModel:
             self.hit_cooldown = float(self.cfg["opponent"]["hit_cooldown"])
             self.events.append({"kind": "opponent_hit", "x": head[0], "y": head[1]})
             self._apply_tier(1)
+            if self.revive_quiz is not None:
+                return
             self._shatter_opponent(opponent, skip=head)
             return
 
@@ -3292,6 +3987,7 @@ class GameModel:
         occupied |= {(c.x, c.y) for c in self.crystals}
         occupied |= {(o.x, o.y) for o in self.obstacles}
         occupied |= {(p.x, p.y) for p in self.particles}
+        occupied |= {(c.x, c.y) for c in self.element_chips}
         for wall in self.gate_walls:
             occupied.update(wall.gates)
         occupied |= {(s.x, s.y) for s in self.segments}
@@ -3339,6 +4035,7 @@ class GameModel:
             created += 1
         if opponent in self.opponents:
             self.opponents.remove(opponent)
+        self._add_medium_bonus("kill")
         if self.opponent_respawn_timer <= 0.0:
             self.opponent_respawn_timer = float(self.cfg["opponent"]["respawn_delay"])
         self.events.append(
@@ -3360,6 +4057,7 @@ class GameModel:
         tail = self.segments[-1]
         for _ in range(stolen):
             self.segments.append(Segment(tail.x, tail.y))
+        self._note_medium_growth(stolen)
         self._ensure_vol_timers(opponent)
         opponent.cells = opponent.cells[:idx]
         opponent.ions = opponent.ions[:idx]
@@ -3382,9 +4080,11 @@ class GameModel:
                 "y": tail.y,
             }
         )
+        self._add_medium_bonus("cut")
         if len(opponent.cells) < 2:
             if opponent in self.opponents:
                 self.opponents.remove(opponent)
+            self._add_medium_bonus("kill")
             if self.opponent_respawn_timer <= 0.0:
                 self.opponent_respawn_timer = float(
                     self.cfg["opponent"]["respawn_delay"]
@@ -3432,6 +4132,7 @@ class GameModel:
         tail = self.segments[-1]
         for _ in range(grow):
             self.segments.append(Segment(tail.x, tail.y))
+        self._note_medium_growth(grow)
         gain = self._add_score(int(cfg.get("swallow_score", 2)))
         self.stats["swallows"] += 1
         self.stats["max_length"] = max(
@@ -3632,6 +4333,7 @@ class GameModel:
         self._update_stage()
         self._refresh_level()
         self._check_achievements()
+        self._check_history_event()
 
     def _check_achievements(self) -> None:
         state = self.achievement_state
@@ -3751,6 +4453,8 @@ class GameModel:
                 self.segments.append(Segment(tail.x, tail.y))
             if grow > 0:
                 stats["max_length"] = max(int(stats["max_length"]), len(self.segments))
+                self._note_medium_growth(grow)
+            self._add_medium_bonus("reaction")
             shield = bool(reward.get("shield", False))
             if shield and not self.shield:
                 self.shield = True
@@ -3845,6 +4549,7 @@ class GameModel:
         eq_id = str(eq.get("id"))
         consumed = self._consume_field_particles(eq.get("reactants", {}))
         credits = self._record_equation(eq_id, eq, "assembly")
+        self._add_medium_bonus("reaction")
         effects = eq.get("effects") or {}
         bonus = self._apply_equation_effects(effects)
         gain = self._add_score(int(eq.get("score", 0)) + bonus, reaction=True)
@@ -3866,6 +4571,18 @@ class GameModel:
 
     # ------------------------------------------------------ 三态环境（第五批）
 
+    def _advance_medium_clock(self, dt: float) -> None:
+        """把环境加速折算成额外的相变进程（高温/高压让相变更快）。"""
+        if not self._medium_enabled():
+            return
+        cap = self.medium_progress_cap
+        if cap <= 0.0:
+            return
+        extra = self.medium_time_scale - 1.0
+        if extra <= 0.0:
+            return
+        self._medium_extra = _clamp(self._medium_extra + max(0.0, dt) * extra, 0.0, cap)
+
     def _update_medium(self, dt: float) -> None:
         """按对局时间检测介质阶段变化，并依次执行跨阶段过渡。"""
         if not self._medium_enabled():
@@ -3880,6 +4597,56 @@ class GameModel:
             current = MEDIUM_STAGES[idx]
             self._medium_last = current
             self._enter_medium_stage(current, previous)
+
+    def _add_medium_progress(self, amount: float) -> float:
+        """事件加速相变进程，返回实际增加的进度（气相封顶后为 0）。"""
+        if not self._medium_enabled() or self.state != "running" or amount <= 0.0:
+            return 0.0
+        cap = self.medium_progress_cap
+        before = _clamp(self.time + self._medium_extra + self.medium_bonus, 0.0, cap)
+        self.medium_bonus = min(cap, self.medium_bonus + float(amount))
+        after = _clamp(self.time + self._medium_extra + self.medium_bonus, 0.0, cap)
+        return max(0.0, after - before)
+
+    def _add_medium_bonus(self, kind: str) -> float:
+        """按事件类型推进相变进程：cut / kill / reaction。"""
+        mcfg = self.cfg.get("medium", {})
+        spec = {
+            "cut": ("progress_cut_bonus", 2.0),
+            "kill": ("progress_kill_bonus", 4.0),
+            "reaction": ("progress_reaction_bonus", 2.0),
+        }.get(kind)
+        if spec is None:
+            return 0.0
+        key, default = spec
+        try:
+            amount = float(mcfg.get(key, default))
+        except (TypeError, ValueError):
+            amount = default
+        return self._add_medium_progress(max(0.0, amount))
+
+    def _note_medium_growth(self, count: int) -> float:
+        """蛇身每增长 N 节（默认 4 节）加一份相变进程（默认 +1.5）。"""
+        try:
+            grown = int(count)
+        except (TypeError, ValueError):
+            return 0.0
+        if grown <= 0 or not self._medium_enabled() or self.state != "running":
+            return 0.0
+        mcfg = self.cfg.get("medium", {})
+        try:
+            every = max(1, int(mcfg.get("progress_grow_every", 4)))
+            per = max(0.0, float(mcfg.get("progress_grow_bonus", 1.5)))
+        except (TypeError, ValueError):
+            return 0.0
+        if per <= 0.0:
+            return 0.0
+        self._medium_growth_credit += grown
+        gained = 0.0
+        while self._medium_growth_credit >= every:
+            self._medium_growth_credit -= every
+            gained += self._add_medium_progress(per)
+        return gained
 
     def _enter_medium_stage(self, stage: str, previous: str) -> None:
         self.events.append({"kind": "medium_change", "from": previous, "to": stage})
@@ -3931,7 +4698,9 @@ class GameModel:
     def _refill_particles(self) -> int:
         if not self._medium_enabled():
             return 0
-        target = max(0, int(self.cfg.get("medium", {}).get("particle_target", 10)))
+        target = self._scaled_count(
+            self.cfg.get("medium", {}).get("particle_target", 10)
+        )
         added = 0
         while len(self.particles) < target and added < target + 4:
             if not self._spawn_particle():
@@ -3966,7 +4735,7 @@ class GameModel:
         if not self._medium_enabled():
             return
         mcfg = self.cfg.get("medium", {})
-        count = max(0, int(mcfg.get("obstacle_count", 12)))
+        count = self._scaled_count(mcfg.get("obstacle_count", 12))
         min_dist = int(mcfg.get("obstacle_min_distance", 4))
         spacing = max(1, int(mcfg.get("obstacle_spacing", 2)))
         for _ in range(count):
@@ -4161,6 +4930,7 @@ class GameModel:
                     "gate": gate_idx,
                     "grow": grow,
                     "score": gain,
+                    "qid": question.id if question is not None else "",
                 }
             )
         else:
@@ -4325,12 +5095,14 @@ class GameModel:
         max_extra = max(0, int(mcfg.get("split_max_extra", 3)))
         count = int(op_cfg["count"])
         head_run = runs[0] if runs and runs[0][0] == 0 else []
+        removed_original = False
         if head_run:
             new_cells = [cells[i] for i in head_run]
             new_ions = [ions[i] for i in head_run]
             new_timers = [timers[i] for i in head_run]
             if len(new_cells) < 2:
                 self.opponents.remove(opponent)
+                removed_original = True
                 if self.opponent_respawn_timer <= 0.0:
                     self.opponent_respawn_timer = float(op_cfg["respawn_delay"])
             else:
@@ -4342,6 +5114,7 @@ class GameModel:
         else:
             if opponent in self.opponents:
                 self.opponents.remove(opponent)
+                removed_original = True
             if self.opponent_respawn_timer <= 0.0:
                 self.opponent_respawn_timer = float(op_cfg["respawn_delay"])
         created = 0
@@ -4373,6 +5146,10 @@ class GameModel:
                     "count": created,
                 }
             )
+        # 击毁对手推进进程；整条被消灭且未分裂出残段时再给击毁加成
+        self._add_medium_bonus("cut")
+        if removed_original and created == 0:
+            self._add_medium_bonus("kill")
 
     def _tick_opponent_regrow(self, opponent: OpponentSnake, dt: float) -> None:
         """被炸断后再生：每 regrow_interval 秒长回一节（受 max_length 限制）。"""
@@ -4455,12 +5232,182 @@ class GameModel:
             self.stats["max_length"] = max(
                 int(self.stats["max_length"]), len(self.segments)
             )
+            self._note_medium_growth(added)
         return added
 
     # ------------------------------------------------------------------ 场地与生成
 
+    def _scaled_count(self, raw: float, hard_max: int | None = None) -> int:
+        """按地图面积比例放大场上目标数量（同屏密度与旧 36×22 棋盘一致）。"""
+        value = int(round(max(0.0, float(raw)) * self.density))
+        return value if hard_max is None else min(value, int(hard_max))
+
+    def _update_element_chips(self, dt: float) -> None:
+        ccfg = self.cfg.get("collection", {})
+        if not bool(ccfg.get("element_crystals", False)):
+            return
+        max_active = self._scaled_count(ccfg.get("element_max_active", 2))
+        if len(self.element_chips) >= max_active:
+            return
+        self._element_spawn_timer -= dt
+        if self._element_spawn_timer > 0.0:
+            return
+        interval = max(0.5, float(ccfg.get("element_spawn_interval", 10.0)))
+        self._element_spawn_timer = interval
+        self._spawn_element_chip()
+
+    def _pick_element_chip_z(self) -> int | None:
+        lit: set[int] = set()
+        state = self.achievement_state
+        if isinstance(state, dict):
+            coll = state.get("collection")
+            if isinstance(coll, dict) and isinstance(coll.get("elements"), dict):
+                for key in coll["elements"]:
+                    try:
+                        lit.add(int(key))
+                    except (TypeError, ValueError):
+                        continue
+        pool: list[int] = []
+        weights: list[float] = []
+        for z in science.CORE_ELEMENTS:
+            pool.append(int(z))
+            weights.append(1.0 if int(z) in lit else 3.0)
+        evt = self.current_event
+        if evt is not None:
+            for z in evt.elements:
+                z = int(z)
+                if z in science.CORE_SET or z in pool:
+                    continue
+                pool.append(z)
+                weights.append(0.3 if z in lit else 3.0)
+        if not pool:
+            return None
+        return int(self._science_rng.choices(pool, weights=weights, k=1)[0])
+
+    def _spawn_element_chip(self, z: int | None = None) -> bool:
+        free = self._free_cells()
+        if not free:
+            return False
+        if z is None:
+            z = self._pick_element_chip_z()
+        if z is None:
+            return False
+        head = self.segments[0]
+        far = [c for c in free if abs(c[0] - head.x) + abs(c[1] - head.y) >= 4] or free
+        x, y = self._science_rng.choice(far)
+        self.element_chips.append(FieldItem("element", str(int(z)), x, y))
+        return True
+
+    def _collect_element(self, z: int, x: int, y: int) -> None:
+        if not 1 <= int(z) <= 118:
+            return
+        item = science.element(int(z))
+        symbol = item.symbol if item is not None else str(int(z))
+        gain = self._add_score(
+            int(self.cfg.get("collection", {}).get("element_score", 1))
+        )
+        self.run_elements.add(int(z))
+        self.stats["elements_collected"] = (
+            int(self.stats.get("elements_collected", 0)) + 1
+        )
+        new = False
+        state = self.achievement_state
+        if isinstance(state, dict):
+            new = achievements.record_element(state, int(z))
+        self.events.append(
+            {
+                "kind": "element_collect",
+                "z": int(z),
+                "symbol": symbol,
+                "x": x,
+                "y": y,
+                "score": gain,
+                "new": bool(new),
+            }
+        )
+        self._check_history_event()
+
+    def _pick_history_event(self) -> None:
+        self.current_event = None
+        self.history_triggered = False
+        if not bool(self.cfg.get("collection", {}).get("history_enabled", False)):
+            return
+        if not science.HISTORY_EVENTS:
+            return
+        seen: set[str] = set()
+        state = self.achievement_state
+        if isinstance(state, dict):
+            coll = state.get("collection")
+            if isinstance(coll, dict) and isinstance(coll.get("events"), dict):
+                seen = {str(k) for k in coll["events"]}
+        unseen = [e for e in science.HISTORY_EVENTS if e.id not in seen]
+        pool = unseen or list(science.HISTORY_EVENTS)
+        self.current_event = self._science_rng.choice(pool)
+
+    def _check_history_event(self) -> None:
+        evt = self.current_event
+        if evt is None or self.history_triggered or self._halted():
+            return
+        if (
+            self.time < evt.min_time
+            or self.score < evt.min_score
+            or self.level < evt.min_level
+        ):
+            return
+        hits = len(self.run_elements.intersection(evt.elements))
+        if hits < int(evt.required_hits):
+            return
+        self.history_triggered = True
+        state = self.achievement_state
+        lit: set[int] = set()
+        if isinstance(state, dict):
+            coll = state.get("collection")
+            if isinstance(coll, dict) and isinstance(coll.get("elements"), dict):
+                for key in coll["elements"]:
+                    try:
+                        lit.add(int(key))
+                    except (TypeError, ValueError):
+                        continue
+        noncore = [
+            z for z in evt.elements if z not in science.CORE_SET and z not in lit
+        ]
+        core = [z for z in evt.elements if z in science.CORE_SET and z not in lit]
+        reward: int | None = None
+        if noncore:
+            reward = int(self._science_rng.choice(noncore))
+        elif core:
+            reward = int(self._science_rng.choice(core))
+        reward_new = False
+        if reward is not None:
+            if isinstance(state, dict):
+                reward_new = achievements.record_element(state, reward)
+                if not reward_new:
+                    reward = None
+            else:
+                reward_new = True
+            if reward is not None:
+                self.run_elements.add(reward)
+        new_event = True
+        if isinstance(state, dict):
+            new_event = achievements.record_event(state, evt.id)
+        head = self.segments[0] if self.segments else None
+        self.events.append(
+            {
+                "kind": "history_event",
+                "event": evt.id,
+                "year": evt.year,
+                "reward": reward,
+                "reward_new": bool(reward_new),
+                "new": bool(new_event),
+                "x": head.x if head is not None else 0,
+                "y": head.y if head is not None else 0,
+            }
+        )
+
     def _occupied_cells(self) -> set[tuple[int, int]]:
         occupied = {(s.x, s.y) for s in self.segments}
+        if self.rival is not None:
+            occupied.update(self.rival.cells)
         occupied |= {(f.x, f.y) for f in self.foods}
         occupied |= {(s.x, s.y) for s in self.strongs}
         occupied |= {(h.x, h.y) for h in self.hazards}
@@ -4468,6 +5415,7 @@ class GameModel:
         occupied |= {(c.x, c.y) for c in self.crystals}
         occupied |= {(o.x, o.y) for o in self.obstacles}
         occupied |= {(p.x, p.y) for p in self.particles}
+        occupied |= {(c.x, c.y) for c in self.element_chips}
         for wall in self.gate_walls:
             occupied.update(wall.gates)
             occupied.update(wall.ends)
@@ -4506,7 +5454,12 @@ class GameModel:
         min_dist = int(self.cfg["spawn"]["min_food_distance"])
         head = self.segments[0]
         far = [c for c in free if abs(c[0] - head.x) + abs(c[1] - head.y) >= min_dist]
-        type_id = self._weighted_choice(self.cfg["spawn"]["food_weights"])
+        weights = (
+            self._online_food_weights()
+            if self.online_role is not None
+            else self.cfg["spawn"]["food_weights"]
+        )
+        type_id = self._weighted_choice(weights)
         if type_id is None or type_id not in self.cfg["groups"]:
             return False
         x, y = self.rng.choice(far or free)
@@ -4599,12 +5552,13 @@ class GameModel:
         return True
 
     def _spawn_initial_objects(self) -> None:
+        self._pick_history_event()
         self._spawn_gate_walls()
         self._spawn_initial_obstacles()
-        for _ in range(int(self.cfg["spawn"]["food_target"])):
+        for _ in range(self._scaled_count(self.cfg["spawn"]["food_target"])):
             if not self._spawn_food():
                 break
-        for _ in range(int(self.cfg["spawn"]["strong_target"])):
+        for _ in range(self._scaled_count(self.cfg["spawn"]["strong_target"])):
             if not self._spawn_strong():
                 break
         for _ in range(int(self.cfg["fh"]["initial_pairs"])):
@@ -4622,3 +5576,816 @@ class GameModel:
             if not self._spawn_hazard():
                 break
         self.hazard_spawn_timer = float(self.cfg["hazards"].get("spawn_delay", 4.0))
+
+    # ------------------------------------------------------------ 联机对战（online）
+
+    def _online_food_weights(self) -> dict[str, Any]:
+        """联机只保留能加分加长的普通基：剔除成长<=0 或带特殊效果的基团。"""
+        groups = self.cfg["groups"]
+        out: dict[str, Any] = {}
+        for gid, weight in self.cfg["spawn"]["food_weights"].items():
+            gdef = groups.get(gid)
+            if not isinstance(gdef, dict):
+                continue
+            if int(gdef.get("grow", 1)) <= 0:
+                continue
+            if gdef.get("effect") not in (None, "", "inert"):
+                continue
+            out[gid] = weight
+        return out
+
+    def _init_online(self) -> None:
+        """联机初始化：清掉单机专属对象，镜像摆好两条同长蛇、障碍、基团与接触危险品。"""
+        self._episodes_enabled = False
+        self.episode_kind = None
+        self.history_triggered = True
+        self.current_event = None
+        self.gate_walls = []
+        self.fh_pairs = []
+        self.node = None
+        self.opponents = []
+        self.drops = []
+        self.crystals = []
+        self.particles = []
+        self.element_chips = []
+        self.pools = []
+        self.impurities = []
+        self.explosions = []
+        self.clouds = []
+        self.fires = []
+        self.hazards = []
+        self.obstacles = []
+        self.pending_bursts = []
+        head = self.segments[0]
+        rx = self.cols - 1 - head.x
+        rival_segs = [Segment(rx + i, head.y) for i in range(self.length)]
+        self.rival = RivalSnake(segments=rival_segs, direction=DIR_LEFT)
+        mcfg = self.cfg.get("medium", {})
+        count = self._scaled_count(mcfg.get("obstacle_count", 12))
+        min_dist = int(mcfg.get("obstacle_min_distance", 4))
+        spacing = max(1, int(mcfg.get("obstacle_spacing", 2)))
+        for _ in range(count):
+            self._spawn_online_obstacle(min_dist, spacing)
+        for _ in range(self._scaled_count(self.cfg["spawn"]["food_target"])):
+            if not self._spawn_food():
+                break
+        for _ in range(self._scaled_count(self.cfg["spawn"]["strong_target"])):
+            if not self._spawn_strong():
+                break
+        hz_cfg = self.cfg["hazards"]
+        for _ in range(max(0, int(hz_cfg.get("initial", 0)))):
+            if not self._spawn_contact_hazard():
+                break
+        self.hazard_spawn_timer = float(hz_cfg.get("spawn_delay", 4.0))
+        op_cfg = self.cfg.get("online", {})
+        if self.online_role == "host":
+            # 敌人蛇由房主模拟并同步；加入者端完全依赖快照
+            for _ in range(max(0, int(op_cfg.get("opponent_count", 2)))):
+                if not self._spawn_opponent():
+                    break
+
+    def _spawn_online_obstacle(self, min_dist: int, spacing: int) -> bool:
+        """联机障碍：与两条蛇的蛇头保持 min_dist，障碍之间保持 spacing。"""
+        free = self._free_cells()
+        head = self.segments[0]
+        rhead = self.rival.head if self.rival is not None else None
+        candidates: list[tuple[int, int]] = []
+        for c in free:
+            if abs(c[0] - head.x) + abs(c[1] - head.y) < min_dist:
+                continue
+            if rhead is not None and (
+                abs(c[0] - rhead.x) + abs(c[1] - rhead.y) < min_dist
+            ):
+                continue
+            if any(
+                max(abs(c[0] - o.x), abs(c[1] - o.y)) < spacing for o in self.obstacles
+            ):
+                continue
+            candidates.append(c)
+        if not candidates:
+            return False
+        x, y = self.rng.choice(candidates)
+        self.obstacles.append(Obstacle(x, y, self.rng.randrange(3)))
+        return True
+
+    def _spawn_contact_hazard(self) -> bool:
+        """联机危险品：只刷接触型（Mn2O7 / CrO3 / 干冰），远离两条蛇的蛇头。"""
+        free = self._free_cells()
+        if not free:
+            return False
+        head = self.segments[0]
+        rhead = self.rival.head if self.rival is not None else None
+        far = []
+        for c in free:
+            if abs(c[0] - head.x) + abs(c[1] - head.y) < ONLINE_MIN_HAZARD_DIST:
+                continue
+            if rhead is not None and (
+                abs(c[0] - rhead.x) + abs(c[1] - rhead.y) < ONLINE_MIN_HAZARD_DIST
+            ):
+                continue
+            far.append(c)
+        if not far:
+            return False
+        kind = self.rng.choice(ONLINE_CONTACT_HAZARDS)
+        type_id = self.rng.choice(HAZARD_TYPES[kind])
+        x, y = self.rng.choice(far)
+        self.hazards.append(HazardItem(kind, type_id, x, y, -1.0))
+        return True
+
+    def _online_speed(self, eaten: int) -> float:
+        """联机速度阶梯：双方各按已吃数量提速，规则同单机基础速度。
+
+        双方共用同一对局时钟，因此时间提速对两边完全对等（不加 AI 蛇）。
+        """
+        gameplay = self.cfg["gameplay"]
+        base = float(gameplay["base_speed"]) + (
+            int(eaten) // int(gameplay["speed_step_every"])
+        ) * float(gameplay["speed_step"])
+        return min(base, float(gameplay["max_speed"])) * self._speed_ramp_mult()
+
+    def queue_rival_direction(self, dx: int, dy: int) -> bool:
+        """主机端缓存加入者的转向输入（规则同 queue_direction）。"""
+        if self.rival is None:
+            return False
+        direction = (int(dx), int(dy))
+        if direction not in DIRECTIONS:
+            return False
+        rival = self.rival
+        if len(rival.pending_dirs) >= 2:
+            return False
+        last = rival.pending_dirs[-1] if rival.pending_dirs else rival.direction
+        if direction == last or _is_opposite(direction, last):
+            return False
+        rival.pending_dirs.append(direction)
+        return True
+
+    @staticmethod
+    def _online_take_dir(
+        pending: deque[tuple[int, int]], current: tuple[int, int]
+    ) -> tuple[int, int]:
+        while pending:
+            direction = pending.popleft()
+            if direction != current and not _is_opposite(direction, current):
+                return direction
+        return current
+
+    def _update_online(self, dt: float) -> None:
+        """联机推进：只有房主端跑规则（加入者端由快照驱动，这里直接返回）。"""
+        if self.online_role != "host":
+            return
+        rival = self.rival
+        if rival is None:
+            return
+        if self.revive_quiz is not None:
+            # 联机复活考核期间冻结双方推进，只扣答题倒计时
+            self.quiz_timer = max(0.0, self.quiz_timer - dt)
+            if self.quiz_timer <= 0.0:
+                self.skip_quiz("timeout")
+            return
+        self.time += dt
+        hz_cfg = self.cfg["hazards"]
+        max_active = max(0, int(hz_cfg.get("max_active", 2)))
+        interval = float(hz_cfg.get("spawn_interval", 7.0))
+        if len(self.hazards) < max_active:
+            self.hazard_spawn_timer -= dt
+            if self.hazard_spawn_timer <= 0.0:
+                if self._spawn_contact_hazard():
+                    self.hazard_spawn_timer = interval
+                else:
+                    self.hazard_spawn_timer = 0.5
+        else:
+            self.hazard_spawn_timer = interval
+        self._update_online_opponents(dt)
+        self.move_acc += dt * self._online_speed(self.eaten_count)
+        rival.move_acc += dt * self._online_speed(rival.eaten_count)
+        guard = 0
+        while guard < 64:
+            guard += 1
+            host_ready = self.move_acc >= 1.0
+            rival_ready = rival.move_acc >= 1.0
+            if not host_ready and not rival_ready:
+                break
+            crashed: dict[str, str] = {}
+            if host_ready:
+                self.move_acc -= 1.0
+                reason = self._online_step_player()
+                if reason is not None:
+                    crashed["host"] = reason
+            if rival_ready:
+                rival.move_acc -= 1.0
+                reason = self._online_step_rival()
+                if reason is not None:
+                    crashed["guest"] = reason
+            if crashed:
+                self._handle_online_crash(crashed)
+                break
+
+    def _update_online_opponents(self, dt: float) -> None:
+        """联机敌人蛇：房主端按单机同一套 AI 推进，数量由 online 配置决定。"""
+        cfg = self.cfg.get("online", {})
+        target = max(0, int(cfg.get("opponent_count", 2)))
+        if len(self.opponents) < target:
+            self.opponent_respawn_timer -= dt
+            if self.opponent_respawn_timer <= 0.0:
+                delay = 0.8 if self._spawn_opponent() else 0.5
+                self.opponent_respawn_timer = delay
+        interval = self.opponent_interval
+        op_cfg = self.cfg["opponent"]
+        grow_interval = max(1e-6, float(op_cfg.get("grow_interval", 7.0)))
+        max_len = int(op_cfg.get("max_length", 14))
+        for opponent in list(self.opponents):
+            opponent.move_acc += dt
+            guard = 0
+            while opponent.move_acc >= interval and guard < 64:
+                opponent.move_acc -= interval
+                self._opponent_step(opponent)
+                opponent.grow_acc += interval
+                if opponent.grow_acc >= grow_interval and len(opponent.cells) < max_len:
+                    opponent.grow_acc -= grow_interval
+                    opponent.growing += 1
+                guard += 1
+
+    def _online_opponent_cells(self) -> set[tuple[int, int]]:
+        """联机敌人蛇占据的所有格子（撞上按出局处理）。"""
+        cells: set[tuple[int, int]] = set()
+        for opponent in self.opponents:
+            cells.update(opponent.cells)
+        return cells
+
+    def _online_step_player(self) -> str | None:
+        """房主蛇走一格；撞墙/自撞/撞对方/障碍/危险品返回原因，正常返回 None。"""
+        rival = self.rival
+        if rival is None:
+            return None
+        self.direction = self._online_take_dir(self.pending_dirs, self.direction)
+        head = self.segments[0]
+        nx = head.x + self.direction[0]
+        ny = head.y + self.direction[1]
+        if nx < 0 or ny < 0 or nx >= self.cols or ny >= self.rows:
+            return "wall"
+        body = {(s.x, s.y) for s in self.segments[:-1]}
+        if (nx, ny) in body:
+            return "self"
+        if (nx, ny) in set(rival.cells):
+            return "rival"
+        if (nx, ny) in self._online_opponent_cells():
+            return "opponent"
+        if self._obstacle_at(nx, ny) is not None:
+            return "obstacle"
+        hazard = self._pop_contact_hazard(nx, ny)
+        if hazard is not None:
+            self.events.append(
+                {
+                    "kind": "online_hazard",
+                    "who": "host",
+                    "hazard": hazard.kind,
+                    "type": hazard.type_id,
+                    "x": nx,
+                    "y": ny,
+                }
+            )
+            return "hazard"
+        tail = self.segments.pop()
+        self.segments.insert(0, Segment(nx, ny))
+        food = self._pop_item_at(self.foods, nx, ny)
+        if food is not None:
+            self._online_eat_food("host", food, nx, ny, tail)
+        else:
+            strong = self._pop_item_at(self.strongs, nx, ny)
+            if strong is not None:
+                self._online_eat_strong("host", strong, nx, ny, tail)
+        return None
+
+    def _online_step_rival(self) -> str | None:
+        """加入者蛇走一格（房主端模拟）；出局返回原因，正常返回 None。"""
+        rival = self.rival
+        if rival is None:
+            return None
+        rival.direction = self._online_take_dir(rival.pending_dirs, rival.direction)
+        head = rival.segments[0]
+        nx = head.x + rival.direction[0]
+        ny = head.y + rival.direction[1]
+        if nx < 0 or ny < 0 or nx >= self.cols or ny >= self.rows:
+            return "wall"
+        own = {(s.x, s.y) for s in rival.segments[:-1]}
+        if (nx, ny) in own:
+            return "self"
+        if (nx, ny) in {(s.x, s.y) for s in self.segments}:
+            return "rival"
+        if (nx, ny) in self._online_opponent_cells():
+            return "opponent"
+        if self._obstacle_at(nx, ny) is not None:
+            return "obstacle"
+        hazard = self._pop_contact_hazard(nx, ny)
+        if hazard is not None:
+            self.events.append(
+                {
+                    "kind": "online_hazard",
+                    "who": "guest",
+                    "hazard": hazard.kind,
+                    "type": hazard.type_id,
+                    "x": nx,
+                    "y": ny,
+                }
+            )
+            return "hazard"
+        tail = rival.segments.pop()
+        rival.segments.insert(0, Segment(nx, ny))
+        food = self._pop_item_at(self.foods, nx, ny)
+        if food is not None:
+            self._online_eat_food("guest", food, nx, ny, tail)
+        else:
+            strong = self._pop_item_at(self.strongs, nx, ny)
+            if strong is not None:
+                self._online_eat_strong("guest", strong, nx, ny, tail)
+        return None
+
+    def _online_eat_food(
+        self, who: str, food: FieldItem, nx: int, ny: int, tail: Segment
+    ) -> None:
+        gdef = self.cfg["groups"].get(food.type_id, {})
+        score = int(gdef.get("score", 1))
+        grow = max(1, int(gdef.get("grow", 1)))
+        tag = food.type_id if gdef.get("attach") in ("main", "side") else None
+        target = self.segments
+        if who == "guest":
+            if self.rival is None:
+                return
+            target = self.rival.segments
+        for index in range(grow):
+            target.append(Segment(tail.x, tail.y, tag if index == 0 else None, None))
+        if who == "host":
+            self.score += score
+            self.eaten_count += 1
+        elif self.rival is not None:
+            self.rival.score += score
+            self.rival.eaten_count += 1
+        self.stats["food_eaten"] = int(self.stats.get("food_eaten", 0)) + 1
+        self.events.append(
+            {
+                "kind": "online_eat",
+                "who": who,
+                "group": food.type_id,
+                "x": nx,
+                "y": ny,
+                "score": score,
+                "grow": grow,
+            }
+        )
+        self._spawn_food()
+
+    def _online_eat_strong(
+        self, who: str, strong: FieldItem, nx: int, ny: int, tail: Segment
+    ) -> None:
+        sdef = self.cfg["strongs"].get(strong.type_id, {})
+        tier = max(1, int(sdef.get("tier", 1)))
+        gain = 2 * tier + 1
+        grow = tier
+        target = self.segments
+        if who == "guest":
+            if self.rival is None:
+                return
+            target = self.rival.segments
+        for _ in range(grow):
+            target.append(Segment(tail.x, tail.y))
+        if who == "host":
+            self.score += gain
+            self.eaten_count += 1
+        elif self.rival is not None:
+            self.rival.score += gain
+            self.rival.eaten_count += 1
+        self.stats["strong_eaten"] = int(self.stats.get("strong_eaten", 0)) + 1
+        self.events.append(
+            {
+                "kind": "online_strong",
+                "who": who,
+                "type": strong.type_id,
+                "x": nx,
+                "y": ny,
+                "score": gain,
+                "grow": grow,
+            }
+        )
+        self._spawn_strong()
+
+    def _resolve_online_crash(self, crashed: dict[str, str]) -> None:
+        """结算出局：一方出局另一方胜；同拍同时出局按分数判胜，同分平局。"""
+        if self.state != "running" or self.online_role != "host":
+            return
+        rival = self.rival
+        self.online_dead = set(crashed)
+        if "host" in crashed and "guest" in crashed:
+            host_score = int(self.score)
+            guest_score = int(rival.score) if rival is not None else 0
+            if host_score > guest_score:
+                winner, reason = "host", crashed["guest"]
+            elif guest_score > host_score:
+                winner, reason = "guest", crashed["host"]
+            else:
+                winner, reason = "draw", "draw"
+        elif "host" in crashed:
+            winner, reason = "guest", crashed["host"]
+        else:
+            winner, reason = "host", crashed["guest"]
+        self.online_winner = winner
+        self.online_reason = reason
+        self.state = "game_over"
+        self.won = winner == "host"
+        self.game_over_reason = reason
+        if rival is not None:
+            rival.alive = "guest" not in self.online_dead
+        self.events.append({"kind": "online_over", "winner": winner, "reason": reason})
+
+    # ------------------------------------------------------ 联机复活考核（R1）
+
+    def _online_revive_limit(self) -> int:
+        quiz_cfg = self.cfg.get("quiz", {})
+        if not bool(quiz_cfg.get("revive_enabled", False)):
+            return 0
+        return max(0, int(quiz_cfg.get("revive_max_per_run", 1)))
+
+    def _online_can_revive(self, who: str) -> bool:
+        limit = self._online_revive_limit()
+        if limit <= 0:
+            return False
+        if who == "host":
+            return self.revive_used < limit
+        rival = self.rival
+        return rival is not None and int(rival.revive_used) < limit
+
+    def _handle_online_crash(self, crashed: dict[str, str]) -> None:
+        """联机出局处理：还有复活机会的玩家先进入答题复活，其余直接判出局。
+
+        撞墙/自撞/撞对方蛇身/障碍/危险品/敌人蛇全部走同一套判定，联机不再有任何
+        「直接判负」的截断式出局；答题失败（或已用完机会）才真正出局。
+        """
+        if self.state != "running" or self.online_role != "host" or not crashed:
+            return
+        self.online_crash_pending = dict(crashed)
+        queue = [
+            who
+            for who in ("host", "guest")
+            if who in crashed and self._online_can_revive(who)
+        ]
+        self.online_dead_now = {
+            who: reason for who, reason in crashed.items() if who not in queue
+        }
+        if not queue:
+            self._online_settle_crash()
+            return
+        who = queue.pop(0)
+        self.online_revive_queue = queue
+        self._begin_online_revive(who, crashed[who])
+
+    def _begin_online_revive(self, who: str, reason: str) -> None:
+        quiz_cfg = self.cfg.get("quiz", {})
+        if not self._quiz_bank:
+            self._quiz_bank = quiz.build_bank(self.cfg, self._science_rng)
+        total = max(1, int(quiz_cfg.get("revive_total", 3)))
+        needed = min(total, max(1, int(quiz_cfg.get("revive_needed", 2))))
+        seconds = max(1.0, float(quiz_cfg.get("revive_time_seconds", 12.0)))
+        questions = quiz.pick_many(
+            self._quiz_bank, self._quiz_used, self._science_rng, total
+        )
+        if not questions:
+            self.online_dead_now[who] = reason
+            self.online_revive_queue = []
+            self._online_settle_crash()
+            return
+        if who == "host":
+            self.revive_used += 1
+        elif self.rival is not None:
+            self.rival.revive_used += 1
+        self.revive_quiz = {
+            "questions": questions,
+            "index": 0,
+            "correct": 0,
+            "wrong": 0,
+            "needed": needed,
+            "total": len(questions),
+            "time_seconds": seconds,
+            "reason": reason,
+            "who": who,
+            "online": True,
+        }
+        self.quiz_time_limit = seconds
+        self.quiz_timer = seconds
+        head = self._online_head(who)
+        self.events.append(
+            {
+                "kind": "revive_prompt",
+                "who": who,
+                "reason": reason,
+                "total": len(questions),
+                "needed": needed,
+                "seconds": seconds,
+                "x": head[0] if head is not None else 0,
+                "y": head[1] if head is not None else 0,
+            }
+        )
+
+    def _continue_online_revive(self, origin: str) -> None:
+        """一次复活成功后：继续处理同拍出局的另一方，或结束本轮判定。"""
+        if self.online_revive_queue:
+            nxt = self.online_revive_queue.pop(0)
+            reason = self.online_crash_pending.get(nxt, origin)
+            self._begin_online_revive(nxt, reason)
+            return
+        self._online_settle_crash()
+
+    def _online_settle_crash(self) -> None:
+        """本轮复活结算：仍有玩家确认出局则按原有联机规则判定胜负。"""
+        dead = dict(self.online_dead_now)
+        self.online_dead_now = {}
+        self.online_revive_queue = []
+        self.online_crash_pending = {}
+        if not dead:
+            return
+        self._resolve_online_crash(dead)
+
+    def _restore_online_revive(self, who: str) -> None:
+        """联机复活：把该玩家的蛇放回安全格，恢复保底长度并留出保护时间。"""
+        quiz_cfg = self.cfg.get("quiz", {})
+        min_length = max(1, int(quiz_cfg.get("revive_min_length", 6)))
+        target = max(min_length, int(getattr(self, "_initial_length", min_length)))
+        target = min(target, max(1, self.cols - 2))
+        blocked = self._revive_blocked_cells()
+        if self.rival is not None:
+            blocked.update(self.rival.cells)
+        blocked.update((s.x, s.y) for s in self.segments)
+        candidates: list[tuple[int, int]] = []
+        for y in range(self.rows):
+            for x0 in range(target - 1, self.cols):
+                cells = [(x0 - i, y) for i in range(target)]
+                if any(c in blocked for c in cells):
+                    continue
+                candidates.append((x0, y))
+        if not candidates:
+            return
+        x0, y0 = self._science_rng.choice(candidates)
+        segments = [Segment(x0 - i, y0) for i in range(target)]
+        if who == "host":
+            self.segments = segments
+            self.direction = DIR_RIGHT
+            self.pending_dirs.clear()
+            self.move_acc = 0.0
+            self.forced_straight = 0
+        elif self.rival is not None:
+            self.rival.segments = segments
+            self.rival.direction = DIR_RIGHT
+            self.rival.pending_dirs.clear()
+            self.rival.move_acc = 0.0
+        self.revive_grace_timer = max(
+            0.0, float(quiz_cfg.get("revive_grace_seconds", 3.0))
+        )
+
+    def online_forfeit(self) -> None:
+        """房主主动认输：判加入者胜（原因 forfeit）。"""
+        if self.online_role != "host" or self.state != "running":
+            return
+        self._resolve_online_crash({"host": "forfeit"})
+
+    def online_forfeit_guest(self) -> None:
+        """加入者认输或掉线（仅房主端有效）：判房主胜。"""
+        if self.online_role != "host" or self.state != "running":
+            return
+        self._resolve_online_crash({"guest": "forfeit"})
+
+    def snapshot(self) -> dict[str, Any]:
+        """房主端生成广播快照：蛇身、食物、强化基、危险品、障碍、分数与状态。"""
+        rival = self.rival
+        host_view = {
+            "segs": [[s.x, s.y, s.group] for s in self.segments],
+            "dir": [self.direction[0], self.direction[1]],
+            "score": int(self.score),
+            "eaten": int(self.eaten_count),
+            "alive": "host" not in self.online_dead,
+        }
+        if rival is not None:
+            guest_view = {
+                "segs": [[s.x, s.y, s.group] for s in rival.segments],
+                "dir": [rival.direction[0], rival.direction[1]],
+                "score": int(rival.score),
+                "eaten": int(rival.eaten_count),
+                "alive": bool(rival.alive),
+            }
+        else:
+            guest_view = {
+                "segs": [],
+                "dir": [1, 0],
+                "score": 0,
+                "eaten": 0,
+                "alive": False,
+            }
+        return {
+            "time": round(float(self.time), 3),
+            "state": self.state,
+            "winner": self.online_winner,
+            "reason": self.online_reason,
+            "host": host_view,
+            "guest": guest_view,
+            "foods": [[f.type_id, f.x, f.y] for f in self.foods],
+            "strongs": [[s.type_id, s.x, s.y] for s in self.strongs],
+            "hazards": [[h.kind, h.type_id, h.x, h.y] for h in self.hazards],
+            "obstacles": [[o.x, o.y, o.variant] for o in self.obstacles],
+            "opponents": [
+                [[[c[0], c[1]] for c in op.cells], list(op.ions)]
+                for op in self.opponents
+            ],
+            "env": self.environment,
+            "quiz": self._online_quiz_payload(),
+        }
+
+    @staticmethod
+    def _online_opponents_from_snapshot(raw: Any) -> list[OpponentSnake]:
+        """从快照重建敌人蛇：[[[x,y]…], [ion…]] 形式，方向由头两节推出。"""
+        result: list[OpponentSnake] = []
+        for item in raw if isinstance(raw, list) else []:
+            if not isinstance(item, (list, tuple)) or len(item) < 2:
+                continue
+            cells_raw = item[0]
+            cells: list[tuple[int, int]] = []
+            for c in cells_raw if isinstance(cells_raw, (list, tuple)) else []:
+                if isinstance(c, (list, tuple)) and len(c) >= 2:
+                    cells.append((int(c[0]), int(c[1])))
+            if not cells:
+                continue
+            ions_raw = item[1]
+            ions = (
+                [str(i) for i in ions_raw]
+                if isinstance(ions_raw, (list, tuple))
+                else []
+            )
+            if len(ions) != len(cells):
+                ions = [OPPONENT_ION_ORDER[0]] * len(cells)
+            if len(cells) >= 2:
+                dx = cells[0][0] - cells[1][0]
+                dy = cells[0][1] - cells[1][1]
+                direction = (dx, dy) if (dx, dy) in DIRECTIONS else DIR_RIGHT
+            else:
+                direction = DIR_RIGHT
+            result.append(OpponentSnake(cells=cells, ions=ions, direction=direction))
+        return result
+
+    def _online_quiz_payload(self) -> dict[str, Any] | None:
+        """把联机复活考核状态打包进快照，供加入者渲染同一套答题弹窗。"""
+        rq = self.revive_quiz
+        if not isinstance(rq, dict) or not bool(rq.get("online")):
+            return None
+        packed: list[list[Any]] = []
+        for q in rq.get("questions") or []:
+            packed.append(
+                [
+                    q.id,
+                    bool(q.is_equation),
+                    q.text,
+                    list(q.options),
+                    int(q.answer),
+                ]
+            )
+        return {
+            "who": rq.get("who"),
+            "index": int(rq.get("index", 0)),
+            "correct": int(rq.get("correct", 0)),
+            "wrong": int(rq.get("wrong", 0)),
+            "needed": int(rq.get("needed", 2)),
+            "total": int(rq.get("total", len(packed))),
+            "time_seconds": float(rq.get("time_seconds", 12.0)),
+            "reason": rq.get("reason"),
+            "timer": round(float(self.quiz_timer), 3),
+            "questions": packed,
+        }
+
+    def _apply_online_quiz(self, raw: Any) -> None:
+        """加入者端用快照里的题目重建本地的复活考核状态。"""
+        if self.online_role != "guest":
+            return
+        if not isinstance(raw, dict):
+            self.revive_quiz = None
+            return
+        questions: list[quiz.Question] = []
+        for item in raw.get("questions") or []:
+            if not isinstance(item, (list, tuple)) or len(item) < 5:
+                continue
+            options = item[3]
+            if not isinstance(options, (list, tuple)) or len(options) < 3:
+                continue
+            questions.append(
+                quiz.Question(
+                    id=str(item[0]),
+                    is_equation=bool(item[1]),
+                    text=str(item[2]),
+                    options=(str(options[0]), str(options[1]), str(options[2])),
+                    answer=int(item[4]),
+                )
+            )
+        if not questions:
+            self.revive_quiz = None
+            return
+        self.revive_quiz = {
+            "questions": questions,
+            "index": int(raw.get("index", 0)),
+            "correct": int(raw.get("correct", 0)),
+            "wrong": int(raw.get("wrong", 0)),
+            "needed": int(raw.get("needed", 2)),
+            "total": int(raw.get("total", len(questions))),
+            "time_seconds": float(raw.get("time_seconds", 12.0)),
+            "reason": raw.get("reason"),
+            "who": raw.get("who"),
+            "online": True,
+        }
+        self.quiz_timer = max(0.0, float(raw.get("timer", 0.0)))
+        self.quiz_time_limit = max(1.0, float(raw.get("time_seconds", 12.0)))
+
+    def apply_snapshot(self, data: dict[str, Any]) -> None:
+        """加入者端应用房主快照：快照里的 guest 当本机蛇、host 当对手蛇（视角交换）。"""
+        if self.online_role != "guest" or not isinstance(data, dict):
+            return
+        me = data.get("guest")
+        other = data.get("host")
+        if not isinstance(me, dict) or not isinstance(other, dict):
+            return
+
+        def _segs(raw: Any) -> list[Segment]:
+            out: list[Segment] = []
+            for item in raw or []:
+                if isinstance(item, (list, tuple)) and len(item) >= 2:
+                    group = item[2] if len(item) > 2 else None
+                    out.append(Segment(int(item[0]), int(item[1]), group, None))
+            return out
+
+        def _dir(raw: Any, fallback: tuple[int, int]) -> tuple[int, int]:
+            if isinstance(raw, (list, tuple)) and len(raw) >= 2:
+                cand = (int(raw[0]), int(raw[1]))
+                if cand in DIRECTIONS:
+                    return cand
+            return fallback
+
+        self.time = float(data.get("time", self.time))
+        my_segs = _segs(me.get("segs"))
+        if my_segs:
+            self.segments = my_segs
+        self.direction = _dir(me.get("dir"), self.direction)
+        self.score = int(me.get("score", 0))
+        self.eaten_count = int(me.get("eaten", 0))
+        self.pending_dirs.clear()
+        self.move_acc = 0.0
+        other_segs = _segs(other.get("segs"))
+        if other_segs:
+            self.rival = RivalSnake(
+                segments=other_segs,
+                direction=_dir(other.get("dir"), DIR_LEFT),
+                score=int(other.get("score", 0)),
+                eaten_count=int(other.get("eaten", 0)),
+                alive=bool(other.get("alive", True)),
+            )
+        elif self.rival is not None:
+            self.rival.score = int(other.get("score", 0))
+            self.rival.eaten_count = int(other.get("eaten", 0))
+            self.rival.alive = bool(other.get("alive", True))
+        self.foods = [
+            FieldItem("food", str(f[0]), int(f[1]), int(f[2]))
+            for f in data.get("foods") or []
+            if isinstance(f, (list, tuple)) and len(f) >= 3
+        ]
+        self.strongs = [
+            FieldItem("strong", str(s[0]), int(s[1]), int(s[2]))
+            for s in data.get("strongs") or []
+            if isinstance(s, (list, tuple)) and len(s) >= 3
+        ]
+        self.hazards = [
+            HazardItem(str(h[0]), str(h[1]), int(h[2]), int(h[3]), -1.0)
+            for h in data.get("hazards") or []
+            if isinstance(h, (list, tuple)) and len(h) >= 4
+        ]
+        self.obstacles = [
+            Obstacle(int(o[0]), int(o[1]), int(o[2]) if len(o) > 2 else 0)
+            for o in data.get("obstacles") or []
+            if isinstance(o, (list, tuple)) and len(o) >= 2
+        ]
+        self.opponents = self._online_opponents_from_snapshot(
+            data.get("opponents") or []
+        )
+        env = data.get("env")
+        if isinstance(env, str):
+            self.environment = get_environment(env).id
+        self._apply_online_quiz(data.get("quiz"))
+        dead: set[str] = set()
+        if not bool(me.get("alive", True)):
+            dead.add("guest")
+        if not bool(other.get("alive", True)):
+            dead.add("host")
+        self.online_dead = dead
+        self.online_winner = data.get("winner")
+        self.online_reason = data.get("reason")
+        if data.get("state") == "game_over" and self.state == "running":
+            self.state = "game_over"
+            self.game_over_reason = self.online_reason
+            self.won = self.online_winner == "guest"
+            self.events.append(
+                {
+                    "kind": "online_over",
+                    "winner": self.online_winner,
+                    "reason": self.online_reason,
+                }
+            )

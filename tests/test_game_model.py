@@ -57,6 +57,10 @@ def bare_settings() -> dict[str, Any]:
     settings = copy.deepcopy(DEFAULT_SETTINGS)
     # 清空难度预设：沙盒测试直接改顶层字段，不叠加预设覆盖
     settings["difficulties"] = {}
+    # 沙盒固定经典 36×22 世界：机制断言用的坐标不随对局地图放大而漂移
+    settings["display"].update(
+        {"cols": 36, "rows": 22, "view_cols": 36, "view_rows": 22}
+    )
     settings["spawn"]["food_target"] = 0
     settings["spawn"]["strong_target"] = 0
     settings["spawn"]["min_food_distance"] = 0
@@ -70,6 +74,12 @@ def bare_settings() -> dict[str, Any]:
     settings["hazards"]["max_active"] = 0
     # 第五批：沙盒默认关闭三态介质（无固相障碍/答题墙/微粒/迷雾，速度倍率 1.0）
     settings["medium"]["enabled"] = False
+    # 第五轮：沙盒默认关闭复活/拆弹答题、元素晶片与化学史横幅（专项测试再单独开启）
+    settings["quiz"]["revive_enabled"] = False
+    settings["quiz"]["fuse_quiz_enabled"] = False
+    settings["collection"]["element_crystals"] = False
+    settings["collection"]["history_enabled"] = False
+    settings["collection"]["hazard_tips"] = False
     return settings
 
 
@@ -125,13 +135,22 @@ def test_initial_state_with_default_settings() -> None:
     assert model.state == "running"
     assert model.direction == DIR_RIGHT
     assert model.head.x > model.segments[-1].x
-    assert len(model.foods) == 8
-    assert len(model.strongs) == 4
-    assert len(model.fh_pairs) == 1
+    assert (
+        len(model.foods) == model._scaled_count(model.cfg["spawn"]["food_target"]) == 24
+    )
+    assert (
+        len(model.strongs)
+        == model._scaled_count(model.cfg["spawn"]["strong_target"])
+        == 12
+    )
+    assert len(model.fh_pairs) == 2
     assert model.node is not None
-    assert len(model.opponents) == int(DEFAULT_SETTINGS["opponent"]["count"]) == 3
+    assert len(model.opponents) == int(model.cfg["opponent"]["count"]) == 7
     assert not hasattr(model, "opponent")
-    assert all(0 <= s.x < 36 and 0 <= s.y < 22 for s in model.strongs)
+    display = DEFAULT_SETTINGS["display"]
+    assert all(
+        0 <= s.x < display["cols"] and 0 <= s.y < display["rows"] for s in model.strongs
+    )
 
     # 对手蛇：初始长度 6~8、离子与体节对齐、非头部至少有一个强离子
     from src.modules.chemistry import OPPONENT_IONS
@@ -145,12 +164,15 @@ def test_initial_state_with_default_settings() -> None:
         assert 6 <= n <= 8
         assert len(opponent.ions) == n
         assert len(set(opponent.cells)) == n
-        assert all(0 <= x < 36 and 0 <= y < 22 for x, y in opponent.cells)
+        assert all(
+            0 <= x < display["cols"] and 0 <= y < display["rows"]
+            for x, y in opponent.cells
+        )
         assert any(OPPONENT_IONS[ion]["strong"] for ion in opponent.ions[1:])
         occupied += list(opponent.cells)
 
     # 初始危险品：数量等于 hazards.initial，类型合法
-    assert len(model.hazards) == int(DEFAULT_SETTINGS["hazards"]["initial"]) == 1
+    assert len(model.hazards) == int(model.cfg["hazards"]["initial"]) == 3
     for hazard in model.hazards:
         assert hazard.kind in HAZARD_TYPES
         assert hazard.type_id in HAZARD_TYPES[hazard.kind]
@@ -158,7 +180,7 @@ def test_initial_state_with_default_settings() -> None:
     assert len(occupied) == len(set(occupied)), "场地物体不应重叠"
 
     events = model.pop_events()
-    assert [e["kind"] for e in events].count("opponent_spawn") == 3
+    assert [e["kind"] for e in events].count("opponent_spawn") == 7
 
 
 def test_initial_length_and_injected_group() -> None:
@@ -916,9 +938,9 @@ def test_opponent_moves_on_interval_and_grows_to_cap() -> None:
     old_head = opponent.cells[0]
     opponent.move_acc = 0.0
     opponent.turn_straight = 0
-    model._update_opponents(0.15)
+    model._update_opponents(0.10)
     assert opponent.cells[0] == old_head
-    model._update_opponents(0.05)  # move_acc 0.20 >= 0.19 → 走一步
+    model._update_opponents(0.06)  # move_acc 0.16 >= 0.15 → 走一步
     assert opponent.cells[0] != old_head
     assert len(opponent.cells) == start_len
     assert len(opponent.ions) == start_len
@@ -931,12 +953,12 @@ def test_opponent_moves_on_interval_and_grows_to_cap() -> None:
     # 生长：grow_acc 达阈值后下一次移动尾部保留一节，长度 +1
     opponent.move_acc = 0.0
     opponent.turn_straight = 0
-    opponent.grow_acc = 7.0 - 0.19
-    model._update_opponents(0.19)
+    opponent.grow_acc = 7.0 - 0.15
+    model._update_opponents(0.15)
     assert opponent.growing == 1
     opponent.move_acc = 0.0
     opponent.turn_straight = 0
-    model._update_opponents(0.19)
+    model._update_opponents(0.15)
     assert len(opponent.cells) == start_len + 1
     assert len(opponent.ions) == start_len + 1
     assert opponent.growing == 0
@@ -1927,24 +1949,24 @@ def test_difficulty_normal_preset_matches_legacy_defaults() -> None:
     assert model.difficulty == "normal"
     assert model.current_speed == pytest.approx(6.0 * 0.9)  # 固相期 ×0.9
     cfg = model.cfg
-    assert cfg["opponent"]["count"] == 3
-    assert cfg["opponent"]["move_interval"] == pytest.approx(0.19)
-    assert cfg["opponent"]["ai_level"] == 1
+    assert cfg["opponent"]["count"] == 7
+    assert cfg["opponent"]["move_interval"] == pytest.approx(0.15)
+    assert cfg["opponent"]["ai_level"] == 2
     assert cfg["opponent"]["turn_inertia"] == 2
-    assert cfg["hazards"]["max_active"] == 2
-    assert cfg["hazards"]["initial"] == 1
-    assert cfg["hazards"]["spawn_interval"] == pytest.approx(7.0)
+    assert cfg["hazards"]["max_active"] == 4
+    assert cfg["hazards"]["initial"] == 3
+    assert cfg["hazards"]["spawn_interval"] == pytest.approx(4.0)
     assert cfg["hazards"]["weights"]["he"] == 5
-    assert cfg["fh"]["max_pairs"] == 2
-    assert cfg["fh"]["initial_pairs"] == 1
-    assert cfg["fh"]["respawn_delay"] == pytest.approx(4.0)
-    # normal 预设与原顶层默认数值保持一致
+    assert cfg["fh"]["max_pairs"] == 3
+    assert cfg["fh"]["initial_pairs"] == 2
+    assert cfg["fh"]["respawn_delay"] == pytest.approx(3.0)
+    # normal 预设与顶层默认数值保持一致（危险品/危险反应对的数量与节奏
+    # 自 R4 起按难度分档，顶层数值只作为联机与自定义难度的基线）
     preset = DEFAULT_SETTINGS["difficulties"]["normal"]
     for section, keys in {
         "gameplay": ("base_speed", "speed_step", "speed_step_every", "max_speed"),
-        "hazards": ("max_active", "initial", "spawn_delay", "spawn_interval"),
-        "fh": ("max_pairs", "initial_pairs", "respawn_delay"),
-        "opponent": ("count", "move_interval", "turn_inertia"),
+        "hazards": ("max_active", "spawn_delay", "spawn_interval"),
+        "opponent": ("move_interval", "turn_inertia", "ai_level"),
     }.items():
         for key in keys:
             assert preset[section][key] == DEFAULT_SETTINGS[section][key]
@@ -1962,27 +1984,27 @@ def test_difficulty_easy_preset_applies() -> None:
     assert model.difficulty == "easy"
     assert model.current_speed == pytest.approx(5.2 * 0.9)
     cfg = model.cfg
-    assert cfg["opponent"]["count"] == 2
-    assert cfg["opponent"]["move_interval"] == pytest.approx(0.26)
-    assert cfg["opponent"]["ai_level"] == 0
+    assert cfg["opponent"]["count"] == 5
+    assert cfg["opponent"]["move_interval"] == pytest.approx(0.22)
+    assert cfg["opponent"]["ai_level"] == 1
     assert cfg["opponent"]["turn_inertia"] == 2
-    assert cfg["hazards"]["max_active"] == 1
-    assert cfg["hazards"]["initial"] == 0
-    assert cfg["hazards"]["spawn_interval"] == pytest.approx(10.0)
+    assert cfg["hazards"]["max_active"] == 3
+    assert cfg["hazards"]["initial"] == 2
+    assert cfg["hazards"]["spawn_interval"] == pytest.approx(5.0)
     assert cfg["hazards"]["weights"]["ng"] == 2
     assert cfg["hazards"]["weights"]["na2o2"] == 8
     assert cfg["hazards"]["weights"]["he"] == 3
-    assert cfg["fh"]["max_pairs"] == 1
-    assert cfg["fh"]["initial_pairs"] == 0
-    assert cfg["fh"]["respawn_delay"] == pytest.approx(6.0)
+    assert cfg["fh"]["max_pairs"] == 2
+    assert cfg["fh"]["initial_pairs"] == 1
+    assert cfg["fh"]["respawn_delay"] == pytest.approx(4.0)
     assert cfg["fh"]["spawn_weights"]["cl2"] > cfg["fh"]["spawn_weights"]["hf"]
-    # 轻松难度开局不生成危险品与成对反应，对手蛇仍有 2 条
-    assert model.hazards == []
-    assert model.fh_pairs == []
-    assert len(model.opponents) == 2
+    # 轻松难度开局仍会生成少量危险品与成对反应，对手蛇 5 条
+    assert len(model.hazards) == 2
+    assert len(model.fh_pairs) == 1
+    assert len(model.opponents) == 5
     # 传入的 settings 未被预设改写
     assert settings["gameplay"]["base_speed"] == 6.0
-    assert settings["hazards"]["max_active"] == 2
+    assert settings["hazards"]["max_active"] == 4
     # 每吃 6 个提速 1，上限 12
     model.eaten_count = 6
     assert model.current_speed == pytest.approx(6.2 * 0.9)
@@ -1996,25 +2018,25 @@ def test_difficulty_hard_preset_applies() -> None:
     assert model.difficulty == "hard"
     assert model.current_speed == pytest.approx(7.0 * 0.9)
     cfg = model.cfg
-    assert cfg["opponent"]["count"] == 4
-    assert cfg["opponent"]["move_interval"] == pytest.approx(0.14)
-    assert cfg["opponent"]["ai_level"] == 2
+    assert cfg["opponent"]["count"] == 10
+    assert cfg["opponent"]["move_interval"] == pytest.approx(0.11)
+    assert cfg["opponent"]["ai_level"] == 3
     assert cfg["opponent"]["turn_inertia"] == 2
-    assert cfg["hazards"]["max_active"] == 3
-    assert cfg["hazards"]["initial"] == 2
+    assert cfg["hazards"]["max_active"] == 5
+    assert cfg["hazards"]["initial"] == 4
     assert cfg["hazards"]["spawn_delay"] == pytest.approx(2.0)
-    assert cfg["hazards"]["spawn_interval"] == pytest.approx(5.0)
+    assert cfg["hazards"]["spawn_interval"] == pytest.approx(3.0)
     assert cfg["hazards"]["weights"]["ng"] == 8
     assert cfg["hazards"]["weights"]["mn2o7"] == 6
     assert cfg["hazards"]["weights"]["cro3"] == 6
     assert cfg["hazards"]["weights"]["he"] == 8
-    assert cfg["fh"]["max_pairs"] == 2
-    assert cfg["fh"]["initial_pairs"] == 2
-    assert cfg["fh"]["respawn_delay"] == pytest.approx(3.0)
+    assert cfg["fh"]["max_pairs"] == 4
+    assert cfg["fh"]["initial_pairs"] == 3
+    assert cfg["fh"]["respawn_delay"] == pytest.approx(2.0)
     assert cfg["fh"]["spawn_weights"]["hcl"] > cfg["fh"]["spawn_weights"]["cl2"]
-    assert len(model.hazards) == 2
-    assert len(model.fh_pairs) == 2
-    assert len(model.opponents) == 4
+    assert len(model.hazards) == 4
+    assert len(model.fh_pairs) == 3
+    assert len(model.opponents) == 10
     # 每吃 4 个提速 1，上限 15
     model.eaten_count = 4
     assert model.current_speed == pytest.approx(8.0 * 0.9)
@@ -2027,14 +2049,14 @@ def test_invalid_or_missing_difficulty_falls_back_to_normal() -> None:
         copy.deepcopy(DEFAULT_SETTINGS), rng=random.Random(3), difficulty="nightmare"
     )
     assert model.difficulty == "normal"
-    assert model.cfg["opponent"]["ai_level"] == 1
+    assert model.cfg["opponent"]["ai_level"] == 2
 
     # 无预设时沿用顶层数值，不报错
     bare = bare_settings()
     model = GameModel(bare, rng=FixedRng(), difficulty="hard")
     assert model.difficulty == "hard"
     assert model.current_speed == pytest.approx(6.0)
-    assert model.cfg["opponent"]["ai_level"] == 0
+    assert model.cfg["opponent"]["ai_level"] == 2
 
 
 def test_opponent_ai_legacy_level_ignores_danger() -> None:
@@ -2136,6 +2158,56 @@ def test_opponent_ai_hard_keeps_distance_from_player() -> None:
     model.opponents.append(opponent)
     model._opponent_step(opponent)
     assert opponent.cells[0] in ((18, 9), (18, 11))
+    assert opponent.direction in (DIR_UP, DIR_DOWN)
+
+
+def test_opponent_ai_lv3_longer_horizon_and_margin_avoids_pending_drop() -> None:
+    # 易爆掉落物在 (18,10) 引信 2.0 秒：标准级（horizon 1.5）忽略，
+    # 挑战级（horizon 2.5 / margin 1.0）提前绕开
+    def scenario(level: int) -> OpponentSnake:
+        model = prepare_ai_model(level=level, rng_value=0.5)
+        opponent = make_opponent()
+        model.opponents.append(opponent)
+        model.drops.append(
+            DropItem("MnO4", 18, 10, score=2, grow=1, fuse=2.0, total=4.0)
+        )
+        model._opponent_step(opponent)
+        return opponent
+
+    level2 = scenario(2)
+    assert level2.cells[0] == (16, 10)
+    level3 = scenario(3)
+    assert level3.cells[0] in ((15, 9), (15, 11))
+    assert level3.direction in (DIR_UP, DIR_DOWN)
+
+
+def test_opponent_ai_lv3_three_step_lookahead_avoids_dead_end_trap() -> None:
+    # 直行进入 (16,10) 后，(17,10) 再往前与左右均被障碍封死：三步前瞻发现死角
+    def scenario(level: int) -> OpponentSnake:
+        model = prepare_ai_model(level=level, rng_value=0.5)
+        opponent = make_opponent()
+        model.opponents.append(opponent)
+        for ox, oy in ((18, 10), (16, 9), (16, 11), (17, 9), (17, 11)):
+            model.obstacles.append(Obstacle(ox, oy, 0))
+        model._opponent_step(opponent)
+        return opponent
+
+    level2 = scenario(2)
+    assert level2.cells[0] == (16, 10)
+    level3 = scenario(3)
+    assert level3.cells[0] in ((15, 9), (15, 11))
+    assert level3.direction in (DIR_UP, DIR_DOWN)
+
+
+def test_opponent_ai_lv3_two_step_check_still_applies() -> None:
+    # 复用标准级两步前瞻场景：挑战级同样在路口提前转向
+    model = prepare_ai_model(level=3, rng_value=0.5)
+    opponent = make_opponent()
+    model.opponents.append(opponent)
+    for cx, cy in ((17.0, 10.0), (16.0, 9.0), (16.0, 11.0)):
+        model.fires.append(FireZone(cx, cy, 0.6, 5.0, 5.0))
+    model._opponent_step(opponent)
+    assert opponent.cells[0] in ((15, 9), (15, 11))
     assert opponent.direction in (DIR_UP, DIR_DOWN)
 
 
@@ -2594,15 +2666,15 @@ def test_difficulty_custom_overrides_applied() -> None:
     assert cfg["hazards"]["initial"] == 2
     assert cfg["fh"]["max_pairs"] == 3
     assert cfg["fh"]["initial_pairs"] == 2
-    assert len(model.foods) == 10
-    assert len(model.strongs) == 5
+    assert len(model.foods) == model._scaled_count(10) == 30
+    assert len(model.strongs) == model._scaled_count(5) == 15
     assert len(model.fh_pairs) == 2
     assert len(model.hazards) == 2
     assert len(model.opponents) == 4
     # 传入的 settings 未被改写
     assert settings["gameplay"]["base_speed"] == 6.0
-    assert settings["opponent"]["count"] == 3
-    assert settings["hazards"]["max_active"] == 2
+    assert settings["opponent"]["count"] == 4
+    assert settings["hazards"]["max_active"] == 4
     assert settings["spawn"]["food_target"] == 8
 
 
@@ -2613,16 +2685,16 @@ def test_difficulty_custom_defaults_and_clamping() -> None:
     assert model.custom == CUSTOM_DEFAULTS
     cfg = model.cfg
     assert model.current_speed == pytest.approx(6.0 * 0.9)
-    assert cfg["opponent"]["count"] == 3
-    assert cfg["opponent"]["move_interval"] == pytest.approx(0.19)
-    assert cfg["opponent"]["ai_level"] == 1
+    assert cfg["opponent"]["count"] == 7
+    assert cfg["opponent"]["move_interval"] == pytest.approx(0.15)
+    assert cfg["opponent"]["ai_level"] == 2
     assert cfg["opponent"]["turn_inertia"] == 2
     assert model.blast_scale == pytest.approx(1.0)
-    assert len(model.opponents) == 3
-    assert len(model.hazards) == 1
-    assert len(model.fh_pairs) == 1
+    assert len(model.opponents) == 7
+    assert len(model.hazards) == 3
+    assert len(model.fh_pairs) == 2
 
-    # 越界输入被收敛：hazard_initial 不超过 hazard_max，对手数量封顶 6
+    # 越界输入被收敛：hazard_initial 不超过 hazard_max，对手数量封顶 12
     model2 = GameModel(
         settings,
         rng=random.Random(21),
@@ -2630,10 +2702,10 @@ def test_difficulty_custom_defaults_and_clamping() -> None:
         custom={"hazard_max": 1, "hazard_initial": 5, "opponent_count": 99},
     )
     assert model2.custom["hazard_initial"] == 1
-    assert model2.custom["opponent_count"] == 6
+    assert model2.custom["opponent_count"] == 12
     assert model2.cfg["hazards"]["max_active"] == 1
     assert len(model2.hazards) == 1
-    assert len(model2.opponents) == 6
+    assert len(model2.opponents) == 12
 
     # 非自定义难度忽略传入的 custom
     easy = GameModel(
@@ -3364,11 +3436,11 @@ def test_flammable_timer_counts_down_and_expires() -> None:
     model.flammable_timer = 1.5
     model.update(1.0)
     assert model.flammable_timer == pytest.approx(0.5)
-    assert model.current_speed == pytest.approx(6.0 * 1.1)
+    assert model.current_speed == pytest.approx(6.0 * 1.1 * model._speed_ramp_mult())
     model.flammable_timer = 0.2
     model.update(0.5)
     assert model.flammable_timer == 0.0
-    assert model.current_speed == pytest.approx(6.0)
+    assert model.current_speed == pytest.approx(6.0 * model._speed_ramp_mult())
 
 
 def test_flammable_snake_ignites_in_fire() -> None:
@@ -5064,21 +5136,21 @@ def test_medium_stage_timeline_speeds_fog_and_disabled_fallback() -> None:
     set_snake(model, horizontal_coords(10, 10, 6))
     assert model.medium_stage == "solid"
     assert model.current_speed == pytest.approx(6.0 * 0.9)
-    assert model.opponent_interval == pytest.approx(0.19 / 0.75)
+    assert model.opponent_interval == pytest.approx(0.15 / 0.75)
     assert model.visibility_radius is None
 
-    model.time = 35.0
+    model.time = 50.0
     assert model.medium_stage == "liquid"
-    assert model.current_speed == pytest.approx(6.0)
-    assert model.opponent_interval == pytest.approx(0.19)
+    assert model.current_speed == pytest.approx(6.0 * model._speed_ramp_mult())
+    assert model.opponent_interval == pytest.approx(0.15)
     assert model.visibility_radius is None
 
-    model.time = 74.999
+    model.time = 109.999
     assert model.medium_stage == "liquid"
-    model.time = 75.0
+    model.time = 110.0
     assert model.medium_stage == "gas"
-    assert model.current_speed == pytest.approx(6.0 * 0.85)
-    assert model.opponent_interval == pytest.approx(0.19)
+    assert model.current_speed == pytest.approx(6.0 * 0.85 * model._speed_ramp_mult())
+    assert model.opponent_interval == pytest.approx(0.15)
     assert model.visibility_radius == pytest.approx(7.0)
 
     # 关闭介质：无论对局多久都恒为液相、无迷雾、倍率 1.0、不生成任何固相/微粒内容
@@ -5087,8 +5159,8 @@ def test_medium_stage_timeline_speeds_fog_and_disabled_fallback() -> None:
     legacy.time = 500.0
     assert legacy.medium_stage == "liquid"
     assert legacy.visibility_radius is None
-    assert legacy.current_speed == pytest.approx(6.0)
-    assert legacy.opponent_interval == pytest.approx(0.19)
+    assert legacy.current_speed == pytest.approx(6.0 * legacy._speed_ramp_mult())
+    assert legacy.opponent_interval == pytest.approx(0.15)
     assert legacy._spawn_gate_walls() == 0
     legacy._spawn_initial_obstacles()
     assert legacy.obstacles == []
@@ -5122,10 +5194,10 @@ def test_medium_transitions_via_update_emit_events_and_dissolve() -> None:
     )
     model.pop_events()
 
-    # 固相末段跨入液相：34.95 + 0.1 → 35.05（位移 0.6 格，不会移动）
-    model.time = 34.95
+    # 固相末段跨入液相：49.95 + 0.1 → 50.05（位移 0.6 格，不会移动）
+    model.time = 49.95
     model.update(0.1)
-    assert model.time == pytest.approx(35.05)
+    assert model.time == pytest.approx(50.05)
     assert model.medium_stage == "liquid"
     assert model._medium_last == "liquid"
     events = model.pop_events()
@@ -5160,10 +5232,10 @@ def test_medium_gas_transition_clears_particles_and_clamps_vol_fuse() -> None:
         vol_timers=[0.0, 6.0, 0.0, 0.0, 1.0, 0.0],
         direction=DIR_DOWN,
     )
-    model.time = 74.95
+    model.time = 109.95
     model._medium_last = "liquid"
     model.update(0.1)
-    assert model.time == pytest.approx(75.05)
+    assert model.time == pytest.approx(110.05)
     assert model.medium_stage == "gas"
     assert model.visibility_radius == pytest.approx(7.0)
     events = model.pop_events()
@@ -5182,7 +5254,7 @@ def test_medium_jump_processes_each_stage_in_order() -> None:
     model.obstacles.append(Obstacle(20, 3, 0))
     model.pop_events()
     model._medium_last = "solid"
-    model.time = 80.0
+    model.time = 120.0
     model._update_medium(0.1)
     events = model.pop_events()
     assert events == [
@@ -5195,6 +5267,327 @@ def test_medium_jump_processes_each_stage_in_order() -> None:
     assert model.particles == []
     # 已是气相后再次检测不重复触发
     model._update_medium(0.1)
+    assert model.pop_events() == []
+
+
+def test_medium_progress_time_cap_and_disabled() -> None:
+    model = make_model(medium_settings())
+    set_snake(model, horizontal_coords(10, 10, 6))
+    assert model.medium_progress_cap == pytest.approx(110.0)
+    assert model.medium_progress == pytest.approx(0.0)
+    model.time = 12.5
+    assert model.medium_progress == pytest.approx(12.5)
+    assert model.medium_stage == "solid"
+    model.time = 109.9
+    assert model.medium_progress == pytest.approx(109.9)
+    assert model.medium_stage == "liquid"
+    model.time = 150.0
+    assert model.medium_progress == pytest.approx(110.0)
+    assert model.medium_stage == "gas"
+    # 已到上限：事件加速无法越出 110
+    assert model._add_medium_progress(5.0) == 0.0
+    assert model.medium_progress == pytest.approx(110.0)
+
+    # 关闭介质：上限与进程恒为 0，所有事件钩子都不生效
+    legacy = make_model()
+    set_snake(legacy, horizontal_coords(10, 10, 6))
+    assert legacy.medium_progress_cap == 0.0
+    assert legacy.medium_progress == 0.0
+    assert legacy._add_medium_progress(5.0) == 0.0
+    assert legacy._add_medium_bonus("reaction") == 0.0
+    assert legacy._note_medium_growth(8) == 0.0
+    assert legacy.medium_bonus == pytest.approx(0.0)
+    assert legacy._medium_growth_credit == 0
+
+    # 对局结束后不再累计相变进程
+    ended = make_model(medium_settings())
+    set_snake(ended, horizontal_coords(10, 10, 6))
+    ended._game_over("wall")
+    assert ended._add_medium_progress(1.0) == 0.0
+    assert ended._add_medium_bonus("cut") == 0.0
+    assert ended._add_medium_bonus("kill") == 0.0
+    assert ended._note_medium_growth(4) == 0.0
+    assert ended.medium_bonus == pytest.approx(0.0)
+    assert ended._medium_growth_credit == 0
+
+
+def test_medium_progress_growth_bonus_accumulates_credit() -> None:
+    model = make_model(medium_settings())
+    set_snake(model, horizontal_coords(10, 10, 6))
+    # 每增长 4 节 +1.5；不足 4 节的余数结转
+    assert model._note_medium_growth(3) == pytest.approx(0.0)
+    assert model._medium_growth_credit == 3
+    assert model.medium_bonus == pytest.approx(0.0)
+    assert model._note_medium_growth(1) == pytest.approx(1.5)
+    assert model._medium_growth_credit == 0
+    assert model.medium_bonus == pytest.approx(1.5)
+    # 一次 +7 节只结算 1 份，余 3 节结转
+    assert model._note_medium_growth(7) == pytest.approx(1.5)
+    assert model._medium_growth_credit == 3
+    assert model.medium_bonus == pytest.approx(3.0)
+    assert model._note_medium_growth(1) == pytest.approx(1.5)
+    assert model.medium_bonus == pytest.approx(4.5)
+    for bad in (0, -2, "bad"):
+        assert model._note_medium_growth(bad) == 0.0
+    assert model._medium_growth_credit == 0
+    assert model.medium_bonus == pytest.approx(4.5)
+    assert model.medium_progress == pytest.approx(model.time + model.medium_bonus)
+
+    # 增量封顶：109 → 110 只返回 1.0，之后归零且进度停在 110
+    model.time = 109.0
+    model.medium_bonus = 0.0
+    model._medium_growth_credit = 0
+    assert model._note_medium_growth(4) == pytest.approx(1.0)
+    assert model.medium_bonus == pytest.approx(1.5)
+    assert model.medium_progress == pytest.approx(110.0)
+    assert model._note_medium_growth(4) == pytest.approx(0.0)
+    assert model.medium_progress == pytest.approx(110.0)
+
+    # 自定义节拍与各事件加成
+    custom = make_model(
+        medium_settings(
+            progress_grow_every=2,
+            progress_grow_bonus=1.0,
+            progress_cut_bonus=3.0,
+            progress_kill_bonus=5.0,
+            progress_reaction_bonus=4.0,
+        )
+    )
+    set_snake(custom, horizontal_coords(10, 10, 6))
+    assert custom._note_medium_growth(3) == pytest.approx(1.0)
+    assert custom._medium_growth_credit == 1
+    assert custom._add_medium_bonus("cut") == pytest.approx(3.0)
+    assert custom._add_medium_bonus("kill") == pytest.approx(5.0)
+    assert custom._add_medium_bonus("reaction") == pytest.approx(4.0)
+    assert custom._add_medium_bonus("unknown") == 0.0
+    assert custom.medium_bonus == pytest.approx(13.0)
+
+    # 增长加成为 0：不累计余数也不给进度
+    off = make_model(medium_settings(progress_grow_bonus=0.0))
+    set_snake(off, horizontal_coords(10, 10, 6))
+    assert off._note_medium_growth(8) == 0.0
+    assert off._medium_growth_credit == 0
+
+    # 非法配置逐项回退默认：cut 2.0 / kill 4.0 / reaction 2.0，增长节拍非法直接跳过
+    broken = make_model(
+        medium_settings(
+            progress_cut_bonus="bad",
+            progress_kill_bonus=None,
+            progress_reaction_bonus="oops",
+            progress_grow_every="bad",
+        )
+    )
+    set_snake(broken, horizontal_coords(10, 10, 6))
+    assert broken._add_medium_bonus("cut") == pytest.approx(2.0)
+    assert broken._add_medium_bonus("kill") == pytest.approx(4.0)
+    assert broken._add_medium_bonus("reaction") == pytest.approx(2.0)
+    assert broken._note_medium_growth(4) == 0.0
+    assert broken._medium_growth_credit == 0
+
+
+def test_medium_progress_growth_hooks() -> None:
+    # _grow_now：一次长 4 节触发一份增长加速
+    model = make_model(medium_settings())
+    set_snake(model, horizontal_coords(10, 10, 6))
+    assert model._grow_now(4) == 4
+    assert len(model.segments) == 10
+    assert model.medium_bonus == pytest.approx(1.5)
+    assert model._grow_now(0) == 0
+    assert model.medium_bonus == pytest.approx(1.5)
+
+    # _swallow：每次吞噬 1 节，4 次后触发一份
+    model = make_model(medium_settings())
+    set_snake(model, horizontal_coords(10, 10, 6))
+    for _ in range(4):
+        model._swallow("Cl", "oxidizer", 2, 5, 5, "field")
+    assert len(model.segments) == 10
+    assert model.medium_bonus == pytest.approx(1.5)
+
+    # _evaluate_carbon_chain：C6 同时达成 C4/C6 两档（长 3 节 + 2 次反应）
+    model = make_model(medium_settings())
+    set_snake(
+        model,
+        horizontal_coords(10, 10, 6),
+        groups={0: "C2H5", 1: "C2H5", 2: "CH3", 3: "CH3"},
+    )
+    model._evaluate_carbon_chain()
+    assert len(model.segments) == 9
+    assert model.stats["max_carbon_chain"] == 6
+    assert model._medium_growth_credit == 3
+    assert model.medium_bonus == pytest.approx(4.0)
+    events = model.pop_events()
+    tiers = [e["tier"] for e in events if e["kind"] == "assembly_chain"]
+    assert tiers == [4, 6]
+    # 同一碳链不重复奖励；再补 1 节增长凑满 4 节 → +1.5
+    model._evaluate_carbon_chain()
+    assert model.medium_bonus == pytest.approx(4.0)
+    assert model._note_medium_growth(1) == pytest.approx(1.5)
+    assert model.medium_bonus == pytest.approx(5.5)
+    assert model._medium_growth_credit == 0
+
+
+def test_medium_progress_opponent_cut_kill_and_shatter_hooks() -> None:
+    # 剪尾：偷 4 节（增长 +1.5）+ 断尾 +2.0；再偷 1 节使对手 <2 节销毁，再 +2.0 +4.0
+    model = make_model(medium_settings())
+    set_snake(model, horizontal_coords(10, 10, 6))
+    opp = put_opponent(
+        model,
+        cells=[(25, 15 + i) for i in range(6)],
+        ions=["Na", "K", "Cl", "NO3", "SO4", "Cl"],
+        direction=DIR_DOWN,
+    )
+    model._cleave_opponent(opp, 2)
+    assert len(model.segments) == 10
+    assert len(opp.cells) == 2
+    assert model.medium_bonus == pytest.approx(3.5)
+    assert model._medium_growth_credit == 0
+    assert opp in model.opponents
+    model._cleave_opponent(opp, 1)
+    assert len(model.segments) == 11
+    assert model._medium_growth_credit == 1
+    assert opp not in model.opponents
+    assert model.medium_bonus == pytest.approx(9.5)
+    assert model.stats["cleaves"] == 2
+
+    # 对手解体：仅击毁加成 +4.0，节段化为掉落离子
+    model = make_model(medium_settings())
+    set_snake(model, horizontal_coords(10, 10, 6))
+    doomed = put_opponent(
+        model, cells=[(25, 15), (25, 16), (25, 17)], ions=["Na", "K", "Cl"]
+    )
+    model._shatter_opponent(doomed)
+    assert doomed not in model.opponents
+    assert model.medium_bonus == pytest.approx(4.0)
+    assert len(model.drops) == 3
+    assert model.opponent_respawn_timer > 0.0
+
+
+def test_medium_progress_blast_cut_and_kill_hooks() -> None:
+    # 爆炸远离对手：不造成破坏，也不加进程
+    model = make_model(medium_settings())
+    set_snake(model, horizontal_coords(10, 10, 6))
+    opp = put_opponent(model, cells=[(18 + i, 10) for i in range(5)], ions=["Na"] * 5)
+    model._cut_opponent_by_blast(opp, 40.0, 40.0, 0.5)
+    assert model.medium_bonus == pytest.approx(0.0)
+    assert model.opponents == [opp] and len(opp.cells) == 5
+
+    # 炸断中段 1 节：头段 2 节保留再生，尾段 2 节不足分裂线被弃 → 仅断尾 +2.0
+    model.pop_events()
+    model._cut_opponent_by_blast(opp, 20.0, 10.0, 0.6)
+    assert opp in model.opponents
+    assert opp.cells == [(18, 10), (19, 10)]
+    assert opp.regrow_remaining == 1
+    assert opp.regrow_timer == pytest.approx(4.0)
+    assert model.medium_bonus == pytest.approx(2.0)
+    assert not any(e["kind"] == "opponent_split" for e in model.pop_events())
+
+    # 炸断 8 节对手的 2 节：头段 3 节保留、尾段 3 节分裂成新对手 → 仅 +2.0，无击毁
+    model = make_model(medium_settings())
+    set_snake(model, horizontal_coords(10, 10, 6))
+    long_opp = put_opponent(
+        model,
+        cells=[(18 + i, 10) for i in range(8)],
+        ions=["Na", "K", "Cl", "NO3", "SO4", "Cl", "K", "Na"],
+    )
+    model.pop_events()
+    model._cut_opponent_by_blast(long_opp, 21.5, 10.0, 0.6)
+    assert len(model.opponents) == 2
+    assert long_opp.cells == [(18, 10), (19, 10), (20, 10)]
+    assert long_opp.regrow_remaining == 2
+    spawned = model.opponents[1]
+    assert spawned.cells == [(23, 10), (24, 10), (25, 10)]
+    assert spawned.direction == DIR_LEFT
+    assert model.medium_bonus == pytest.approx(2.0)
+    assert model.pop_events() == [
+        {"kind": "opponent_split", "x": 22, "y": 10, "count": 1}
+    ]
+
+    # 整条 3 节对手被全覆盖炸毁且无残段分裂 → 断尾 +2.0 与击毁 +4.0 共 6.0
+    model = make_model(medium_settings())
+    set_snake(model, horizontal_coords(10, 10, 6))
+    small = put_opponent(
+        model, cells=[(18, 10), (19, 10), (20, 10)], ions=["Na", "K", "Cl"]
+    )
+    model.pop_events()
+    model._cut_opponent_by_blast(small, 19.0, 10.0, 5.0)
+    assert model.opponents == []
+    assert model.medium_bonus == pytest.approx(6.0)
+    assert model.opponent_respawn_timer > 0.0
+    assert not any(e["kind"] == "opponent_split" for e in model.pop_events())
+
+
+def test_medium_progress_reaction_and_equation_hooks() -> None:
+    # 组合反应：kcl 同时是内嵌方程式，只加一次反应加成（+2.0）并记一次方程式
+    model = make_model(medium_settings())
+    set_snake(model, horizontal_coords(10, 10, 6))
+    model._apply_reaction("kcl", 5, 5, "window")
+    assert model.medium_bonus == pytest.approx(2.0)
+    assert model.stats["equations"] == 1
+    assert model.equation_counts == {"kcl": 1}
+    model._apply_reaction("neutralize", 6, 6, "chain")
+    assert model.medium_bonus == pytest.approx(4.0)
+    assert model.stats["combos"] == 2
+
+    # 游离方程式自组装：SO3H + OH → 硫酸（precise 9 分），消耗粒子并 +2.0
+    model = make_model(medium_settings())
+    set_snake(model, horizontal_coords(10, 10, 6))
+    model.foods = [
+        FieldItem("food", "SO3H", 20, 3),
+        FieldItem("food", "OH", 21, 3),
+    ]
+    model.pop_events()
+    model._evaluate_free_equation()
+    assert model.foods == []
+    assert model.stats["equations"] == 1
+    assert model.stats["equations_assembly"] == 1
+    assert model.equation_counts == {"sulfuric": 1}
+    assert model.credits == int(model.cfg["assembly"]["equation_credits"]["precise"])
+    assert model.medium_bonus == pytest.approx(2.0)
+    events = model.pop_events()
+    assert any(e["kind"] == "assembly" and e["id"] == "sulfuric" for e in events)
+    # 场上已无反应物：静默返回，不再加进程
+    model._evaluate_free_equation()
+    assert model.medium_bonus == pytest.approx(2.0)
+
+
+def test_medium_event_bonus_advances_stage_transition() -> None:
+    model = make_model(medium_settings())
+    set_snake(model, horizontal_coords(10, 10, 6))
+    model.obstacles.append(Obstacle(20, 3, 0))
+    model.pop_events()
+    # 时间 49 + 反应加速 2 → 进程 51 越过固相阈值；下次介质检测才执行过渡
+    model.time = 49.0
+    assert model._add_medium_bonus("reaction") == pytest.approx(2.0)
+    assert model.medium_progress == pytest.approx(51.0)
+    assert model.medium_stage == "liquid"
+    assert model._medium_last == "solid"
+    model._update_medium(0.01)
+    assert model.pop_events() == [
+        {"kind": "medium_change", "from": "solid", "to": "liquid"},
+        {"kind": "obstacle_dissolve", "count": 1},
+    ]
+    assert model._medium_last == "liquid"
+    assert model.obstacles == []
+
+    # 时间 105 + 已有加速 2 = 107；断尾 +2 → 109；击毁 +4 只兑现到上限 110（返回 1.0）
+    model.time = 105.0
+    assert model._add_medium_bonus("cut") == pytest.approx(2.0)
+    assert model.medium_progress == pytest.approx(109.0)
+    assert model._add_medium_bonus("kill") == pytest.approx(1.0)
+    assert model.medium_progress == pytest.approx(110.0)
+    assert model.medium_stage == "gas"
+    model._update_medium(0.01)
+    assert model.pop_events() == [
+        {"kind": "medium_change", "from": "liquid", "to": "gas"}
+    ]
+    assert model._medium_last == "gas"
+    assert model.visibility_radius == pytest.approx(7.0)
+    # 已达上限：后续任何加速都返回 0 且不重复触发过渡
+    assert model._add_medium_bonus("kill") == 0.0
+    assert model._add_medium_progress(5.0) == 0.0
+    assert model._note_medium_growth(8) == 0.0
+    assert model.medium_progress == pytest.approx(110.0)
+    model._update_medium(0.01)
     assert model.pop_events() == []
 
 
@@ -5277,7 +5670,7 @@ def test_liquid_dissolve_particles_and_eating() -> None:
     )
     model.pop_events()
     model._medium_last = "solid"
-    model.time = 35.1
+    model.time = 50.1
     model._update_medium(0.1)
     events = model.pop_events()
     assert events == [
@@ -5328,7 +5721,7 @@ def test_opponent_eats_particle_and_grows_volatile_tail() -> None:
     settings["opponent"]["count"] = 0
     model = make_model(settings)
     set_snake(model, horizontal_coords(4, 20, 4))
-    model.time = 40.0  # 液相
+    model.time = 60.0  # 液相
     opponent = put_opponent(
         model,
         cells=[(20, 10), (19, 10), (18, 10), (17, 10)],
@@ -5371,7 +5764,7 @@ def test_volatile_fuse_tick_and_detonation_splits_and_regrows() -> None:
     settings["opponent"]["count"] = 0
     model = make_model(settings, rng=FixedRng(0.0))
     set_snake(model, horizontal_coords(4, 20, 4))
-    model.time = 40.0  # 液相，引信 6.0 秒
+    model.time = 60.0  # 液相，引信 6.0 秒
     cells = [(20 + i, 3) for i in range(9)]
     ions = ["Na", "MnO4", "K", "VOL", "Cl", "NO3", "SO4", "K", "Na"]
     timers = [0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0]
@@ -5385,7 +5778,7 @@ def test_volatile_fuse_tick_and_detonation_splits_and_regrows() -> None:
     assert model.pop_events() == []
 
     # 液相推进：只扣减 VOL 引信，不触发
-    model.time = 40.0
+    model.time = 60.0
     model._tick_opponent_vol(opponent, 1.0)
     assert opponent.vol_timers[3] == pytest.approx(5.0)
     assert model.pop_events() == []
@@ -5426,7 +5819,7 @@ def test_volatile_blast_damages_body_heats_and_respects_split_cap() -> None:
     settings["opponent"]["count"] = 0
     model = make_model(settings, rng=FixedRng(0.0))
     set_snake(model, horizontal_coords(15, 3, 6))  # 蛇头 (15,3)，身子 (14..10,3)
-    model.time = 40.0
+    model.time = 60.0
     # VOL 在 (12,3)：距蛇头 3 格（安全），覆盖身子 (13,3)/(12,3)/(11,3)
     opponent = put_opponent(
         model,
@@ -5456,7 +5849,7 @@ def test_volatile_blast_damages_body_heats_and_respects_split_cap() -> None:
     # 分裂名额已满（count 0 + split_max_extra 3 = 3）：不再生成新对手蛇
     cap = make_model(settings, rng=FixedRng(0.0))
     set_snake(cap, horizontal_coords(4, 20, 4))
-    cap.time = 40.0
+    cap.time = 60.0
     for k in range(3):
         put_opponent(
             cap,
@@ -5482,7 +5875,7 @@ def test_regrow_after_blast_emits_events_and_appends_cells() -> None:
     settings["opponent"]["count"] = 0
     model = make_model(settings)
     set_snake(model, horizontal_coords(4, 20, 4))
-    model.time = 40.0
+    model.time = 60.0
     opponent = put_opponent(
         model,
         cells=[(20, 3), (21, 3)],
@@ -5685,6 +6078,7 @@ def test_gate_wall_correct_answer_grows_scores_and_removes_wall() -> None:
             "gate": 1,
             "grow": 2,
             "score": 6,
+            "qid": "t_question",
         },
         {"kind": "gate_destroyed", "x": 14, "y": 5},
     ]
@@ -5880,7 +6274,7 @@ def test_opponent_cannot_pass_gate_wall_or_solid_obstacle() -> None:
 
 def test_make_ions_vol_placement_and_opponent_spawn_timers() -> None:
     model = make_model(medium_settings())
-    model.time = 40.0  # 液相
+    model.time = 60.0  # 液相
     for seed in range(6):
         model.rng = random.Random(seed)
         ions = model._make_ions(7)
@@ -5897,7 +6291,7 @@ def test_make_ions_vol_placement_and_opponent_spawn_timers() -> None:
         model.rng = random.Random(seed)
         assert "VOL" not in model._make_ions(7)
     # 气相引信 3.0
-    model.time = 80.0
+    model.time = 120.0
     model.rng = random.Random(1)
     ions = model._make_ions(7)
     assert ions[3] == "VOL"
@@ -5908,7 +6302,7 @@ def test_make_ions_vol_placement_and_opponent_spawn_timers() -> None:
     settings["opponent"]["count"] = 0
     spawn_model = make_model(settings, rng=random.Random(5))
     set_snake(spawn_model, horizontal_coords(5, 20, 4))
-    spawn_model.time = 45.0
+    spawn_model.time = 60.0
     spawn_model.pop_events()
     assert spawn_model._spawn_opponent() is True
     assert len(spawn_model.opponents) == 1
@@ -5929,7 +6323,7 @@ def test_make_ions_vol_placement_and_opponent_spawn_timers() -> None:
 def test_upgrade_offers_apply_effects_caps_and_events() -> None:
     model = make_model(medium_settings())
     set_snake(model, horizontal_coords(10, 10, 6))
-    model.time = 40.0  # 液相，排除介质倍率干扰
+    model.time = 60.0  # 液相，排除介质倍率干扰
     model.pop_events()
 
     # 变长：尾部延长 2 节并记录 max_length
@@ -5963,7 +6357,7 @@ def test_upgrade_offers_apply_effects_caps_and_events() -> None:
 
     # 缓速：对手间隔每层 +15%，上限 2 层
     base_interval = model.opponent_interval
-    assert base_interval == pytest.approx(0.19)
+    assert base_interval == pytest.approx(0.15)
     for stacks in (1, 2):
         assert model.apply_upgrade("slow") is True
         assert model.upgrade_slow_stacks == stacks
@@ -6063,7 +6457,7 @@ def test_default_settings_spawn_solid_obstacles_and_gate_wall() -> None:
     for gate in wall.gates:
         assert gate not in obstacle_cells
     # 12 个普通障碍 + 2 个墙端
-    assert len(model.obstacles) == 12 + len(wall.ends)
+    assert len(model.obstacles) == model._scaled_count(12) + len(wall.ends)
     assert model.particles == []
     assert model.visibility_radius is None
     # 初始蛇身、障碍、墙格互不重叠
@@ -6079,7 +6473,7 @@ def test_default_settings_spawn_solid_obstacles_and_gate_wall() -> None:
     hard_ends = sum(len(w.ends) for w in hard.gate_walls)
     hard_obstacles = [(o.x, o.y) for o in hard.obstacles]
     assert len(hard_obstacles) == len(set(hard_obstacles))
-    assert len(hard.obstacles) == 16 + hard_ends
+    assert len(hard.obstacles) == hard._scaled_count(16) + hard_ends
     ids = [w.question.id for w in hard.gate_walls if w.question is not None]
     assert len(ids) == 2 and len(set(ids)) == 2
     snake_hard = {(s.x, s.y) for s in hard.segments}

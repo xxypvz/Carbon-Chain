@@ -2,7 +2,9 @@
 infinity / drop / spark / medal）。
 
 badges.py 只负责画：给定中心、半径与成就 id，在目标 Surface 上画出
-带外环的圆形徽章；未解锁时画成灰色剪影。
+带外环的圆形徽章；未解锁时画成灰色剪影；解锁后外环按勋章等级取色
+（Lv.1–4 铜 / 银 / 金 / 铂金，Lv.5–8 钻石，Lv.9–12 星耀，Lv.13–15 传奇），
+纹样仍按种类取色，底部 Lv.1–4 用星标数量、Lv.5+ 用等级数字标记。
 """
 
 from __future__ import annotations
@@ -11,7 +13,7 @@ import math
 
 import pygame
 
-from . import achievements
+from . import achievements, ui
 
 BADGE_MOTIF_NAMES: tuple[str, ...] = (
     "star",
@@ -28,6 +30,7 @@ _RING_DARK = (20, 28, 44)
 _LOCKED = (104, 114, 128)
 _LOCKED_DISK = (26, 32, 44)
 _UNLOCKED_DISK = (18, 26, 42)
+_PIP_BACK = (10, 16, 28)
 _CORE_LIGHT = (250, 252, 255)
 
 
@@ -39,6 +42,15 @@ def badge_color(achievement_id: str) -> tuple[int, int, int]:
     return achievements.BADGE_MOTIF_COLORS.get(
         badge_motif(achievement_id), (255, 208, 84)
     )
+
+
+def badge_tier(achievement_id: str) -> int:
+    return achievements.tier_of(achievement_id)
+
+
+def badge_ring_color(achievement_id: str) -> tuple[int, int, int]:
+    """解锁徽章外环的等级色：铜 / 银 / 金 / 铂金 → 钻石 → 星耀 → 传奇。"""
+    return achievements.tier_color(badge_tier(achievement_id))
 
 
 def _mix(
@@ -308,10 +320,12 @@ def draw_badge(
     r = max(4.0, float(radius))
     motif = badge_motif(achievement_id)
     if unlocked:
-        ring_col = badge_color(achievement_id)
+        tier = badge_tier(achievement_id)
+        ring_col = badge_ring_color(achievement_id)
         disk_col = _UNLOCKED_DISK
-        motif_col = _mix(ring_col, _CORE_LIGHT, 0.18)
+        motif_col = _mix(badge_color(achievement_id), _CORE_LIGHT, 0.18)
     else:
+        tier = 0
         ring_col = _LOCKED
         disk_col = _LOCKED_DISK
         motif_col = (116, 126, 140)
@@ -319,11 +333,147 @@ def draw_badge(
         size = int(r * 2) + 4
         layer = pygame.Surface((size, size), pygame.SRCALPHA)
         local = (size / 2.0, size / 2.0)
-        _paint_badge(layer, local, r, motif, ring_col, disk_col, motif_col)
+        _paint_badge(layer, local, r, motif, ring_col, disk_col, motif_col, tier)
         layer.set_alpha(max(0, min(255, alpha)))
         surface.blit(layer, (int(cx - size / 2.0), int(cy - size / 2.0)))
         return
-    _paint_badge(surface, (cx, cy), r, motif, ring_col, disk_col, motif_col)
+    _paint_badge(surface, (cx, cy), r, motif, ring_col, disk_col, motif_col, tier)
+
+
+def draw_cert_seal(
+    surface: pygame.Surface,
+    center: tuple[float, float],
+    radius: float,
+    rank: int,
+    earned: bool = True,
+    alpha: int = 255,
+) -> None:
+    """职阶证书印章：双环 + 星徽 + 档位数字；未获得者画成灰色。"""
+    cx, cy = float(center[0]), float(center[1])
+    r = max(4.0, float(radius))
+    rank_no = int(rank)
+    if earned:
+        rank_def = achievements.RANK_BY_INDEX.get(rank_no, achievements.RANKS[0])
+        ring_col = rank_def.color
+        disk_col = _UNLOCKED_DISK
+        motif_col = _mix(ring_col, _CORE_LIGHT, 0.35)
+    else:
+        ring_col = _LOCKED
+        disk_col = _LOCKED_DISK
+        motif_col = (116, 126, 140)
+    if alpha < 255:
+        size = int(r * 2) + 4
+        layer = pygame.Surface((size, size), pygame.SRCALPHA)
+        _paint_cert_seal(
+            layer, (size / 2.0, size / 2.0), r, ring_col, disk_col, motif_col, rank_no
+        )
+        layer.set_alpha(max(0, min(255, alpha)))
+        surface.blit(layer, (int(cx - size / 2.0), int(cy - size / 2.0)))
+        return
+    _paint_cert_seal(surface, (cx, cy), r, ring_col, disk_col, motif_col, rank_no)
+
+
+def _paint_cert_seal(
+    surface: pygame.Surface,
+    center: tuple[float, float],
+    r: float,
+    ring_col: tuple[int, int, int],
+    disk_col: tuple[int, int, int],
+    motif_col: tuple[int, int, int],
+    rank_no: int,
+) -> None:
+    cx, cy = center
+    pygame.draw.circle(surface, _RING_DARK, (int(cx), int(cy + r * 0.05)), int(r))
+    pygame.draw.circle(surface, ring_col, (int(cx), int(cy)), int(r))
+    inner = int(r * 0.84)
+    pygame.draw.circle(surface, disk_col, (int(cx), int(cy)), inner)
+    pygame.draw.circle(
+        surface,
+        _mix(ring_col, disk_col, 0.55),
+        (int(cx), int(cy)),
+        inner,
+        max(1, int(r * 0.06)),
+    )
+    pygame.draw.circle(
+        surface,
+        _mix(ring_col, disk_col, 0.30),
+        (int(cx), int(cy)),
+        int(r * 0.70),
+        max(1, int(r * 0.045)),
+    )
+    if ring_col != _LOCKED:
+        hl = _mix(ring_col, _CORE_LIGHT, 0.55)
+        pygame.draw.arc(
+            surface,
+            hl,
+            pygame.Rect(
+                int(cx - r * 0.88), int(cy - r * 0.88), int(r * 1.76), int(r * 1.76)
+            ),
+            math.radians(205),
+            math.radians(255),
+            max(1, int(r * 0.09)),
+        )
+    _poly(surface, _star_points(cx, cy - r * 0.18, r * 0.36, r * 0.15, n=5), motif_col)
+    font = ui.get_font(max(8, int(round(r * 0.44))), True)
+    label = font.render(str(rank_no), True, _mix(ring_col, _CORE_LIGHT, 0.45))
+    surface.blit(
+        label,
+        label.get_rect(center=(int(round(cx)), int(round(cy + r * 0.36)))),
+    )
+
+
+def _draw_tier_number(
+    surface: pygame.Surface,
+    cx: float,
+    cy: float,
+    r: float,
+    tier: int,
+    ring_col: tuple[int, int, int],
+) -> None:
+    """Lv.5+ 的得分家徽章：底部深色胶囊内写等级数字，避免星标过密。"""
+    font = ui.get_font(max(8, int(round(r * 0.40))), True)
+    text = str(tier)
+    tw, th = font.size(text)
+    pad_x = max(3, int(round(r * 0.16)))
+    pill_w = max(int(round(r * 0.58)), tw + pad_x * 2)
+    pill_h = max(int(round(r * 0.36)), th + 2)
+    pill = pygame.Rect(0, 0, pill_w, pill_h)
+    pill.center = (int(round(cx)), int(round(cy + r * 0.60)))
+    pygame.draw.rect(surface, _PIP_BACK, pill, border_radius=max(2, pill_h // 2))
+    label = font.render(text, True, _mix(ring_col, _CORE_LIGHT, 0.45))
+    surface.blit(label, label.get_rect(center=pill.center))
+
+
+def _draw_tier_pips(
+    surface: pygame.Surface,
+    cx: float,
+    cy: float,
+    r: float,
+    tier: int,
+    ring_col: tuple[int, int, int],
+) -> None:
+    """解锁徽章底部标记：Lv.1–4 画 1–4 颗星标，Lv.5+ 改画等级数字。"""
+    if tier <= 0 or r < 9.0:
+        return
+    if tier > 4:
+        _draw_tier_number(surface, cx, cy, r, tier, ring_col)
+        return
+    pip_r = max(2.0, r * 0.115)
+    spacing = pip_r * 2.45
+    y = cy + r * 0.60
+    total_w = spacing * (tier - 1) + pip_r * 2.0
+    back = pygame.Rect(
+        int(round(cx - total_w / 2.0 - pip_r * 0.45)),
+        int(round(y - pip_r * 1.25)),
+        int(round(total_w + pip_r * 0.9)),
+        int(round(pip_r * 2.5)),
+    )
+    pygame.draw.ellipse(surface, _PIP_BACK, back)
+    pip_col = _mix(ring_col, _CORE_LIGHT, 0.3)
+    start_x = cx - spacing * (tier - 1) / 2.0
+    for index in range(tier):
+        px = start_x + spacing * index
+        _poly(surface, _star_points(px, y, pip_r, pip_r * 0.44, n=5), pip_col)
 
 
 def _paint_badge(
@@ -334,6 +484,7 @@ def _paint_badge(
     ring_col: tuple[int, int, int],
     disk_col: tuple[int, int, int],
     motif_col: tuple[int, int, int],
+    tier: int = 0,
 ) -> None:
     cx, cy = center
     # 外圈投影
@@ -363,5 +514,10 @@ def _paint_badge(
             math.radians(255),
             max(1, int(r * 0.09)),
         )
+    has_pips = tier > 0 and r >= 9.0
     drawer = _MOTIF_DRAWERS.get(motif, _draw_star)
-    drawer(surface, cx, cy, r * 0.80, motif_col)
+    motif_cy = cy - r * 0.06 if has_pips else cy
+    motif_scale = r * (0.76 if has_pips else 0.80)
+    drawer(surface, cx, motif_cy, motif_scale, motif_col)
+    if has_pips:
+        _draw_tier_pips(surface, cx, cy, r, tier, ring_col)

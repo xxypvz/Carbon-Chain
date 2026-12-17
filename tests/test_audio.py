@@ -181,3 +181,42 @@ def test_audio_manager_degrades_when_music_dir_missing(tmp_path: Path) -> None:
         assert manager.music_track is None
     finally:
         manager.stop_music()
+
+
+def test_audio_manager_defer_load_pumps_preload_and_loads_on_demand() -> None:
+    manager = AudioManager(volume=0.5, defer_load=True)
+    assert manager.available is True
+    # 构造阶段只记录路径，不做同步解码
+    assert manager.sounds == {}
+    assert manager.preload_done is False
+    assert len(manager._pending) == len(SOUND_FILES)
+
+    # 每次 pump 最多加载 max_count 个
+    assert manager.pump_preload(2) is False
+    assert len(manager.sounds) == 2
+    assert len(manager._pending) == len(SOUND_FILES) - 2
+
+    # 按需播放尚未预加载的音效：立即加载并移出待加载队列
+    target = manager._pending[0]
+    manager.play(target)
+    assert target in manager.sounds
+    assert target not in manager._pending
+    assert len(manager.sounds) == 3
+
+    # 已加载的音效直接播放，不重复解码
+    manager.play("click")
+    assert manager.pump_preload(100) is True
+    assert manager.preload_done is True
+    assert len(manager.sounds) == len(SOUND_FILES)
+    assert manager._pending == []
+    assert manager.pump_preload() is True
+
+
+def test_audio_manager_defer_load_with_missing_dir_is_immediately_ready(
+    tmp_path: Path,
+) -> None:
+    manager = AudioManager(volume=0.6, sound_dir=tmp_path / "missing", defer_load=True)
+    assert manager.available is True
+    assert manager.preload_done is True
+    assert manager.pump_preload() is True
+    manager.play("click")

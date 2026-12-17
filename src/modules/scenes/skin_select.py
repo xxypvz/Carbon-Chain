@@ -398,20 +398,42 @@ class SkinSelectScene(Scene):
         )
         # 分子模型蛇头预览
         head_center = (rect.x + 44, rect.y + 76)
-        if selected:
-            glow = pygame.Surface((86, 86), pygame.SRCALPHA)
-            pygame.draw.circle(glow, (*lighten(color, 0.2), 60), (43, 43), 40)
-            surface.blit(glow, (head_center[0] - 43, head_center[1] - 43))
-        draw_molecule_head(
-            surface,
-            head_center,
-            52,
-            str(skin["id"]),
-            color,
-            direction=(1, 0),
-            outline=lighten(color, 0.35) if selected else None,
-            time=0.0,
-        )
+        outline = lighten(color, 0.35) if selected else None
+        fast = ui.fast_alpha_enabled() and not (surface.get_flags() & pygame.SRCALPHA)
+        if fast:
+            # 网页快贴：卡片内部是均色不透明底，蛇头（含选中光晕）预混成贴片整贴；
+            # 贴片比卡片略宽，裁到卡片矩形内
+            px = surface.get_at(head_center)
+            old_clip = surface.get_clip()
+            surface.set_clip(old_clip.clip(rect))
+            draw_molecule_head(
+                surface,
+                head_center,
+                52,
+                str(skin["id"]),
+                color,
+                direction=(1, 0),
+                outline=outline,
+                time=0.0,
+                bg=(px[0], px[1], px[2]),
+                halo=(lighten(color, 0.2), 60, 40) if selected else None,
+            )
+            surface.set_clip(old_clip)
+        else:
+            if selected:
+                glow = pygame.Surface((86, 86), pygame.SRCALPHA)
+                pygame.draw.circle(glow, (*lighten(color, 0.2), 60), (43, 43), 40)
+                surface.blit(glow, (head_center[0] - 43, head_center[1] - 43))
+            draw_molecule_head(
+                surface,
+                head_center,
+                52,
+                str(skin["id"]),
+                color,
+                direction=(1, 0),
+                outline=outline,
+                time=0.0,
+            )
         # 名称（卡片顶部居中，过长时自动缩小字号）
         tr = self.app.tr  # type: ignore[attr-defined]
         name = tr.t(f"skin.{skin['id']}.name")
@@ -638,9 +660,7 @@ class SkinSelectScene(Scene):
 
     def _render_custom_modal(self, surface: pygame.Surface) -> None:
         tr = self.app.tr  # type: ignore[attr-defined]
-        dim = pygame.Surface((self.width, self.height), pygame.SRCALPHA)
-        dim.fill((4, 8, 14, 168))
-        surface.blit(dim, (0, 0))
+        ui.tint_rect(surface, (0, 0, self.width, self.height), (4, 8, 14), 168)
         panel = self.custom_panel_rect
         ui.draw_panel(
             surface,

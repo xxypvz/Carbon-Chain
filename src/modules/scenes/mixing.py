@@ -1,13 +1,17 @@
-"""溶液调配场景：调配 12 种药剂用量、反光颗粒与星光密度，并用玻璃棒拖动搅拌。"""
+"""溶液调配场景：选择对局环境、调配 12 种药剂用量与反光颗粒/星光密度，并搅拌。"""
 
 from __future__ import annotations
 
 import pygame
 
 from .. import chemistry as chem
+from .. import environments as envs
 from .. import ui
 from ..config_store import DEFAULT_PROFILE, DEFAULT_RECIPE
 from .base import Scene
+
+ENV_PANEL = pygame.Rect(900, 456, 340, 158)
+ENV_BUTTON_SIZE = (56, 40)
 
 
 class MixingScene(Scene):
@@ -19,6 +23,9 @@ class MixingScene(Scene):
         self.recipe: dict[str, int] = dict(DEFAULT_RECIPE)
         self.particles = int(DEFAULT_PROFILE["background"]["particles"])
         self.stars = int(DEFAULT_PROFILE["background"]["stars"])
+        self.environment = str(
+            DEFAULT_PROFILE.get("environment", envs.DEFAULT_ENVIRONMENT_ID)
+        )
 
         self.dragging = False
         self.rod = [1140.0, 606.0]
@@ -70,6 +77,17 @@ class MixingScene(Scene):
             )
             self.reagent_buttons.append({"minus": minus, "plus": plus})
 
+        self.env_buttons: dict[str, ui.Button] = {}
+        for index, eid in enumerate(envs.ENVIRONMENT_IDS):
+            x = ENV_PANEL.x + 14 + index * (ENV_BUTTON_SIZE[0] + 8)
+            self.env_buttons[eid] = ui.Button(
+                (x, ENV_PANEL.y + 36, *ENV_BUTTON_SIZE),
+                text_key=f"env.{eid}.short",
+                action=lambda e=eid: self._choose_environment(e),
+                size=15,
+                radius=10,
+            )
+
     @staticmethod
     def _reagent_rect(index: int) -> pygame.Rect:
         col, row = divmod(index, 6)
@@ -90,6 +108,7 @@ class MixingScene(Scene):
         for pair in self.reagent_buttons:
             buttons.append(pair["minus"])
             buttons.append(pair["plus"])
+        buttons.extend(self.env_buttons.values())
         return buttons
 
     # ------------------------------------------------------------------ 行为
@@ -105,6 +124,9 @@ class MixingScene(Scene):
         except (TypeError, ValueError):
             self.stars = int(DEFAULT_PROFILE["background"]["stars"])
         self.stars = max(0, min(80, self.stars))
+        self.environment = envs.get_environment(
+            self.app.profile.get("environment")  # type: ignore[attr-defined]
+        ).id
         self.dragging = False
         self.saved_timer = 0.0
         self.stir_sound_cd = 0.0
@@ -121,6 +143,16 @@ class MixingScene(Scene):
 
     def _change_reagent(self, rid: str, delta: int) -> None:
         self.recipe[rid] = max(0, min(5, int(self.recipe.get(rid, 0)) + delta))
+        self.app.audio.play("click")  # type: ignore[attr-defined]
+        self._apply()
+
+    def _choose_environment(self, eid: str) -> None:
+        """套用环境预设的药剂/颗粒/星光，玩家仍可在预设之上微调。"""
+        env = envs.get_environment(eid)
+        self.environment = env.id
+        self.recipe = envs.recipe_overrides(env.id)
+        self.particles = int(env.particles)
+        self.stars = int(env.stars)
         self.app.audio.play("click")  # type: ignore[attr-defined]
         self._apply()
 
@@ -148,6 +180,7 @@ class MixingScene(Scene):
         self.recipe = dict(DEFAULT_RECIPE)
         self.particles = int(DEFAULT_PROFILE["background"]["particles"])
         self.stars = int(DEFAULT_PROFILE["background"]["stars"])
+        self.environment = envs.DEFAULT_ENVIRONMENT_ID
         self.app.audio.play("click")  # type: ignore[attr-defined]
         self._apply()
 
@@ -158,6 +191,7 @@ class MixingScene(Scene):
             "particles": int(self.particles),
             "stars": int(self.stars),
         }
+        profile["environment"] = envs.get_environment(self.environment).id
         self.app.save_profile()  # type: ignore[attr-defined]
         self.app.audio.play("click")  # type: ignore[attr-defined]
         self.dragging = False
@@ -244,6 +278,78 @@ class MixingScene(Scene):
             else:
                 lines.append(part)
         return lines
+
+    @staticmethod
+    def _wrap_lines(
+        text: str, size: int, max_width: int, max_lines: int = 2
+    ) -> list[str]:
+        lines: list[str] = []
+        current = ""
+        for ch in text:
+            candidate = current + ch
+            if current and ui.text_width(candidate, size) > max_width:
+                lines.append(current)
+                current = ch
+                if len(lines) == max_lines:
+                    break
+            else:
+                current = candidate
+        if current and len(lines) < max_lines:
+            lines.append(current)
+        return lines
+
+    def _draw_environment_panel(self, surface: pygame.Surface, tr: object) -> None:
+        env = envs.get_environment(self.environment)
+        ui.draw_panel(surface, ENV_PANEL, radius=16, alpha=212)
+        ui.draw_text(
+            surface,
+            tr.t("mix.env_label"),  # type: ignore[attr-defined]
+            16,
+            ui.TEXT_LIGHT,
+            (ENV_PANEL.x + 20, ENV_PANEL.y + 12),
+            anchor="topleft",
+            bold=True,
+        )
+        for eid, button in self.env_buttons.items():
+            selected = eid == env.id
+            button.draw(surface, tr, highlight=selected)  # type: ignore[arg-type]
+            if selected:
+                pygame.draw.rect(
+                    surface,
+                    env.accent,
+                    button.rect.inflate(4, 4),
+                    width=2,
+                    border_radius=12,
+                )
+        ui.draw_text(
+            surface,
+            tr.t(env.name_key),  # type: ignore[attr-defined]
+            14,
+            env.accent,
+            (ENV_PANEL.x + 20, ENV_PANEL.y + 88),
+            anchor="topleft",
+            bold=True,
+            shadow=False,
+        )
+        ui.draw_text(
+            surface,
+            tr.t(env.episode_key),  # type: ignore[attr-defined]
+            12,
+            ui.TEXT_LIGHT,
+            (ENV_PANEL.x + 20, ENV_PANEL.y + 108),
+            anchor="topleft",
+            shadow=False,
+        )
+        for index, line in enumerate(self._wrap_lines(tr.t(env.desc_key), 11, 300, 2)):  # type: ignore[attr-defined]
+            ui.draw_text(
+                surface,
+                line,
+                11,
+                ui.TEXT_DIM,
+                (ENV_PANEL.x + 20, ENV_PANEL.y + 126 + index * 14),
+                anchor="topleft",
+                shadow=False,
+            )
 
     def _draw_reagent_card(
         self,
@@ -481,9 +587,24 @@ class MixingScene(Scene):
         pygame.draw.circle(surface, (236, 248, 255), (1170, 432), 6)
         pygame.draw.circle(surface, (170, 205, 232), (1170, 432), 6, 2)
 
+        # 对局环境选择
+        self._draw_environment_panel(surface, tr)
+
         # 操作按钮
         self.btn_save.draw(surface, tr)
         self.btn_reset.draw(surface, tr)
+        for index, line in enumerate(
+            self._wrap_lines(tr.t("mix.env_hint"), 12, 340, 2)
+        ):
+            ui.draw_text(
+                surface,
+                line,
+                12,
+                ui.TEXT_DIM,
+                (1070, 754 + index * 16),
+                anchor="center",
+                shadow=False,
+            )
         if self.saved_timer > 0.0:
             toast = pygame.Rect(self.width // 2 - 110, 330, 220, 72)
             ui.draw_panel(

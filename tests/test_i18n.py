@@ -9,7 +9,19 @@ from src.modules.i18n import LANGS, TEXTS, Translator
 
 
 def test_every_key_has_both_languages() -> None:
-    symbols = {"mix.plus", "mix.minus", "ev.eat"}
+    symbols = {
+        "mix.plus",
+        "mix.minus",
+        "ev.eat",
+        "ach.medal_title",
+        # 纯化学式选项：中英文书写相同
+        "quiz.p31.a",
+        "quiz.p31.b",
+        "quiz.p31.c",
+        "quiz.p32.a",
+        "quiz.p32.b",
+        "quiz.p32.c",
+    }
     for key, entry in TEXTS.items():
         for lang in LANGS:
             assert entry.get(lang), f"缺少 {lang} 翻译: {key}"
@@ -212,7 +224,7 @@ def test_batch4_keys_placeholders_and_achievement_translations() -> None:
         assert key in TEXTS, key
 
     # 每个成就定义都有中英文标题与描述
-    assert len(achievements.DEFINITIONS) == 27
+    assert len(achievements.DEFINITIONS) == 39
     for definition in achievements.DEFINITIONS:
         assert f"ach.{definition.id}.title" in TEXTS, definition.id
         assert f"ach.{definition.id}.desc" in TEXTS, definition.id
@@ -302,6 +314,7 @@ def test_batch5_keys_placeholders_and_formatting() -> None:
         "ion.VOL",
         "quiz.eq_prompt",
         "quiz.hint",
+        "quiz.paused_title",
         "quiz.time_left",
         "quiz.skip",
         "upgrade.title",
@@ -318,7 +331,7 @@ def test_batch5_keys_placeholders_and_formatting() -> None:
         "ev.upgrade_slow",
     ):
         assert key in TEXTS, key
-    for i in range(1, 15):
+    for i in range(1, 69):
         for suffix in (".q", ".a", ".b", ".c"):
             assert f"quiz.p{i}{suffix}" in TEXTS, f"quiz.p{i}{suffix}"
     assert TEXTS["ion.VOL"]["zh"] == "微粒"
@@ -360,3 +373,220 @@ def test_batch5_keys_placeholders_and_formatting() -> None:
     en = Translator("en")
     assert en.t("osd.music_on") == "Music: On"
     assert en.t("ev.opponent_regrow", remaining=3) == "Rival regrowing (3 left)"
+
+
+def test_round3_medal_keys_and_difficulty_descriptions() -> None:
+    for key in ("quiz.paused_title", "lab.in_progress", "ach.medal_title"):
+        assert key in TEXTS, key
+    for family in achievements.FAMILIES:
+        assert f"ach.family.{family.id}" in TEXTS, family.id
+    for tier in range(1, 16):
+        assert f"lab.tier_{tier}" in TEXTS, tier
+    for key in ("quiz.paused_title", "lab.in_progress", "lab.tier_4", "lab.tier_15"):
+        assert TEXTS[key]["zh"] != TEXTS[key]["en"]
+    zh = Translator("zh")
+    assert achievements.medal_name(zh, "score_10") == "得分家 · Lv.1 铜"
+    assert achievements.medal_name(zh, "score_30") == "得分家 · Lv.2 银"
+    assert achievements.medal_name(zh, "score_60") == "得分家 · Lv.3 金"
+    assert achievements.medal_name(zh, "cum_score_100") == "得分家 · Lv.4 铂金"
+    assert achievements.medal_name(zh, "score_360") == "得分家 · Lv.8 钻石"
+    assert achievements.medal_name(zh, "score_550") == "得分家 · Lv.10 星耀"
+    assert achievements.medal_name(zh, "score_1200") == "得分家 · Lv.15 传奇"
+    assert achievements.medal_name(zh, "carbon_c8") == "链长家 · Lv.4 铂金"
+    en = Translator("en")
+    assert achievements.medal_name(en, "chemist_lv3") == "Rank Climber · Lv.1 Bronze"
+    assert achievements.medal_name(en, "score_1200") == "Scorer · Lv.15 Legend"
+    # 难度说明同步第三轮对手调整
+    assert "3 名对手" in TEXTS["skin.diff_desc_easy"]["zh"]
+    assert "4 名对手" in TEXTS["skin.diff_desc_normal"]["zh"]
+    assert "5 名对手" in TEXTS["skin.diff_desc_hard"]["zh"]
+    assert "三步前瞻" in TEXTS["skin.diff_desc_hard"]["zh"]
+
+
+def test_round4_certs_ranks_and_progress_keys() -> None:
+    for key in (
+        "lab.tab_certs",
+        "lab.rank",
+        "lab.rank_total",
+        "lab.cert_count",
+        "lab.maxed",
+        "cert.title",
+        "cert.subtitle",
+        "cert.earned",
+        "cert.locked",
+        "cert.grant_line",
+        "cert.meta",
+        "cert.need",
+        "cert.progress",
+        "cert.popup_title",
+        "cert.popup_body",
+        "result.cert",
+        "hud.medium_progress",
+    ):
+        assert key in TEXTS, key
+        assert TEXTS[key]["zh"] != TEXTS[key]["en"], key
+    for rank in achievements.RANKS:
+        key = f"rank.{rank.index}"
+        assert key in TEXTS, key
+        assert TEXTS[key]["zh"] != TEXTS[key]["en"], key
+    for i in range(1, 69):
+        for suffix in (".q", ".a", ".b", ".c"):
+            assert f"quiz.p{i}{suffix}" in TEXTS, f"quiz.p{i}{suffix}"
+    for aid in achievements.SCORE_TIER_IDS:
+        assert f"ach.{aid}.title" in TEXTS, aid
+        assert f"ach.{aid}.desc" in TEXTS, aid
+        assert TEXTS[f"ach.{aid}.title"]["zh"] != TEXTS[f"ach.{aid}.title"]["en"]
+        assert TEXTS[f"ach.{aid}.desc"]["zh"] != TEXTS[f"ach.{aid}.desc"]["en"]
+    placeholders = {
+        "lab.rank": ("{rank}",),
+        "lab.rank_total": ("{rank}", "{total}"),
+        "lab.cert_count": ("{earned}", "{total}"),
+        "cert.grant_line": ("{rank}",),
+        "cert.meta": ("{date}", "{no}"),
+        "cert.need": ("{total}",),
+        "cert.progress": ("{have}", "{need}"),
+        "cert.popup_title": ("{rank}",),
+        "cert.popup_body": ("{no}",),
+        "result.cert": ("{rank}",),
+        "hud.medium_progress": ("{percent}",),
+    }
+    for key, tokens in placeholders.items():
+        for lang in ("zh", "en"):
+            for token in tokens:
+                assert token in TEXTS[key][lang], f"{key}[{lang}] 缺少 {token}"
+    zh = Translator("zh")
+    assert zh.t("hud.medium_progress", percent=40) == "相变进程 40%"
+    assert zh.t("lab.tier_15").startswith("Lv.15")
+    assert zh.t("cert.popup_title", rank="实验员") == "职阶晋升 · 实验员"
+    en = Translator("en")
+    assert en.t("hud.medium_progress", percent=40) == "Phase 40%"
+
+
+def test_round5_quiz_collection_history_and_element_keys() -> None:
+    keys = (
+        "quiz.fuse_title",
+        "quiz.fuse_hint",
+        "quiz.fuse_skip",
+        "quiz.revive_title",
+        "quiz.revive_hint",
+        "quiz.revive_progress",
+        "quiz.revive_skip",
+        "ev.fuse_quiz_correct",
+        "ev.fuse_quiz_wrong",
+        "ev.fuse_quiz_timeout",
+        "ev.fuse_quiz_skip",
+        "ev.revive_correct",
+        "ev.revive_wrong",
+        "ev.revive_success",
+        "ev.revive_failed",
+        "hud.revive_grace",
+        "tip.title",
+        "tip.close",
+        "ev.element_collect",
+        "ev.element_new",
+        "ev.element_complete",
+        "ev.chemist_unlocked",
+        "history.banner_tag",
+        "history.continue",
+        "history.reward_new",
+        "history.reward_seen",
+        "history.related",
+        "history.new_badge",
+        "history.triggered_float",
+        "lab.tab_history",
+        "lab.tab_chemists",
+        "lab.tab_elements",
+        "lab.history_count",
+        "lab.chemist_count",
+        "lab.element_count",
+        "lab.history_seen",
+        "lab.history_new",
+        "lab.history_hint",
+        "lab.history_card_hint",
+        "lab.chemist_unlocked_date",
+        "lab.chemist_locked",
+        "lab.cond_elements",
+        "lab.cond_equations",
+        "lab.cond_quiz",
+        "lab.cond_history",
+        "lab.chemist_need",
+        "lab.chemists_hint",
+        "lab.element_hint",
+        "lab.element_core",
+        "lab.element_event",
+        "lab.element_sources",
+        "lab.element_lit",
+        "lab.element_unlit",
+        "lab.element_complete",
+        "lab.element_complete_date",
+        "lab.element_info_title",
+        "lab.element_protons",
+        "lab.element_electrons",
+        "lab.element_mass",
+        "lab.element_neutrons",
+        "lab.element_period_line",
+        "lab.element_group_line",
+        "lab.element_click_pin",
+        "lab.element_click_unpin",
+        "lab.element_no_zh",
+        "lab.element_related_events",
+        "lab.element_none_related",
+        "lab.legend_core",
+        "lab.legend_event",
+        "lab.detail_zu",
+        "lab.detail_period",
+        "lab.detail_symbol",
+        "lab.detail_en",
+        "lab.detail_zh",
+    )
+    for key in keys:
+        assert key in TEXTS, key
+        assert TEXTS[key]["zh"] and TEXTS[key]["en"], key
+        assert TEXTS[key]["zh"] != TEXTS[key]["en"], key
+
+    placeholders = {
+        "quiz.fuse_hint": ("{score}",),
+        "quiz.revive_hint": ("{seconds}",),
+        "quiz.revive_progress": ("{index}", "{total}", "{correct}", "{need}"),
+        "ev.fuse_quiz_correct": ("{score}",),
+        "hud.revive_grace": ("{seconds}",),
+        "tip.title": ("{name}",),
+        "ev.element_collect": ("{score}", "{symbol}", "{name}"),
+        "ev.element_new": ("{name}",),
+        "ev.chemist_unlocked": ("{name}",),
+        "history.banner_tag": ("{year}",),
+        "history.continue": ("{seconds}",),
+        "history.reward_new": ("{symbol}", "{name}"),
+        "history.triggered_float": ("{title}",),
+        "lab.history_count": ("{seen}", "{total}"),
+        "lab.chemist_count": ("{unlocked}", "{total}"),
+        "lab.element_count": ("{lit}", "{total}"),
+        "lab.history_seen": ("{date}",),
+        "lab.history_hint": ("{hits}",),
+        "lab.cond_elements": ("{got}", "{need}"),
+        "lab.cond_equations": ("{got}", "{need}"),
+        "lab.cond_quiz": ("{got}", "{need}"),
+        "lab.cond_history": ("{got}", "{need}"),
+        "lab.history_card_hint": ("{count}",),
+        "lab.chemist_unlocked_date": ("{date}",),
+        "lab.element_complete_date": ("{date}",),
+        "lab.element_protons": ("{value}",),
+        "lab.element_electrons": ("{value}",),
+        "lab.element_mass": ("{value}",),
+        "lab.element_neutrons": ("{value}",),
+        "lab.element_period_line": ("{period}",),
+        "lab.element_group_line": ("{group}",),
+    }
+    for key, tokens in placeholders.items():
+        for lang in ("zh", "en"):
+            text = TEXTS[key][lang]
+            for token in tokens:
+                assert token in text, f"{key}[{lang}] 缺少 {token}"
+
+    zh = Translator("zh")
+    assert zh.t("quiz.revive_progress", index=2, total=3, correct=1, need=1) == (
+        "第 2/3 题 · 已答对 1 题 · 还需 1 题"
+    )
+    en = Translator("en")
+    assert en.t("hud.revive_grace", seconds="3.0") == "Immune 3.0s"
+    assert "2/3" in en.t("quiz.revive_progress", index=2, total=3, correct=1, need=1)

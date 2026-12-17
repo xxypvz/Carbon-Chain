@@ -1,0 +1,54 @@
+name: Deploy Web (GitHub Pages)
+
+on:
+  push:
+    branches: [main, dev]
+    paths:
+      - "main.py"
+      - "pygbag.ini"
+      - "src/**"
+      - "assets/**"
+      - "web/**"
+      - "tools/build_web.py"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install "pygame-ce>=2.5,<3" "pygbag==0.9.3" "fonttools>=4.50"
+      - name: Build web bundle
+        env:
+          CC_RELAY_URL: ${{ vars.CC_RELAY_URL }}
+        run: python tools/build_web.py --relay-url "$CC_RELAY_URL"
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/web
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

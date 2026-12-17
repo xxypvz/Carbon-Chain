@@ -7,9 +7,11 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import pygame
 
+from . import ui
 from .chemistry import darken, lerp_color, lighten
 
 RGB = tuple[int, int, int]
@@ -202,12 +204,15 @@ _sphere_cache: dict[tuple[int, RGB], pygame.Surface] = {}
 _head_cache: dict[tuple[str, RGB, int, tuple[int, int]], tuple[pygame.Surface, int]] = (
     {}
 )
+_head_tile_cache: dict[tuple[Any, ...], tuple[pygame.Surface, pygame.Surface]] = {}
+_HEAD_TILE_LIMIT = 128
 
 
 def clear_caches() -> None:
     """清空球体与分子蛇头表面缓存（pygame 初始化/退出时调用）。"""
     _sphere_cache.clear()
     _head_cache.clear()
+    _head_tile_cache.clear()
 
 
 # ---------------------------------------------------------------------- 球与键
@@ -332,6 +337,35 @@ def _molecule_surface(
     return surf, side
 
 
+def _molecule_tile(
+    sprite: pygame.Surface,
+    side: int,
+    bg: RGB,
+    halo: tuple[RGB, int, int] | None,
+) -> pygame.Surface:
+    """把蛇头贴图合成到均色不透明底片上（可叠加圆形光晕），按内容缓存。"""
+    bg = (int(bg[0]), int(bg[1]), int(bg[2]))
+    halo_key: tuple[RGB, int, int] | None = None
+    if halo is not None:
+        hcol = (int(halo[0][0]), int(halo[0][1]), int(halo[0][2]))
+        halo_key = (hcol, int(halo[1]), int(halo[2]))
+    key = (id(sprite), bg, halo_key)
+    entry = _head_tile_cache.get(key)
+    if entry is not None and entry[0] is sprite:
+        return entry[1]
+    tile = pygame.Surface((side, side))
+    tile.fill(bg)
+    if halo_key is not None:
+        hcol, halpha, hradius = halo_key
+        c = side // 2
+        pygame.draw.circle(tile, ui.premix(hcol, halpha, bg), (c, c), hradius)
+    tile.blit(sprite, (0, 0))
+    if len(_head_tile_cache) >= _HEAD_TILE_LIMIT:
+        _head_tile_cache.clear()
+    _head_tile_cache[key] = (sprite, tile)
+    return tile
+
+
 def draw_molecule_head(
     surface: pygame.Surface,
     center: tuple[float, float],
@@ -341,8 +375,15 @@ def draw_molecule_head(
     direction: tuple[int, int] = (1, 0),
     outline: RGB | None = None,
     time: float = 0.0,
+    bg: RGB | None = None,
+    halo: tuple[RGB, int, int] | None = None,
 ) -> pygame.Rect:
-    """绘制分子空间填充蛇头：模型随朝向旋转，叠加双眼与可选状态描边环。"""
+    """绘制分子空间填充蛇头：模型随朝向旋转，叠加双眼与可选状态描边环。
+
+    bg 不为 None 且处于网页快贴（不透明目标）时，把「底色 + 可选圆形光晕 +
+    模型」合成不透明贴片整贴，避开 wasm 下慢速 SRCALPHA 混合；此时调用方须
+    保证蛇头落在同色均色底内、自行裁剪越界部分，且不要再另画光晕。
+    """
     size = int(size)
     cx, cy = int(round(center[0])), int(round(center[1]))
     dx, dy = direction
@@ -351,7 +392,14 @@ def draw_molecule_head(
     direction = (dx, dy)
     surf, side = _molecule_surface(skin_id, tuple(color), size, direction)
     c = side // 2
-    surface.blit(surf, (cx - c, cy - c))
+    if (
+        bg is not None
+        and ui.fast_alpha_enabled()
+        and not (surface.get_flags() & pygame.SRCALPHA)
+    ):
+        surface.blit(_molecule_tile(surf, side, bg, halo), (cx - c, cy - c))
+    else:
+        surface.blit(surf, (cx - c, cy - c))
 
     px, py = -dy, dx
     forward = size * 0.21

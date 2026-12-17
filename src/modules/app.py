@@ -2,29 +2,37 @@
 
 from __future__ import annotations
 
+import asyncio
+import sys
 from pathlib import Path
 from typing import Any
 
 import pygame
 
-from . import achievements, config_store, sprites, ui
+from . import achievements, config_store, environments, sprites, ui, web_bridge
 from .audio import AudioManager
 from .background import Background
 from .core.game_model import GameModel
 from .i18n import Translator
+from .net import RelayClient
 from .scenes.game_scene import GameScene
 from .scenes.lab_manual import LabManualScene
 from .scenes.menu import MenuScene
 from .scenes.mixing import MixingScene
+from .scenes.online_lobby import OnlineLobbyScene
 from .scenes.result import ResultScene
 from .scenes.skin_select import SkinSelectScene
 
 OSD_DURATION = 1.2
 MUSIC_VOLUME_STEP = 0.1
+# 网页版（pygbag）在手机上按此帧率与装饰密度运行，保证流畅
+WEB_FPS_CAP = 30
+WEB_PARTICLES = 18
+WEB_STARS = 20
 
 
 class App:
-    """持有全局资源（配置、偏好、翻译器、音效、成就、背景）并调度 6 个场景。"""
+    """持有全局资源（配置、偏好、翻译器、音效、成就、背景）并调度各场景。"""
 
     def __init__(
         self,
@@ -32,8 +40,12 @@ class App:
         settings: dict[str, Any] | None = None,
         profile: dict[str, Any] | None = None,
     ) -> None:
+        self.is_web = sys.platform == "emscripten"
+        ui.set_fast_alpha(self.is_web)
         self.data_dir = (
-            Path(data_dir) if data_dir is not None else config_store.DEFAULT_DATA_DIR
+            Path(data_dir)
+            if data_dir is not None
+            else config_store.prepare_user_data_dir()
         )
         self.settings = (
             settings
@@ -45,7 +57,16 @@ class App:
         )
         self.highscores = config_store.load_highscores(self.data_dir)
         self.achievement_state = config_store.load_achievements(self.data_dir)
+        # 旧存档按当前勋章等级静默补发已达档位的职阶证书，并同步化学家收藏
+        dirty = bool(achievements.sync_ranks(self.achievement_state))
+        if isinstance(self.achievement_state, dict) and achievements.sync_chemists(
+            self.achievement_state
+        ):
+            dirty = True
+        if dirty:
+            config_store.save_achievements(self.achievement_state, self.data_dir)
         self.run_achievements: list[str] = []
+        self.run_certificates: list[int] = []
         self.tr = Translator(str(self.profile.get("language", "zh")))
         self.running = False
         self.bg_temp: float | None = None
@@ -64,7 +85,17 @@ class App:
         self.width = int(display["width"])
         self.height = int(display["height"])
         self.fps = int(display["fps"])
-        self.screen = pygame.display.set_mode((self.width, self.height))
+        self.screen = self._open_screen()
+        # pygame 2 默认开启文本输入，系统输入法会把字母/数字键转成 TextEditing 组合，
+        # 导致大厅输入、WASD 与 B/L/M 热键都收不到 KEYDOWN；桌面直接停用。
+        # 网页/手机保留文本输入，由大厅在聚焦房间码/地址时显式开启以弹出虚拟键盘。
+        if not self.is_web:
+            try:
+                pygame.key.stop_text_input()
+            except pygame.error:
+                pass
+        if self.is_web:
+            self.fps = min(self.fps, WEB_FPS_CAP)
         self.clock = pygame.time.Clock()
         self._refresh_caption()
 
@@ -73,24 +104,58 @@ class App:
             muted=bool(self.profile.get("muted", False)),
             music_volume=float(self.settings["audio"].get("music_volume", 0.35)),
             music_on=bool(self.profile.get("music_on", True)),
+            # 网页版首帧后再分帧解码音效/启动 BGM，避免启动页长时间卡住
+            defer_load=self.is_web,
         )
         self.background = Background(
-            self.settings, self.profile, width=self.width, height=self.height
+            self.settings,
+            self.profile,
+            width=self.width,
+            height=self.height,
+            low_power=self.is_web,
         )
+        if self.is_web:
+            # 浏览器/手机上减少装饰密度，把算力留给对局本身
+            self.background.set_particles(
+                min(len(self.background.particles), WEB_PARTICLES)
+            )
+            self.background.set_stars(min(len(self.background.stars), WEB_STARS))
         self.scenes: dict[str, Any] = {
             "menu": MenuScene(self),
+            "online": OnlineLobbyScene(self),
             "skins": SkinSelectScene(self),
             "mixing": MixingScene(self),
             "lab": LabManualScene(self),
             "game": GameScene(self),
             "result": ResultScene(self),
         }
+        self.online_client = RelayClient()
         self.scene_name = "menu"
         self.scene: Any = self.scenes["menu"]
+        self._apply_scene_background("menu")
         self.scene.on_enter()
-        self._sync_music()
+        self._audio_ready = not self.is_web
+        if self._audio_ready:
+            self._sync_music()
 
     # ------------------------------------------------------------------ 基础
+
+    def _open_screen(self) -> pygame.Surface:
+        """创建主表面；网页版按窗口尺寸等比缩放铺满，桌面版保持原尺寸。"""
+        size = (self.width, self.height)
+        if not self.is_web:
+            return pygame.display.set_mode(size)
+        for flags in (
+            pygame.SCALED | pygame.RESIZABLE,
+            pygame.SCALED,
+            pygame.FULLSCREEN,
+            0,
+        ):
+            try:
+                return pygame.display.set_mode(size, flags)
+            except pygame.error:
+                continue
+        return pygame.display.set_mode(size)
 
     def _refresh_caption(self) -> None:
         try:
@@ -108,15 +173,110 @@ class App:
         if aid and aid not in self.run_achievements:
             self.run_achievements.append(aid)
 
+    def sync_certificates(self) -> list[dict[str, Any]]:
+        """为当前勋章等级新达档位的职阶颁发证书，记入本局结算并落盘。"""
+        issued = achievements.sync_ranks(self.achievement_state)
+        if issued:
+            self.save_achievements()
+            for cert in issued:
+                rank_no = int(cert.get("rank", 0))
+                if rank_no > 0 and rank_no not in self.run_certificates:
+                    self.run_certificates.append(rank_no)
+        return issued
+
+    def sync_chemists(self, stamp: str | None = None) -> list[str]:
+        """检查并解锁已达条件的化学家，返回本次新解锁的 id 列表。"""
+        if not isinstance(self.achievement_state, dict):
+            return []
+        added = achievements.sync_chemists(self.achievement_state, stamp)
+        if added:
+            self.save_achievements()
+        return added
+
+    def record_element(self, z: int, stamp: str | None = None) -> list[str]:
+        """记录点亮的元素并同步化学家；返回新解锁化学家 id 列表。"""
+        if not isinstance(self.achievement_state, dict):
+            return []
+        achievements.record_element(self.achievement_state, int(z), stamp)
+        added = achievements.sync_chemists(self.achievement_state, stamp)
+        self.save_achievements()
+        return added
+
+    def record_history_event(
+        self,
+        event_id: str,
+        reward: int | None = None,
+        stamp: str | None = None,
+    ) -> list[str]:
+        """记录已收录的化学史事件与奖励元素并同步化学家。"""
+        if not isinstance(self.achievement_state, dict):
+            return []
+        achievements.record_event(self.achievement_state, event_id, stamp)
+        if reward is not None:
+            achievements.record_element(self.achievement_state, int(reward), stamp)
+        added = achievements.sync_chemists(self.achievement_state, stamp)
+        self.save_achievements()
+        return added
+
+    def record_hazard_seen(self, hazard: str, stamp: str | None = None) -> bool:
+        """记录首次见到的危险品科普；返回是否为首次。"""
+        if not isinstance(self.achievement_state, dict):
+            return False
+        first = achievements.record_hazard(self.achievement_state, hazard, stamp)
+        if first:
+            self.save_achievements()
+        return first
+
+    def record_quiz_correct(self, qid: str, stamp: str | None = None) -> list[str]:
+        """记录答对的题目（三扉门 / 拆弹 / 复活）并同步化学家。"""
+        if not isinstance(self.achievement_state, dict):
+            return []
+        first = achievements.record_quiz_correct(self.achievement_state, qid, stamp)
+        added = achievements.sync_chemists(self.achievement_state, stamp)
+        if first or added:
+            self.save_achievements()
+        return added
+
     def switch(self, name: str, **kwargs: Any) -> None:
         """切换场景；非游戏场景重置背景温度偏移与过饱和浑浊。"""
+        previous = getattr(self, "scene", None)
+        if previous is not None and previous is not self.scenes[name]:
+            on_exit = getattr(previous, "on_exit", None)
+            if callable(on_exit):
+                on_exit()
         self.scene_name = name
-        if name in ("menu", "skins", "mixing", "lab"):
+        if name in ("menu", "online", "skins", "mixing", "lab"):
             self.bg_temp = None
             self.bg_sat = 0.0
+        self._apply_scene_background(name)
         self.scene = self.scenes[name]
         self.scene.on_enter(**kwargs)
         self._sync_music()
+
+    def _apply_scene_background(self, name: str) -> None:
+        """界面配套环境：菜单/对局/结算/调配用玩家保存的环境，
+        蛇头选择页星空器皿、手册页冰晶（写入背景但不改动存档）。
+        """
+        fixed = environments.SCENE_BACKGROUNDS.get(name)
+        if fixed is None or fixed == self.profile.get("environment"):
+            self.background.apply_profile(self.profile)
+            return
+        self.background.set_recipe(environments.recipe_overrides(fixed))
+        self.background.set_particles(environments.get_environment(fixed).particles)
+        self.background.set_stars(environments.get_environment(fixed).stars)
+
+    def set_environment(self, env_id: str, apply_background: bool = True) -> str:
+        """选择对局环境并把预设写入偏好，返回落定后的环境 id。"""
+        env = environments.get_environment(env_id)
+        self.profile["environment"] = env.id
+        if apply_background:
+            bg = self.profile.setdefault("background", {})
+            bg["recipe"] = environments.recipe_overrides(env.id)
+            bg["particles"] = env.particles
+            bg["stars"] = env.stars
+            self.background.apply_profile(self.profile)
+        self.save_profile()
+        return env.id
 
     def start_game(
         self,
@@ -126,6 +286,7 @@ class App:
         control_mode: str | None = None,
         difficulty: str | None = None,
         custom: dict[str, Any] | None = None,
+        environment: str | None = None,
     ) -> None:
         kwargs: dict[str, Any] = {
             "initial_length": initial_length,
@@ -139,7 +300,10 @@ class App:
             kwargs["difficulty"] = difficulty
         if custom is not None:
             kwargs["custom"] = custom
+        if environment is not None:
+            kwargs["environment"] = environment
         self.run_achievements = []
+        self.run_certificates = []
         self.switch("game", **kwargs)
 
     def settle_game(self, model: GameModel, save: bool = True) -> None:
@@ -169,12 +333,95 @@ class App:
             achievements.record_run(self.achievement_state, run_stats)
             new_ids = achievements.unlock(
                 self.achievement_state,
-                achievements.evaluate(self.achievement_state, run_stats),
+                # 本局得分已由 record_run 计入 total_score，结算判定不再叠加
+                achievements.evaluate(
+                    self.achievement_state, run_stats, live_total=False
+                ),
             )
             for aid in new_ids:
                 self.note_achievement(aid)
             self.save_achievements()
+            self.sync_certificates()
+            self.sync_chemists()
         summary["achievements"] = list(self.run_achievements)
+        summary["certs"] = list(self.run_certificates)
+        self.switch("result", summary=summary)
+
+    def start_online_game(
+        self,
+        role: str = "host",
+        environment: str | None = None,
+        difficulty: str = "normal",
+        connection: Any = None,
+        room: str = "",
+    ) -> None:
+        """进入联机对局：环境沿用房主所选（未指定时用本机当前环境）。"""
+        env_id = environments.get_environment(
+            environment if environment is not None else self.profile.get("environment")
+        ).id
+        if difficulty not in config_store.DIFFICULTIES:
+            difficulty = "normal"
+        self.run_achievements = []
+        self.run_certificates = []
+        self.switch(
+            "game",
+            mode="online",
+            online_role=role if role in ("host", "guest") else "host",
+            online_session=connection or self.online_client,
+            room=str(room or ""),
+            environment=env_id,
+            difficulty=difficulty,
+        )
+
+    def settle_online_game(
+        self,
+        model: GameModel,
+        winner: str | None = None,
+        reason: str | None = None,
+        room: str = "",
+    ) -> None:
+        """联机结算：不写最高分、成就与证书，只生成双方比分摘要并切到结算页。"""
+        role = model.online_role or "host"
+        rival = model.rival
+        rival_score = int(rival.score) if rival is not None else 0
+        rival_length = int(rival.length) if rival is not None else 0
+        score = int(model.score)
+        if winner is None:
+            winner = model.online_winner
+        if reason is None:
+            reason = model.online_reason
+        if winner == "draw":
+            outcome = "draw"
+        elif winner == role:
+            outcome = "win"
+        elif winner in ("host", "guest"):
+            outcome = "lose"
+        elif score > rival_score:
+            outcome = "win"
+        elif score < rival_score:
+            outcome = "lose"
+        else:
+            outcome = "draw"
+        summary = {
+            "mode": "online",
+            "online": True,
+            "role": role,
+            "outcome": outcome,
+            "winner": winner,
+            "won": outcome == "win",
+            "score": score,
+            "rival_score": rival_score,
+            "length": int(model.length),
+            "rival_length": rival_length,
+            "reason": reason,
+            "room": str(room or ""),
+            "new_record": False,
+            "best": 0,
+            "level": 0,
+            "credits": 0,
+            "achievements": [],
+            "certs": [],
+        }
         self.switch("result", summary=summary)
 
     # ------------------------------------------------------------------ 全局快捷键
@@ -242,7 +489,7 @@ class App:
         audio.play_music(desired)
 
     def handle_event(self, event: pygame.event.Event) -> None:
-        if event.type == pygame.KEYDOWN:
+        if event.type == pygame.KEYDOWN and not self.scene.text_input_active:
             if event.key == pygame.K_b:
                 self.toggle_music()
                 return
@@ -265,7 +512,10 @@ class App:
     def update(self, dt: float) -> None:
         self.background.update(dt)
         self.scene.update(dt)
-        self._sync_music()
+        if self._audio_ready:
+            self._sync_music()
+        elif self.is_web and self.audio.pump_preload(2):
+            self._audio_ready = True
         if self.osd_timer > 0.0:
             self.osd_timer = max(0.0, self.osd_timer - dt)
 
@@ -308,8 +558,8 @@ class App:
         self.render()
         pygame.display.flip()
 
-    def run(self, max_frames: int | None = None) -> None:
-        """主循环：处理事件、按真实帧间隔更新并渲染。"""
+    async def run_async(self, max_frames: int | None = None) -> None:
+        """主循环（协程）：桌面与网页版（pygbag）共用，每帧让出事件循环。"""
         self.running = True
         frames = 0
         while self.running:
@@ -325,11 +575,24 @@ class App:
             self.render()
             pygame.display.flip()
             frames += 1
+            if frames == 1 and self.is_web:
+                # 启动页等主菜单首帧真正画出来后再淡出
+                web_bridge.mark_ready()
             if max_frames is not None and frames >= max_frames:
                 break
+            await asyncio.sleep(0)
+
+    def run(self, max_frames: int | None = None) -> None:
+        """桌面同步入口；网页版由根目录 main.py 直接 await run_async。"""
+        asyncio.run(self.run_async(max_frames))
 
     def close(self) -> None:
+        try:
+            self.online_client.close()
+        except Exception:
+            pass
         self.audio.stop_music()
+        ui.set_fast_alpha(False)
         ui.clear_font_cache()
         sprites.clear_caches()
         pygame.quit()

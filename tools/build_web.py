@@ -1,0 +1,620 @@
+"""《碳链》网页版构建脚本：字体子集化 → pygbag 打包 → 自托管 CDN → 后处理 index.html。
+
+用法（在项目根目录）：
+    python tools/build_web.py                 # 可用 .venv 里的 python.exe 运行
+    python tools/build_web.py --relay-url wss://relay.example.com/ws
+    python tools/build_web.py --no-self-host-cdn   # 回退到远程 CDN 运行时
+
+产物输出到 build/web/（index.html、favicon.png、carbon_chain.apk/.tar.gz、
+cc_net.js、cc_input.js、cdn/、.nojekyll），可直接交给 GitHub Pages 或任意静态服务器。
+自托管 CDN（build/web/cdn/，约 5 MB）由本脚本下载并缓存到 build/cdn-cache/，
+首次加载无需再访问外网 GitHub Pages；下载失败时自动回退远程 CDN。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+WEB_DIR = ROOT / "web"
+ASSETS_DIR = ROOT / "assets"
+FONT_DIR = ASSETS_DIR / "fonts"
+BUILD_ROOT = ROOT / "build"
+STAGE_DIR = BUILD_ROOT / "carbon_chain"
+OUT_DIR = BUILD_ROOT / "web"
+ICON_PATH = BUILD_ROOT / "favicon.png"
+APP_NAME = "carbon_chain"
+APP_TITLE = "《碳链》Carbon Chain"
+FONT_NAMES = ("NotoSansSC-Regular.otf", "NotoSansSC-Bold.otf")
+
+EXTRA_CHARS = (
+    "，。、：；！？（）《》【】“”‘’…—·～＋－×÷°±→←↑↓↔⇌●○◆◇★☆✓✗⚠▲▼◀▶" "①②③④⑤⑥⑦⑧⑨⑩℃№"
+)
+
+# 自托管 CDN：镜像 pygbag 0.9.3 运行时与 pep0723 的 pygame-ce 轮子到 build/web/cdn/
+CDN_BASE = "https://pygame-web.github.io/cdn/"
+PYGBAG_VERSION = "0.9.3"
+PY_ABI = "cp312"
+PY_API = "wasm32_bi_emscripten"
+CDN_MIRROR_FILES = (
+    f"{PYGBAG_VERSION}/pythons.js",
+    f"{PYGBAG_VERSION}/cpythonrc.py",
+    f"{PYGBAG_VERSION}/cpython312/main.js",
+    f"{PYGBAG_VERSION}/cpython312/main.data",
+    f"{PYGBAG_VERSION}/cpython312/main.wasm",
+    f"{PYGBAG_VERSION}/empty.ogg",
+    f"{PYGBAG_VERSION}/empty.html",
+    f"index-{PYGBAG_VERSION}-{PY_ABI}.json",
+)
+CDN_CACHE_DIR = BUILD_ROOT / "cdn-cache"
+
+VIEWPORT_META = (
+    '<meta name="viewport" content="width=device-width, initial-scale=1.0, '
+    'maximum-scale=1.0, user-scalable=no, viewport-fit=cover">'
+)
+
+WEB_STYLE = """<style id="cc-web-style">
+html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+  background: #0a1220 !important; overscroll-behavior: none; touch-action: none;
+  -webkit-user-select: none; user-select: none;
+  -webkit-tap-highlight-color: transparent; }
+body { position: fixed; inset: 0; }
+canvas.emscripten { touch-action: none; }
+#infobox { background: rgba(10, 18, 32, 0.94) !important; color: #e8f2ff !important;
+  border: 1px solid #3d7ab8; border-radius: 14px; max-width: 86vw; text-align: center;
+  font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif; }
+#cc-splash { position: fixed; inset: 0; z-index: 1000000; display: flex;
+  flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+  background: radial-gradient(circle at 50% 35%, #16283f 0%, #0a1220 72%);
+  color: #e8f2ff; transition: opacity 0.35s ease;
+  font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif; }
+#cc-splash.cc-hide { opacity: 0; pointer-events: none; }
+#cc-splash .cc-logo { font-size: clamp(34px, 8vw, 64px); font-weight: 800;
+  letter-spacing: 0.08em; color: #7fd8ff;
+  text-shadow: 0 0 24px rgba(96, 196, 255, 0.45); }
+#cc-splash .cc-sub { font-size: clamp(13px, 3vw, 18px); color: #9fb6cf;
+  letter-spacing: 0.14em; }
+#cc-splash .cc-bar { width: min(280px, 62vw); height: 8px; border-radius: 4px;
+  background: #16283f; overflow: hidden; }
+#cc-splash .cc-bar i { display: block; height: 100%; width: 0%;
+  background: linear-gradient(90deg, #3fa6ff, #8be6c0); transition: width 0.2s ease; }
+#cc-splash .cc-status { font-size: clamp(12px, 2.8vw, 15px); color: #c6d8ec;
+  min-height: 1.4em; text-align: center; padding: 0 18px; }
+#cc-splash.cc-ready .cc-status { color: #ffe08a; font-weight: 700; }
+#cc-rotate { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%);
+  z-index: 1000001; display: none; padding: 10px 18px; border-radius: 22px;
+  background: rgba(10, 18, 32, 0.92); border: 1px solid #3d7ab8; color: #e8f2ff;
+  font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-size: 14px; pointer-events: none; white-space: nowrap; }
+@media (orientation: portrait) and (max-width: 900px) { #cc-rotate { display: block; } }
+#cc-fullscreen { position: fixed; top: calc(8px + env(safe-area-inset-top));
+  right: calc(8px + env(safe-area-inset-right)); z-index: 1000002; padding: 6px 12px;
+  border-radius: 16px; background: rgba(10, 18, 32, 0.72);
+  border: 1px solid rgba(140, 196, 246, 0.55); color: #dcecff; display: none;
+  font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-size: 13px; cursor: pointer; }
+body.cc-running #cc-fullscreen { display: block; }
+#cc-fullscreen.cc-on { opacity: 0.45; }
+</style>"""
+
+BODY_HTML = """<div id="cc-splash">
+  <div class="cc-logo">碳链</div>
+  <div class="cc-sub">CARBON CHAIN · 化学主题贪吃蛇</div>
+  <div class="cc-bar"><i id="cc-bar-fill"></i></div>
+  <div class="cc-status" id="cc-status-text">正在初始化…</div>
+</div>
+<div id="cc-rotate">建议横屏游玩：旋转手机可获得更宽视野</div>
+<button id="cc-fullscreen" type="button">全屏</button>"""
+
+BODY_SCRIPT = """<script id="cc-web-boot">
+(function () {
+  "use strict";
+  var splash = document.getElementById("cc-splash");
+  var statusEl = document.getElementById("cc-status-text");
+  var barEl = document.getElementById("cc-bar-fill");
+  var fsBtn = document.getElementById("cc-fullscreen");
+  var started = false;
+  var seenBox = false;
+  var bootWaitStart = 0;
+
+  window.ccMarkReady = function () {
+    window.__ccReady = true;
+  };
+
+  document.addEventListener("contextmenu", function (e) { e.preventDefault(); });
+  document.addEventListener("gesturestart", function (e) { e.preventDefault(); });
+
+  function setStatus(text, ratio) {
+    if (text && statusEl) { statusEl.textContent = text; }
+    if (typeof ratio === "number" && barEl) {
+      var pct = Math.max(0, Math.min(100, Math.round(ratio * 100)));
+      barEl.style.width = pct + "%";
+    }
+  }
+  function finish() {
+    if (started) { return; }
+    started = true;
+    document.body.classList.add("cc-running");
+    if (splash) {
+      splash.classList.add("cc-hide");
+      setTimeout(function () {
+        if (splash) { splash.style.display = "none"; }
+      }, 420);
+    }
+  }
+  function mapText(raw) {
+    var t = (raw || "").trim();
+    if (!t) { return ""; }
+    if (t.indexOf("Ready to start") === 0) { return "点击或触摸屏幕开始游戏"; }
+    if (t.indexOf("Downloading") === 0) { return "正在下载运行环境…"; }
+    if (t.indexOf("Loading") === 0) { return "正在加载游戏资源…"; }
+    if (t.indexOf("installing") === 0) { return "正在准备运行环境…"; }
+    return t;
+  }
+  var BOOT_WAIT_TIMEOUT_MS = 45000;
+  function tick() {
+    if (started) { return; }
+    if (window.__ccReady) { finish(); return; }
+    var bar = document.getElementById("progress");
+    var status = document.getElementById("status");
+    var box = document.getElementById("infobox");
+    var ratio = null;
+    if (bar && Number(bar.max) > 0) {
+      ratio = Number(bar.value) / Number(bar.max);
+    }
+    var boxText = box ? (box.innerText || "").trim() : "";
+    var statusText = status ? (status.innerText || "").trim() : "";
+    var boxHidden = !box || box.style.display === "none";
+    if (boxHidden && seenBox) {
+      if (!bootWaitStart) { bootWaitStart = Date.now(); }
+      setStatus("正在启动游戏…", 1);
+      if (Date.now() - bootWaitStart > BOOT_WAIT_TIMEOUT_MS) { finish(); }
+      return;
+    }
+    if (!boxHidden) { seenBox = true; }
+    var ready = boxText.indexOf("Ready to start") === 0;
+    if (splash) { splash.classList.toggle("cc-ready", ready); }
+    setStatus(mapText(boxText) || mapText(statusText) || "正在初始化…",
+      ready ? 1 : ratio);
+  }
+  setInterval(tick, 150);
+
+  if (fsBtn) {
+    var rootEl = document.documentElement;
+    var reqFs = rootEl.requestFullscreen || rootEl.webkitRequestFullscreen;
+    var exitFs = document.exitFullscreen || document.webkitExitFullscreen;
+    if (!reqFs) {
+      fsBtn.style.display = "none";
+    } else {
+      fsBtn.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        try {
+          if (document.fullscreenElement || document.webkitFullscreenElement) {
+            if (exitFs) { exitFs.call(document); }
+          } else {
+            reqFs.call(rootEl);
+          }
+        } catch (e) {}
+      });
+      document.addEventListener("fullscreenchange", function () {
+        var on = !!(document.fullscreenElement || document.webkitFullscreenElement);
+        fsBtn.textContent = on ? "退出全屏" : "全屏";
+        fsBtn.classList.toggle("cc-on", on);
+      });
+    }
+  }
+})();
+</script>"""
+
+
+def normalize_relay_url(url: str) -> str:
+    """校验注入的默认中继地址（留空表示不注入）。"""
+    url = str(url or "").strip()
+    if not url:
+        return ""
+    if not re.match(r"^wss?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$", url):
+        raise ValueError(f"中继地址必须是 ws:// 或 wss:// 开头的合法 URL：{url!r}")
+    return url
+
+
+def collect_chars(roots: list[Path]) -> str:
+    """收集字体子集所需字符：ASCII 可打印 + 常用标点 + 各源码文件中的全部字符。"""
+    chars = {chr(code) for code in range(0x20, 0x7F)}
+    chars.update(EXTRA_CHARS)
+    for root in roots:
+        if not root.exists():
+            continue
+        files = [root] if root.is_file() else sorted(root.rglob("*.py"))
+        for path in files:
+            if "__pycache__" in path.parts:
+                continue
+            for ch in path.read_text(encoding="utf-8"):
+                if ch.isprintable():
+                    chars.add(ch)
+    return "".join(sorted(chars))
+
+
+def subset_font(src: Path, dst: Path, chars: str) -> None:
+    """用 fontTools 把随包中文字体裁剪为只含实际用到的字符。"""
+    from fontTools import subset
+
+    options = subset.Options()
+    options.name_IDs = ["*"]
+    options.name_languages = ["*"]
+    options.notdef_outline = True
+    font = subset.load_font(str(src), options)
+    subsetter = subset.Subsetter(options=options)
+    subsetter.populate(text=chars)
+    subsetter.subset(font)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    subset.save_font(font, str(dst), options)
+    font.close()
+
+
+def stage_project(stage: Path, chars: str | None = None) -> str:
+    """把 main.py、src/ 与按需子集化的 assets/ 暂存到打包目录（保留 build 缓存）。"""
+    stage.mkdir(parents=True, exist_ok=True)
+    for name in ("main.py", "src", "assets"):
+        target = stage / name
+        if target.is_dir():
+            shutil.rmtree(target)
+        elif target.exists():
+            target.unlink()
+    shutil.copy2(ROOT / "main.py", stage / "main.py")
+    ignore = shutil.ignore_patterns("__pycache__", "*.pyc", *FONT_NAMES)
+    shutil.copytree(ROOT / "src", stage / "src", ignore=ignore)
+    shutil.copytree(ASSETS_DIR, stage / "assets", ignore=ignore)
+    if chars is None:
+        chars = collect_chars([ROOT / "main.py", ROOT / "src"])
+    fonts_out = stage / "assets" / "fonts"
+    fonts_out.mkdir(parents=True, exist_ok=True)
+    for name in FONT_NAMES:
+        src = FONT_DIR / name
+        if not src.is_file():
+            raise FileNotFoundError(f"缺少随包字体：{src}")
+        subset_font(src, fonts_out / name, chars)
+    return chars
+
+
+def render_favicon(path: Path) -> None:
+    """生成 64×64 站点图标：深色底 + 青色苯环六边形 + 琥珀色碳核。"""
+    os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+    import pygame
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    surf = pygame.Surface((64, 64), pygame.SRCALPHA)
+    surf.fill((10, 18, 32, 255))
+
+    def hexagon(cx: float, cy: float, radius: float) -> list[tuple[int, int]]:
+        return [
+            (
+                int(round(cx + radius * math.cos(math.radians(60 * i - 90)))),
+                int(round(cy + radius * math.sin(math.radians(60 * i - 90)))),
+            )
+            for i in range(6)
+        ]
+
+    pygame.draw.polygon(surf, (86, 210, 246), hexagon(32, 32, 25), 5)
+    for vertex in hexagon(32, 32, 25)[::2]:
+        pygame.draw.circle(surf, (232, 248, 255), vertex, 3)
+    pygame.draw.polygon(surf, (255, 196, 96), hexagon(32, 33, 11))
+    pygame.draw.circle(surf, (255, 244, 214), (28, 28), 3)
+    pygame.image.save(surf, str(path))
+
+
+def run_pygbag(stage: Path, icon: Path, title: str = APP_TITLE) -> Path:
+    """调用 pygbag 构建；返回 pygbag 生成的 web 目录。"""
+    web_out = stage / "build" / "web"
+    if web_out.exists():
+        # 只清空产物文件，保留 build/web 目录本身与 build/web-cache
+        # （pygbag 复用缓存时不重建目录）
+        for child in web_out.iterdir():
+            if child.is_dir():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+    else:
+        web_out.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        sys.executable,
+        "-m",
+        "pygbag",
+        "--build",
+        "--no_opt",
+        "--disable-sound-format-error",
+        "--title",
+        title,
+        "--package",
+        "web.carbon_chain",
+        "--icon",
+        icon.as_posix(),
+        stage.as_posix(),
+    ]
+    env = dict(os.environ)
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    proc = subprocess.run(
+        cmd,
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if proc.returncode != 0 or not (web_out / "index.html").is_file():
+        tail = "\n".join(
+            ((proc.stdout or "") + "\n" + (proc.stderr or "")).splitlines()[-30:]
+        )
+        raise RuntimeError(f"pygbag 构建失败（退出码 {proc.returncode}）：\n{tail}")
+    return web_out
+
+
+def _fetch_cached(cache_dir: Path, base_url: str, rel: str) -> Path:
+    """下载单个 CDN 文件到缓存目录（已存在则复用）。"""
+    dst = cache_dir / rel
+    if dst.is_file() and dst.stat().st_size > 0:
+        return dst
+    url = base_url.rstrip("/") + "/" + rel
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".part")
+    try:
+        request = urllib.request.Request(
+            url, headers={"User-Agent": "carbon-chain-build-web"}
+        )
+        with (
+            urllib.request.urlopen(request, timeout=120) as resp,
+            open(tmp, "wb") as fh,
+        ):
+            shutil.copyfileobj(resp, fh)
+        if tmp.stat().st_size <= 0:
+            raise OSError(f"空文件：{url}")
+        tmp.replace(dst)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    return dst
+
+
+def mirror_cdn(cache_dir: Path, base_url: str = CDN_BASE) -> list[str]:
+    """准备自托管 CDN 镜像（下载到缓存目录）；返回要复制的相对路径列表。"""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    index_rel = f"index-{PYGBAG_VERSION}-{PY_ABI}.json"
+    index_path = _fetch_cached(cache_dir, base_url, index_rel)
+    try:
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"CDN 索引无法解析：{exc}") from exc
+    if not isinstance(index, dict) or not index.get("pygame"):
+        raise RuntimeError("CDN 索引缺少 pygame 轮子条目")
+    files = list(CDN_MIRROR_FILES)
+    wheel_rel = str(index["pygame"]).replace("<abi>", PY_ABI).replace("<api>", PY_API)
+    if wheel_rel not in files:
+        files.append(wheel_rel)
+    for rel in files:
+        _fetch_cached(cache_dir, base_url, rel)
+    return files
+
+
+def copy_cdn(cache_dir: Path, out_dir: Path, files: list[str]) -> None:
+    """把缓存好的 CDN 文件按原相对布局复制到 build/web/cdn/。
+
+    cpythonrc.py 在复制时注入一行 PYGPI 引导：pep0723 的仓库索引在首次
+    preload 时就固定（早于 index.html 模板里的 Python 执行），必须在
+    import_site 入口处就把 PYGPI 指向同源的 window.CC_CDN_BASE，
+    否则 pygame 轮子仍会从远程 CDN 下载。
+    """
+    root = out_dir / "cdn"
+    if root.exists():
+        shutil.rmtree(root)
+    for rel in files:
+        src = cache_dir / rel
+        dst = root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if rel == CPYTHONRC_REL:
+            text = src.read_bytes().decode("utf-8")
+            dst.write_bytes(patch_cpythonrc(text).encode("utf-8"))
+        else:
+            shutil.copy2(src, dst)
+
+
+CPYTHONRC_REL = f"{PYGBAG_VERSION}/cpythonrc.py"
+CPYTHONRC_ANCHOR = "async def import_site(__file__, run=True):\n"
+CPYTHONRC_PATCH = """    # cc_self_host_cdn: pep0723 读取 PYGPI 早于 main.py 执行
+    try:
+        _cc_pygpi = platform.window.CC_CDN_BASE
+        if _cc_pygpi and not os.environ.get("PYGPI"):
+            os.environ["PYGPI"] = str(_cc_pygpi)
+    except Exception:
+        pass
+"""
+
+
+def patch_cpythonrc(source: str) -> str:
+    """给 pygbag 的 cpythonrc.py 注入：进入 import_site 即设置同源 PYGPI。"""
+    source = source.replace("\r\n", "\n")
+    if "cc_self_host_cdn" in source:
+        return source
+    if CPYTHONRC_ANCHOR not in source:
+        raise ValueError("cpythonrc.py 缺少 import_site 注入点")
+    return source.replace(CPYTHONRC_ANCHOR, CPYTHONRC_ANCHOR + CPYTHONRC_PATCH, 1)
+
+
+PYGPI_SNIPPET = """    # cc_self_host_cdn: pep0723 wheels from the same-origin cdn/
+    try:
+        import os as _cc_os
+        _cc_pygpi = platform.window.CC_CDN_BASE
+        if _cc_pygpi:
+            _cc_os.environ["PYGPI"] = _cc_pygpi
+    except Exception:
+        pass
+"""
+
+
+def postprocess_index(html: str, relay_url: str = "", self_host: bool = False) -> str:
+    """后处理 pygbag 的 index.html：中文标题、加载页、横屏提示、全屏、中继注入。
+
+    self_host=True 时把 pygbag 运行时与 pep0723 依赖改为同源 cdn/ 相对路径，
+    去掉未使用的 xterm 终端模块并注入 PYGPI，使首次加载不再依赖外网 CDN。
+    """
+    relay = normalize_relay_url(relay_url)
+    out = re.sub(r"<html[^>]*>", '<html lang="zh-CN">', html, count=1)
+    out = re.sub(r"<title>.*?</title>", f"<title>{APP_TITLE}</title>", out, count=1)
+    viewport_pair = re.compile(
+        r'<meta name="viewport"[^>]*>\s*<meta name="viewport"[^>]*>'
+    )
+    if viewport_pair.search(out):
+        out = viewport_pair.sub(VIEWPORT_META, out, count=1)
+    else:
+        out = out.replace("</head>", VIEWPORT_META + "\n</head>", 1)
+    if self_host:
+        out = out.replace("https://pygame-web.github.io/cdn/", "cdn/")
+        out = re.sub(r'<script src="cdn/[^"]*browserfs\.min\.js"></script>\s*', "", out)
+        out = out.replace('data-os="vtx,snd,gui"', 'data-os="snd,gui"')
+        source_line = "    await shell.source(main, callback=ui_callback)"
+        if source_line not in out:
+            raise ValueError("index.html 缺少 shell.source 注入点，无法设置本地 PYGPI")
+        out = out.replace(source_line, PYGPI_SNIPPET + source_line, 1)
+    head_parts = [
+        '<meta name="theme-color" content="#0a1220">',
+        '<meta name="apple-mobile-web-app-capable" content="yes">',
+        WEB_STYLE,
+        f"<script>window.CC_DEFAULT_RELAY = {json.dumps(relay)};</script>",
+    ]
+    if self_host:
+        head_parts.append(
+            '<script>window.CC_CDN_BASE = new URL("cdn/", '
+            "document.baseURI).href;</script>"
+        )
+    head_parts += [
+        '<script src="cc_net.js"></script>',
+        '<script src="cc_input.js"></script>',
+    ]
+    head_block = "\n".join(head_parts)
+    if "</head>" not in out or "<body>" not in out:
+        raise ValueError("index.html 缺少 </head> 或 <body>，无法注入网页版增强")
+    out = out.replace("</head>", head_block + "\n</head>", 1)
+    out = out.replace("<body>", "<body>\n" + BODY_HTML + "\n" + BODY_SCRIPT, 1)
+    for marker in (
+        "cc-splash",
+        "cc-rotate",
+        "cc-fullscreen",
+        "cc_net.js",
+        "cc_input.js",
+        "CC_DEFAULT_RELAY",
+        "ccMarkReady",
+        "正在启动游戏",
+    ):
+        if marker not in out:
+            raise ValueError(f"index.html 后处理缺失标记：{marker}")
+    if self_host:
+        for marker in (
+            'src="cdn/0.9.3/pythons.js"',
+            'cdn : "cdn/0.9.3/"',
+            'data-os="snd,gui"',
+            "CC_CDN_BASE",
+            "cc_self_host_cdn",
+        ):
+            if marker not in out:
+                raise ValueError(f"index.html 自托管 CDN 改写缺失标记：{marker}")
+    return out
+
+
+def build_web(
+    relay_url: str = "",
+    title: str = APP_TITLE,
+    self_host_cdn: bool = True,
+    cdn_cache: Path | None = None,
+) -> Path:
+    """完整构建流程；返回产物目录 build/web。"""
+    relay = normalize_relay_url(relay_url)
+    if not (ROOT / "main.py").is_file():
+        raise FileNotFoundError("缺少根目录 main.py（pygbag 入口）")
+    for js_name in ("cc_net.js", "cc_input.js"):
+        if not (WEB_DIR / js_name).is_file():
+            raise FileNotFoundError(f"缺少网页桥接脚本：web/{js_name}")
+    chars = collect_chars([ROOT / "main.py", ROOT / "src"])
+    stage_project(STAGE_DIR, chars)
+    render_favicon(ICON_PATH)
+    mirror_files: list[str] = []
+    cache_dir = Path(cdn_cache) if cdn_cache is not None else CDN_CACHE_DIR
+    if self_host_cdn:
+        try:
+            mirror_files = mirror_cdn(cache_dir)
+        except Exception as exc:
+            print(
+                f"[build_web] 自托管 CDN 准备失败，回退远程 CDN：{exc}",
+                file=sys.stderr,
+            )
+            mirror_files = []
+    pygbag_out = run_pygbag(STAGE_DIR, ICON_PATH, title)
+    if OUT_DIR.exists():
+        shutil.rmtree(OUT_DIR)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    index_html = (pygbag_out / "index.html").read_text(encoding="utf-8")
+    (OUT_DIR / "index.html").write_text(
+        postprocess_index(index_html, relay, self_host=bool(mirror_files)),
+        encoding="utf-8",
+    )
+    for item in pygbag_out.iterdir():
+        if item.is_file() and item.name != "index.html":
+            shutil.copy2(item, OUT_DIR / item.name)
+    shutil.copy2(WEB_DIR / "cc_net.js", OUT_DIR / "cc_net.js")
+    shutil.copy2(WEB_DIR / "cc_input.js", OUT_DIR / "cc_input.js")
+    if mirror_files:
+        copy_cdn(cache_dir, OUT_DIR, mirror_files)
+    (OUT_DIR / ".nojekyll").write_text("", encoding="utf-8")
+    return OUT_DIR
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="构建《碳链》网页版到 build/web")
+    parser.add_argument(
+        "--relay-url",
+        default=os.environ.get("CC_RELAY_URL", ""),
+        help="注入 index.html 的默认 wss:// 中继地址（默认读环境变量 CC_RELAY_URL）",
+    )
+    parser.add_argument(
+        "--no-self-host-cdn",
+        action="store_true",
+        help="不镜像 pygbag 运行时与 pygame-ce 轮子，回退为远程 CDN",
+    )
+    args = parser.parse_args(argv)
+    try:
+        out_dir = build_web(args.relay_url, self_host_cdn=not args.no_self_host_cdn)
+    except Exception as exc:
+        print(f"[build_web] 构建失败：{exc}", file=sys.stderr)
+        return 1
+    print(f"[build_web] 构建完成：{out_dir}")
+    relay = normalize_relay_url(args.relay_url)
+    print(f"[build_web] 默认中继地址：{relay or '（未注入，使用大厅默认地址）'}")
+    index_text = (out_dir / "index.html").read_text(encoding="utf-8")
+    if "cc_self_host_cdn" in index_text:
+        cdn_dir = out_dir / "cdn"
+        cdn_size = (
+            sum(p.stat().st_size for p in cdn_dir.rglob("*") if p.is_file())
+            if cdn_dir.is_dir()
+            else 0
+        )
+        print(f"[build_web] 自托管 CDN：cdn/（{cdn_size / 1024 / 1024:.1f} MB）")
+    else:
+        print("[build_web] 自托管 CDN：未启用（使用远程 CDN）")
+    for item in sorted(out_dir.iterdir()):
+        if item.is_file():
+            print(f"  {item.name:24s} {item.stat().st_size / 1024:9.1f} KB")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

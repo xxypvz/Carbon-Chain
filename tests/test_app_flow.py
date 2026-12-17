@@ -9,7 +9,7 @@ from typing import Any
 
 import pygame
 import pytest
-from src.modules import achievements, config_store, quiz
+from src.modules import achievements, config_store, quiz, science
 from src.modules.app import MUSIC_VOLUME_STEP, OSD_DURATION, App
 from src.modules.core.game_model import (
     DropItem,
@@ -32,11 +32,32 @@ from src.modules.scenes.game_scene import (
     BADGE_HOLD,
     BADGE_SLIDE_IN,
     BADGE_SLIDE_OUT,
+    CERT_CARD_SIZE,
+    CERT_HOLD,
+    CERT_SLIDE_IN,
+    CERT_SLIDE_OUT,
 )
 
 
 @pytest.fixture()
 def app(tmp_path: Path):
+    import copy
+
+    # 老流程测试关闭第五轮新增的打断式玩法（复活/拆弹答题、晶片、化学史横幅、
+    # 危险科普），保持确定性；第五轮专项测试使用默认设置（full_app）。
+    settings = copy.deepcopy(config_store.DEFAULT_SETTINGS)
+    settings["quiz"]["revive_enabled"] = False
+    settings["quiz"]["fuse_quiz_enabled"] = False
+    settings["collection"]["element_crystals"] = False
+    settings["collection"]["history_enabled"] = False
+    settings["collection"]["hazard_tips"] = False
+    application = App(data_dir=tmp_path, settings=settings)
+    yield application
+    application.close()
+
+
+@pytest.fixture()
+def full_app(tmp_path: Path):
     application = App(data_dir=tmp_path)
     yield application
     application.close()
@@ -87,6 +108,17 @@ def clear_field(model) -> None:
     model.obstacles.clear()
     model.gate_walls.clear()
     model.particles.clear()
+    # 第五轮新增场地物体与状态一并清空
+    model.element_chips.clear()
+    model.fuse_quiz = None
+    model.revive_quiz = None
+    model.revive_used = 0
+    model.revive_grace_timer = 0.0
+    model.current_event = None
+    model.history_triggered = True
+    model.run_elements.clear()
+    model._element_spawn_timer = 999.0
+    model.quiz_timer = 0.0
     # 关闭食物随机补充：否则蛇移动中可能随机吃到新食物而升级/触发反应
     model.cfg["spawn"]["food_target"] = 0
     model._was_in_impurity = False
@@ -126,7 +158,7 @@ def test_app_boots_into_menu_with_audio_loaded(app: App) -> None:
 
 
 def test_step_renders_every_scene_without_error(app: App) -> None:
-    for name in ("menu", "skins", "mixing", "lab"):
+    for name in ("menu", "online", "skins", "mixing", "lab"):
         app.switch(name)
         app.step(1 / 60)
         assert app.scene_name == name
@@ -153,17 +185,22 @@ def test_menu_mouse_and_keyboard_navigation(app: App) -> None:
     assert app.scene_name == "skins"
     click(app, app.scene.btn_back.rect.center)
     assert app.scene_name == "menu"
-    # 键盘：下移到“溶液调配”，回车进入，Esc 返回
+    # 键盘：下移到“联机对战”，回车进入联机大厅，Esc 返回主菜单
     key(app, pygame.K_DOWN)
     assert menu.selected == 1
-    key(app, pygame.K_UP)
-    key(app, pygame.K_UP)
+    key(app, pygame.K_RETURN)
+    assert app.scene_name == "online"
+    key(app, pygame.K_ESCAPE)
+    assert app.scene_name == "menu"
+    assert menu.selected == 0
+    key(app, pygame.K_UP)  # 从 0 向上循环到末尾“退出游戏”
     assert menu.selected == len(menu.buttons) - 1
     key(app, pygame.K_RETURN)
     assert app.scene_name == "menu"  # 选中了“退出游戏”但没有启动主循环
     assert app.running is False
     app.running = True
-    menu.selected = 1
+    # 第三个按钮是“溶液调配”（0 开始游戏 / 1 联机对战 / 2 溶液调配）
+    menu.selected = 2
     key(app, pygame.K_SPACE)
     assert app.scene_name == "mixing"
     key(app, pygame.K_ESCAPE)
@@ -237,9 +274,9 @@ def test_skin_select_saves_profile_and_starts_with_choices(
     assert model.difficulty == "hard"
     assert app.scene.difficulty == "hard"
     assert model.current_speed == pytest.approx(7.0 * 0.9)  # 固相期 ×0.9
-    assert model.cfg["opponent"]["move_interval"] == pytest.approx(0.14)
-    assert model.cfg["opponent"]["ai_level"] == 2
-    assert model.cfg["opponent"]["count"] == 4
+    assert model.cfg["opponent"]["move_interval"] == pytest.approx(0.11)
+    assert model.cfg["opponent"]["ai_level"] == 3
+    assert model.cfg["opponent"]["count"] == 10
     assert model.cfg["opponent"]["turn_inertia"] == 2
     assert app.scene.control_mode == "mouse"
     saved = read_profile(tmp_path)
@@ -307,7 +344,7 @@ def test_skin_select_mode_and_control_rollback(app: App, tmp_path: Path) -> None
     assert app.scene.control_mode == "wasd"
     assert app.scene.model.difficulty == "easy"
     assert app.scene.model.current_speed == pytest.approx(5.2 * 0.9)
-    assert app.scene.model.cfg["opponent"]["ai_level"] == 0
+    assert app.scene.model.cfg["opponent"]["ai_level"] == 1
     saved = read_profile(tmp_path)
     assert saved["mode"] == "goal" and saved["control_mode"] == "wasd"
     assert saved["difficulty"] == "easy"
@@ -323,7 +360,7 @@ def test_game_scene_difficulty_from_profile_and_kwarg(app: App, tmp_path: Path) 
     gs = app.scene
     assert gs.difficulty == "easy"
     assert gs.model.difficulty == "easy"
-    assert gs.model.cfg["opponent"]["ai_level"] == 0
+    assert gs.model.cfg["opponent"]["ai_level"] == 1
     key(app, pygame.K_SPACE)
     assert gs.paused is True
     app.step(1 / 60)
@@ -343,7 +380,7 @@ def test_game_scene_difficulty_from_profile_and_kwarg(app: App, tmp_path: Path) 
     app.start_game()
     assert app.scene.model.mode == "endless"
     assert app.scene.model.difficulty == "normal"
-    assert app.scene.model.cfg["opponent"]["ai_level"] == 1
+    assert app.scene.model.cfg["opponent"]["ai_level"] == 2
 
 
 # --------------------------------------------------------------------- 溶液调配
@@ -493,6 +530,7 @@ def test_game_over_settles_saves_highscore_and_result_keys(
         "level": 1,
         "credits": 0,
         "achievements": ["score_10"],
+        "certs": [],
     }
     assert app.highscores == {"goal": 12, "endless": 0}
     assert config_store.load_highscores(tmp_path) == {"goal": 12, "endless": 0}
@@ -570,6 +608,7 @@ def test_goal_mode_banner_then_auto_settles_as_win(app: App, tmp_path: Path) -> 
         "level": 1,
         "credits": 0,
         "achievements": ["score_10", "score_30"],
+        "certs": [],
     }
     assert app.scene_name == "result"
     assert app.highscores == {"goal": 31, "endless": 0}
@@ -739,8 +778,7 @@ def test_mouse_scheme_steers_persistently_and_ignores_keyboard(
     assert list(model.pending_dirs) == []
     assert gs._mouse_active == 0.0  # 未移动鼠标前不接管
 
-    head_px = gs.field_x + (model.head.x + 0.5) * gs.cell
-    head_py = gs.field_y + (model.head.y + 0.5) * gs.cell
+    head_px, head_py = gs.screen_pos(model.head.x, model.head.y)
     monkeypatch.setattr(
         pygame.mouse, "get_pos", lambda: (int(head_px), int(head_py - 150))
     )
@@ -858,10 +896,10 @@ def test_custom_difficulty_modal_open_adjust_reset_and_rollback(
     click(app, scene.custom_buttons["opponent_count"][0].rect.center)
     click(app, scene.custom_buttons["blast_scale"][1].rect.center)
     assert scene.custom["player_speed"] == pytest.approx(6.5)
-    assert scene.custom["opponent_interval"] == pytest.approx(0.21)
-    assert scene.custom["opponent_count"] == 2
+    assert scene.custom["opponent_interval"] == pytest.approx(0.17)
+    assert scene.custom["opponent_count"] == 6
     assert scene.custom["blast_scale"] == pytest.approx(1.1)
-    assert scene._format_custom_value("opponent_interval", 0.21) == "0.21"
+    assert scene._format_custom_value("opponent_interval", 0.17) == "0.17"
     assert scene._format_custom_value("player_speed", 6.5) == "6.5"
     assert scene._format_custom_value("blast_scale", 1.1) == "×1.1"
     assert scene._format_custom_value("food_target", 8) == "8"
@@ -875,9 +913,13 @@ def test_custom_difficulty_modal_open_adjust_reset_and_rollback(
         click(app, scene.custom_buttons["opponent_count"][0].rect.center)
     assert scene.custom["opponent_count"] == 1
     # 成对反应上限为 0 时初始数量同样归零
-    click(app, scene.custom_buttons["pair_max"][0].rect.center)
-    click(app, scene.custom_buttons["pair_max"][0].rect.center)
+    for _ in range(3):
+        click(app, scene.custom_buttons["pair_max"][0].rect.center)
     assert scene.custom["pair_max"] == 0 and scene.custom["pair_initial"] == 0
+    # 对手智能等级可调到 Lv.3 并在上限处截断
+    for _ in range(5):
+        click(app, scene.custom_buttons["opponent_ai"][1].rect.center)
+    assert scene.custom["opponent_ai"] == 3
 
     # 重置恢复默认
     click(app, scene.btn_custom_reset.rect.center)
@@ -919,23 +961,25 @@ def test_custom_difficulty_start_pause_restart_and_persistence(
     for _ in range(2):
         click(app, scene.custom_buttons["player_speed"][1].rect.center)  # 7.0
     for _ in range(2):
-        click(app, scene.custom_buttons["opponent_interval"][0].rect.center)  # 0.15
-    click(app, scene.custom_buttons["opponent_count"][1].rect.center)  # 4
+        click(app, scene.custom_buttons["opponent_interval"][0].rect.center)  # 0.11
+    for _ in range(3):
+        click(app, scene.custom_buttons["opponent_count"][0].rect.center)  # 4
     click(app, scene.custom_buttons["opponent_inertia"][0].rect.center)  # 1
-    click(app, scene.custom_buttons["opponent_ai"][1].rect.center)  # 2
+    click(app, scene.custom_buttons["opponent_ai"][1].rect.center)  # 3
     for _ in range(2):
         click(app, scene.custom_buttons["blast_scale"][1].rect.center)  # 1.2
-    click(app, scene.custom_buttons["hazard_max"][1].rect.center)  # 3
-    click(app, scene.custom_buttons["hazard_initial"][1].rect.center)  # 2
-    click(app, scene.custom_buttons["pair_max"][0].rect.center)  # 1
+    click(app, scene.custom_buttons["hazard_max"][0].rect.center)  # 3
+    click(app, scene.custom_buttons["hazard_initial"][0].rect.center)  # 2
+    for _ in range(2):
+        click(app, scene.custom_buttons["pair_max"][0].rect.center)  # 1
     click(app, scene.custom_buttons["food_target"][1].rect.center)  # 9
     click(app, scene.custom_buttons["strong_target"][0].rect.center)  # 3
     expected = {
         "player_speed": 7.0,
-        "opponent_interval": 0.15,
+        "opponent_interval": 0.11,
         "opponent_count": 4,
         "opponent_inertia": 1,
-        "opponent_ai": 2,
+        "opponent_ai": 3,
         "blast_scale": 1.2,
         "hazard_max": 3,
         "hazard_initial": 2,
@@ -959,9 +1003,9 @@ def test_custom_difficulty_start_pause_restart_and_persistence(
     assert model.blast_scale == pytest.approx(1.2)
     assert model.cfg["gameplay"]["blast_scale"] == pytest.approx(1.2)
     assert model.cfg["opponent"]["count"] == 4
-    assert model.cfg["opponent"]["move_interval"] == pytest.approx(0.15)
+    assert model.cfg["opponent"]["move_interval"] == pytest.approx(0.11)
     assert model.cfg["opponent"]["turn_inertia"] == 1
-    assert model.cfg["opponent"]["ai_level"] == 2
+    assert model.cfg["opponent"]["ai_level"] == 3
     assert model.cfg["hazards"]["max_active"] == 3
     assert model.cfg["hazards"]["initial"] == 2
     assert model.cfg["fh"]["max_pairs"] == 1
@@ -969,8 +1013,8 @@ def test_custom_difficulty_start_pause_restart_and_persistence(
     assert model.cfg["spawn"]["food_target"] == 9
     assert model.cfg["spawn"]["strong_target"] == 3
     assert len(model.opponents) == 4
-    assert len(model.foods) == 9
-    assert len(model.strongs) == 3
+    assert len(model.foods) == model._scaled_count(9) == 27
+    assert len(model.strongs) == model._scaled_count(3) == 9
     assert len(model.fh_pairs) == 1
     assert len(model.hazards) == 2
     saved = read_profile(tmp_path)
@@ -1016,7 +1060,7 @@ def test_custom_difficulty_start_pause_restart_and_persistence(
     assert easy_model.difficulty == "easy"
     assert easy_model.custom is None
     assert easy_model.current_speed == pytest.approx(5.2 * 0.9)
-    assert easy_model.cfg["opponent"]["count"] == 2
+    assert easy_model.cfg["opponent"]["count"] == 5
 
 
 # --------------------------------------------------------------------- 新机制渲染
@@ -1261,7 +1305,8 @@ def test_game_scene_renders_five_system_states_and_events(app: App) -> None:
 
 def test_lab_manual_scene_tabs_navigation_and_saves(app: App, tmp_path: Path) -> None:
     menu = app.scene
-    click(app, menu.buttons[2].rect.center)
+    lab_button = next(b for b in menu.buttons if b.text_key == "menu.lab")
+    click(app, lab_button.rect.center)
     assert app.scene_name == "lab"
     lab = app.scene
     assert lab.tab == "achievements"
@@ -1288,24 +1333,88 @@ def test_lab_manual_scene_tabs_navigation_and_saves(app: App, tmp_path: Path) ->
     click(app, lab.tab_buttons["equations"].rect.center)
     assert lab.tab == "equations"
 
-    # 键盘切换：Tab / → / D 下一页，← / A 上一页
-    key(app, pygame.K_TAB)
+    # 第三个页签：职阶证书（点击切换并整帧渲染中英文）
+    click(app, lab.tab_buttons["certs"].rect.center)
+    assert lab.tab == "certs"
+    app.step(1 / 60)
+    app.tr.set_language("en")
+    app.step(1 / 60)
+    app.tr.set_language("zh")
+    assert lab.tab_buttons["certs"].rect.width == 174
+
+    # 第五轮新增三页签：化学史 / 化学家 / 元素周期表（中英文整帧渲染）
+    app.achievement_state["collection"]["events"]["boyle_1661"] = "2026-12-15"
+    app.achievement_state["collection"]["chemists"]["boyle"] = "2026-12-15"
+    app.achievement_state["collection"]["elements"]["8"] = "2026-12-15"
+    click(app, lab.tab_buttons["history"].rect.center)
+    assert lab.tab == "history"
+    for lang in ("zh", "en", "zh"):
+        app.tr.set_language(lang)
+        app.step(1 / 60)
+    click(app, lab.tab_buttons["chemists"].rect.center)
+    assert lab.tab == "chemists"
+    for lang in ("zh", "en", "zh"):
+        app.tr.set_language(lang)
+        app.step(1 / 60)
+    click(app, lab.tab_buttons["elements"].rect.center)
+    assert lab.tab == "elements"
+    for lang in ("zh", "en", "zh"):
+        app.tr.set_language(lang)
+        app.step(1 / 60)
+    # 元素周期表：118 格可悬停、点击固定/取消固定
+    assert len(lab.element_cell_rects) == 118
+    cell = lab.element_cell_rects[8]
+    app.handle_event(
+        pygame.event.Event(
+            pygame.MOUSEMOTION, pos=cell.center, rel=(0, 0), buttons=(0, 0, 0)
+        )
+    )
+    assert lab.hover_element_z == 8
+    app.step(1 / 60)
+    click(app, cell.center)
+    assert lab.pinned_element_z == 8
+    app.step(1 / 60)
+    click(app, cell.center)
+    assert lab.pinned_element_z is None
+    # 悬停到未点亮/稀有元素与镧系锕系也正常渲染
+    for z in (1, 57, 89, 118):
+        r = lab.element_cell_rects[z]
+        app.handle_event(
+            pygame.event.Event(
+                pygame.MOUSEMOTION, pos=r.center, rel=(0, 0), buttons=(0, 0, 0)
+            )
+        )
+        assert lab.hover_element_z == z
+        app.step(1 / 60)
+
+    # 键盘切换：六页签循环，Tab / → / D 下一页，← / A 上一页
+    # 当前在 elements（第 6 页，末页）
+    assert lab.tab == "elements"
+    key(app, pygame.K_TAB)  # elements → achievements（向后循环）
     assert lab.tab == "achievements"
-    key(app, pygame.K_RIGHT)
+    key(app, pygame.K_RIGHT)  # achievements → equations
     assert lab.tab == "equations"
-    key(app, pygame.K_LEFT)
+    key(app, pygame.K_LEFT)  # equations → achievements
     assert lab.tab == "achievements"
-    key(app, pygame.K_a)
-    assert lab.tab == "equations"
-    key(app, pygame.K_d)
+    key(app, pygame.K_a)  # achievements → elements（向前循环）
+    assert lab.tab == "elements"
+    key(app, pygame.K_d)  # elements → achievements
     assert lab.tab == "achievements"
+    key(app, pygame.K_LEFT)  # achievements → elements
+    assert lab.tab == "elements"
 
     # switch 指定初始页签，非法页签回退到成就页
     app.switch("lab", tab="equations")
     assert app.scene_name == "lab" and app.scene.tab == "equations"
     app.step(1 / 60)
-    lab.on_enter(tab="bogus")
-    assert lab.tab == "achievements"
+    app.switch("lab", tab="achievements")
+    key(app, pygame.K_LEFT)  # achievements → elements（向前循环）
+    assert app.scene.tab == "elements"
+    key(app, pygame.K_TAB)  # elements → achievements（向后循环）
+    assert app.scene.tab == "achievements"
+    app.scene.on_enter(tab="bogus")
+    assert app.scene.tab == "achievements"
+    lab = app.scene
 
     # 点击返回按钮回到主菜单
     click(app, lab.back_button.rect.center)
@@ -1318,13 +1427,16 @@ def test_lab_manual_scene_tabs_navigation_and_saves(app: App, tmp_path: Path) ->
     assert saved["counters"]["total_credits"] == 12
     assert saved["counters"]["runs"] == 3
     assert saved["codex"] == {"kcl": 2, "sulfuric": 1}
+    # 启动时已静默颁发第 1 档（见习实验员）职阶证书
+    assert saved["certs"]["trainee"]["rank"] == 1
 
     # Esc 与 Backspace 同样可以返回主菜单
-    click(app, app.scene.buttons[2].rect.center)
+    lab_button = next(b for b in app.scene.buttons if b.text_key == "menu.lab")
+    click(app, lab_button.rect.center)
     assert app.scene_name == "lab"
     key(app, pygame.K_ESCAPE)
     assert app.scene_name == "menu"
-    click(app, app.scene.buttons[2].rect.center)
+    click(app, lab_button.rect.center)
     key(app, pygame.K_BACKSPACE)
     assert app.scene_name == "menu"
 
@@ -1496,7 +1608,7 @@ def test_game_scene_batch4_floats_hud_achievements_and_result(
     gs._handle_events([{"kind": "achievement", "id": "score_30", "x": 20, "y": 10}])
     assert gs._milestone_timer == pytest.approx(5.0)
     assert gs._milestone_text == "里程碑达成！"
-    assert [item["text"] for item in gs.floats] == ["成就达成：渐入佳境"]
+    assert [item["text"] for item in gs.floats] == ["成就达成：得分家 · Lv.2 银"]
     assert app.run_achievements == ["score_30"]
     saved = json.loads(
         config_store.achievements_path(tmp_path).read_text(encoding="utf-8")
@@ -1612,7 +1724,7 @@ def test_game_scene_batch4_floats_hud_achievements_and_result(
         "SO3H + OH → H2SO4 +9（学分+3）",
         "稳定碳链 C6（稳定度 94%）",
         "惰性稀释！气云缩小 ×1",
-        "成就达成：初露锋芒",
+        "成就达成：得分家 · Lv.1 铜",
     ]
     colors = [item["color"] for item in gs.floats]
     assert colors[0] == (150, 242, 206)
@@ -1665,10 +1777,11 @@ def test_game_scene_batch4_floats_hud_achievements_and_result(
     app.step(1 / 60)
     assert model.endless_stage == 4
     assert model.stats["endless_max_stage"] == 4
-    # 本帧模型判定解锁的成就按定义顺序提示并记录
+    # 本帧模型判定解锁的成就按定义顺序提示并记录（75 分同时越过 score_60）
     assert app.run_achievements == [
         "score_10",
         "score_30",
+        "score_60",
         "carbon_c4",
         "carbon_c6",
         "chemist_lv3",
@@ -1678,11 +1791,16 @@ def test_game_scene_batch4_floats_hud_achievements_and_result(
     assert gs._badge_current == "score_30"
     assert gs._badge_queue == [
         "score_10",
+        "score_60",
         "carbon_c4",
         "carbon_c6",
         "chemist_lv3",
         "endless_stage_4",
     ]
+    # 勋章等级合计 9（得分 3 + 链长 3 + 火花 1 + 阶梯 1 + 无限 1）→ 新达第 2 档职阶
+    assert achievements.rank_total(app.achievement_state) == 9
+    assert gs._cert_current == 2 and gs._cert_queue == []
+    assert app.run_certificates == [2]
     assert gs._badge_timer == pytest.approx(1 / 60)
     assert gs._milestone_text == ""
     assert app.audio.music_track == "intense"  # 无尽高阶自动切高能曲
@@ -1720,12 +1838,16 @@ def test_game_scene_batch4_floats_hud_achievements_and_result(
     assert summary["achievements"] == [
         "score_10",
         "score_30",
+        "score_60",
         "carbon_c4",
         "carbon_c6",
         "chemist_lv3",
         "endless_stage_4",
         "cum_carbon_c6",  # 结算累计最佳碳链达到 6 解锁的跨局成就
     ]
+    # 结算后勋章等级合计 12（medal 家族升至 3 级）→ 第 3 档职阶；连同局中第 2 档一起展示
+    assert summary["certs"] == [2, 3]
+    assert summary["certs"] == app.run_certificates
     assert app.scene_name == "result"
     assert app.audio.music_track == "menu"
     assert app.audio.music_duck == pytest.approx(0.55)
@@ -1769,12 +1891,16 @@ def test_game_scene_batch4_floats_hud_achievements_and_result(
     assert summary2["score"] == 32
     assert summary2["level"] == 1
     assert summary2["credits"] == 0
+    # 上一局 75 + 本局 32 = 累计总得分 107 → 结算时越过累计 100 分的 Lv.4 铂金
     assert summary2["achievements"] == [
+        "cum_score_100",
         "equation_5",
         "drop_10",
         "strong_3",
         "inert_5",
     ]
+    # 勋章等级合计升至 17 → 新达第 4 档职阶
+    assert summary2["certs"] == [4]
     # 结算页超过 3 条成就时走折叠行（中英文整帧渲染）
     app.step(1 / 60)
     app.tr.set_language("en")
@@ -1788,9 +1914,10 @@ def test_game_scene_batch4_floats_hud_achievements_and_result(
     assert set(saved["unlocked"]) == set(summary["achievements"]) | set(
         summary2["achievements"]
     )
-    assert len(saved["unlocked"]) == 11
+    assert len(saved["unlocked"]) == 13
     assert "cum_runs_5" not in saved["unlocked"]
     assert saved["counters"]["runs"] == 2
+    assert saved["counters"]["total_score"] == 107
     assert saved["counters"]["total_food"] == 13
     assert saved["counters"]["total_equations"] == 5
     assert saved["counters"]["total_credits"] == 8
@@ -1799,6 +1926,14 @@ def test_game_scene_batch4_floats_hud_achievements_and_result(
     assert saved["counters"]["endless_best_stage"] == 4
     assert saved["counters"]["best_carbon_chain"] == 6
     assert saved["codex"] == {}
+    # 职阶证书累积：启动补发 1 + 局中 2 + 两局结算 3、4
+    assert set(saved["certs"]) == {
+        "trainee",
+        "assistant",
+        "chemist",
+        "assistant_researcher",
+    }
+    assert [saved["certs"][key]["rank"] for key in saved["certs"]] == [1, 2, 3, 4]
 
 
 # ------------------------- 第五批：音乐控制 / 升级弹窗 / 徽章队列 / 三态环境
@@ -2358,11 +2493,15 @@ def test_game_scene_batch5_renders_medium_quiz_particles_and_vol(app: App) -> No
     assert model.medium_stage == "solid"
 
     # 固相 → 液相：障碍与答题墙溶解、生成微粒，并弹出对应飘字与里程碑横幅
-    model.time = 34.95
+    model.time = 49.95
     app.step(0.1)
     assert model.medium_stage == "liquid"
     assert model.obstacles == [] and model.gate_walls == []
-    assert len(model.particles) == int(model.cfg["medium"]["particle_target"]) == 10
+    assert (
+        len(model.particles)
+        == model._scaled_count(model.cfg["medium"]["particle_target"])
+        == 30
+    )
     assert len(model.opponents) == 1
     opp = model.opponents[0]
     assert "VOL" in opp.ions
@@ -2380,13 +2519,13 @@ def test_game_scene_batch5_renders_medium_quiz_particles_and_vol(app: App) -> No
     app.tr.set_language("zh")
     assert model.medium_stage == "liquid"
     # 取远离蛇头的场地顶部条带平均亮度：单像素易被随机微粒干扰
-    strip = pygame.Rect(gs.field_x + 4, gs.field_y + 4, gs.field_w - 8, 40)
+    strip = pygame.Rect(gs.field_x + 4, gs.field_y + 4, gs.view_w - 8, 40)
     liquid_bright = sum(
         pygame.transform.average_color(app.screen.subsurface(strip))[:3]
     )
 
     # 液相 → 气相：微粒清空、迷雾笼罩，视野半径生效
-    model.time = 74.95
+    model.time = 109.95
     app.step(0.1)
     assert model.medium_stage == "gas"
     assert model.visibility_radius == pytest.approx(7.0)
@@ -2509,6 +2648,40 @@ def test_game_scene_quiz_modal_wrong_click_skip_and_timeout(app: App) -> None:
     assert any("超时未答" in item["text"] for item in gs.floats)
 
 
+def test_gate_wall_trigger_halo_renders_while_idle_only(app: App) -> None:
+    gs, model, curated = _quiz_modal_setup(app, seed=13)
+    # 只重绘镜头可视区后，探测点（左上场地）需先把镜头固定到原点
+    gs.cam_x = 0.0
+    gs.cam_y = 0.0
+    app.step(1 / 60)
+    field = gs.field_surface
+    probe = (700, 156)  # 门格 (24,4) 左侧 3 格处：判定圈最左缘
+    inside = (704, 156)
+    outer = (692, 156)
+    assert field.get_at(probe).a == 0
+
+    ends = [(23, 4), (27, 4)]
+    gates = [(24, 4), (25, 4), (26, 4)]
+    for ex, ey in ends:
+        model.obstacles.append(Obstacle(ex, ey, 1))
+    wall = GateWall(
+        ends=ends, gates=gates, question=curated[0], penalty="hazard", axis="h"
+    )
+    model.gate_walls.append(wall)
+    app.step(1 / 60)
+    assert wall.state == "idle" and model.active_gate is None
+    ring = field.get_at(probe)
+    assert ring.a >= 80 and ring.b > ring.r
+    assert 0 < field.get_at(inside).a < ring.a
+    assert 0 < field.get_at(outer).a < field.get_at(inside).a
+
+    # 蛇头进入判定圈 → 答题弹窗激活，光圈熄灭
+    model.segments = [Segment(24, 7), *model.segments[1:]]
+    app.step(1 / 60)
+    assert model.active_gate is wall and wall.state == "active"
+    assert field.get_at(probe).a == 0
+
+
 def test_lab_manual_renders_unlocked_and_locked_badge_motifs(app: App) -> None:
     defs = achievements.DEFINITIONS
     assert len(defs) >= 8
@@ -2528,3 +2701,913 @@ def test_lab_manual_renders_unlocked_and_locked_badge_motifs(app: App) -> None:
     click(app, lab.tab_buttons["achievements"].rect.center)
     assert lab.tab == "achievements"
     app.step(1 / 60)
+
+
+def test_quiz_pause_page_freezes_scene_animations_like_esc_pause(app: App) -> None:
+    gs, model, curated = _quiz_modal_setup(app, seed=17)
+    wall = _drop_quiz_wall(model, curated[0], "hazard")
+    app.step(0.1)
+    assert model.active_gate is wall and gs._quiz_pending()
+    # 构造正在播放的各类场景动画：特效时钟、飘字、震屏、闪光、徽章弹窗
+    gs.fx_time = 3.25
+    gs.shake = 0.45
+    gs.flash = 0.35
+    gs._add_float("测试飘字", 5, 5, (255, 255, 255), size=20)
+    float_ttl = gs.floats[0]["ttl"]
+    float_y = gs.floats[0]["y"]
+    gs._badge_current = "score_30"
+    gs._badge_timer = 0.8
+    model_t = model.time
+    head = (model.head.x, model.head.y)
+    timer = model.quiz_timer
+    for _ in range(6):
+        app.step(0.1)
+    # 与 ESC 暂停一致：除倒计时外一切冻结
+    assert gs.fx_time == pytest.approx(3.25)
+    assert gs.shake == pytest.approx(0.45)
+    assert gs.flash == pytest.approx(0.35)
+    assert gs.floats[0]["ttl"] == pytest.approx(float_ttl)
+    assert gs.floats[0]["y"] == pytest.approx(float_y)
+    assert gs._badge_timer == pytest.approx(0.8)
+    assert model.time == pytest.approx(model_t)
+    assert (model.head.x, model.head.y) == head
+    assert model.quiz_timer == pytest.approx(timer - 0.6, abs=0.03)
+
+    # 视觉沿用 ESC 暂停页：全屏暗幕 alpha 150（原弹窗为 168），居中面板宽约 720
+    probe = pygame.Surface((app.width, app.height), pygame.SRCALPHA)
+    probe.fill((0, 0, 0, 0))
+    gs._render_quiz_modal(probe, model)
+    corner = probe.get_at((2, 2))
+    assert corner.a == 150 and tuple(corner[:3]) == (4, 8, 14)
+    # 沿场地中线扫描不透明像素：居中面板宽 720（桌面宽 1280 − 2×280）
+    mid_y = gs.field_y + gs.view_h // 2
+    opaque_xs = [x for x in range(app.width) if probe.get_at((x, mid_y)).a >= 230]
+    assert opaque_xs
+    panel_w = opaque_xs[-1] - opaque_xs[0] + 1
+    assert 700 <= panel_w <= 724
+    assert abs((opaque_xs[0] + opaque_xs[-1]) / 2 - app.width / 2) <= 2
+    # 面板不透明度 242 左右 + 暗幕 150 → 面板区域比角落更不透明
+    panel_px = probe.get_at((opaque_xs[0] + 8, mid_y))
+    assert panel_px.a > 230
+    en_probe = pygame.Surface((app.width, app.height), pygame.SRCALPHA)
+    app.tr.set_language("en")
+    gs._render_quiz_modal(en_probe, model)
+    app.tr.set_language("zh")
+    en_opaque = [x for x in range(app.width) if en_probe.get_at((x, mid_y)).a >= 230]
+    assert en_opaque and 700 <= en_opaque[-1] - en_opaque[0] + 1 <= 724
+    assert model.active_gate is wall  # 渲染不改变答题状态
+
+
+def test_lab_manual_achievement_medals_show_families_tiers_and_progress(
+    app: App,
+) -> None:
+    unlocked = {
+        "score_10": "t",
+        "score_30": "t",
+        "length_12": "t",
+        "length_20": "t",
+        "carbon_c6": "t",
+        "carbon_c8": "t",
+        "equation_5": "t",
+        "chemist_lv3": "t",
+        "endless_stage_4": "t",
+        "endless_stage_6": "t",
+        "strong_3": "t",
+    }
+    app.achievement_state["unlocked"] = dict(unlocked)
+    app.achievement_state["counters"]["runs"] = 3
+    app.achievement_state["counters"]["total_food"] = 40
+    app.achievement_state["counters"]["total_equations"] = 12
+    app.achievement_state["counters"]["best_carbon_chain"] = 5
+    levels = {
+        family.id: achievements.medal_level(app.achievement_state, family.id)
+        for family in achievements.FAMILIES
+    }
+    assert levels == {
+        "score": 2,
+        "chain": 4,
+        "flask": 1,
+        "ladder": 1,
+        "infinity": 2,
+        "drop": 1,
+        "spark": 0,
+        "medal": 0,
+    }
+    app.switch("lab")
+    lab = app.scene
+    app.step(1 / 60)
+    assert lab.tab == "achievements"
+    # 成就页为 8 个种类的勋章名牌：2 列 × 4 行、互不重叠
+    assert set(lab.medal_cards) == {family.id for family in achievements.FAMILIES}
+    rects = list(lab.medal_cards.values())
+    assert len(rects) == 8
+    assert len({rect.x for rect in rects}) == 2
+    assert len({rect.y for rect in rects}) == 4
+    assert all(rect.width > 500 and 120 <= rect.height <= 140 for rect in rects)
+    assert all(rect.top >= 160 and rect.bottom <= 716 for rect in rects)
+    for i, first in enumerate(rects):
+        for second in rects[i + 1 :]:
+            assert not first.colliderect(second)
+    # 英文整帧渲染同样正常；切页再切回后名牌网格重新生成
+    app.tr.set_language("en")
+    app.step(1 / 60)
+    assert len(lab.medal_cards) == 8
+    click(app, lab.tab_buttons["equations"].rect.center)
+    assert lab.tab == "equations"
+    app.step(1 / 60)
+    click(app, lab.tab_buttons["achievements"].rect.center)
+    assert lab.tab == "achievements"
+    app.step(1 / 60)
+    assert len(lab.medal_cards) == 8
+    app.tr.set_language("zh")
+    app.step(1 / 60)
+
+
+# ------------------------------------------------------- 第四轮：证书 / 进程 / 迷雾
+
+
+def test_game_scene_round4_cert_popup_queue_and_render(app: App) -> None:
+    app.start_game(initial_length=6, injected_group="none", difficulty="normal")
+    app.step(1 / 60)
+    gs = app.scene
+    model = gs.model
+    clear_field(model)
+    # 证书弹窗独立排队：非法/重复档位忽略，保留到达顺序
+    gs._push_cert(0)
+    gs._push_cert(-2)
+    assert gs._cert_current is None and gs._cert_queue == []
+    gs._push_cert(2)
+    assert gs._cert_current == 2 and gs._cert_timer == 0.0
+    gs._push_cert(2)
+    gs._push_cert(3)
+    gs._push_cert(3)
+    gs._push_cert(4)
+    assert gs._cert_queue == [3, 4]
+
+    # 滑入阶段：卡片仍从左侧画面外移入
+    probe = pygame.Surface((app.width, app.height), pygame.SRCALPHA)
+    gs._cert_timer = 0.0
+    gs._render_cert_popup(probe)
+    bounds_in = probe.get_bounding_rect()
+    assert bounds_in.width > 0 and bounds_in.left <= 0
+    # 停留阶段：卡片居中停靠在场地上部
+    probe = pygame.Surface((app.width, app.height), pygame.SRCALPHA)
+    gs._cert_timer = CERT_SLIDE_IN + CERT_HOLD / 2
+    gs._render_cert_popup(probe)
+    bounds_hold = probe.get_bounding_rect()
+    assert bounds_hold.width == pytest.approx(CERT_CARD_SIZE[0], abs=4)
+    assert bounds_hold.height == pytest.approx(CERT_CARD_SIZE[1], abs=4)
+    assert bounds_hold.left == pytest.approx(
+        app.width // 2 - CERT_CARD_SIZE[0] // 2, abs=2
+    )
+    assert bounds_hold.top == pytest.approx(gs.field_y + 66, abs=2)
+    assert bounds_hold.centerx > bounds_in.centerx
+    # 徽章弹窗同时激活时自动下移一行，避免遮挡
+    gs._badge_current = "score_10"
+    probe_badge = pygame.Surface((app.width, app.height), pygame.SRCALPHA)
+    gs._render_cert_popup(probe_badge)
+    bounds_below = probe_badge.get_bounding_rect()
+    assert bounds_below.top == pytest.approx(
+        bounds_hold.top + BADGE_CARD_SIZE[1] + 10, abs=2
+    )
+    gs._badge_current = None
+    # 滑出阶段：卡片向左退出
+    probe = pygame.Surface((app.width, app.height), pygame.SRCALPHA)
+    gs._cert_timer = CERT_SLIDE_IN + CERT_HOLD + CERT_SLIDE_OUT - 0.02
+    gs._render_cert_popup(probe)
+    bounds_out = probe.get_bounding_rect()
+    assert bounds_out.centerx < bounds_hold.centerx
+    # 英文界面同样可渲染；无当前证书时不着墨
+    app.tr.set_language("en")
+    en_probe = pygame.Surface((app.width, app.height), pygame.SRCALPHA)
+    gs._cert_timer = CERT_SLIDE_IN + 0.2
+    gs._render_cert_popup(en_probe)
+    assert en_probe.get_bounding_rect().width >= CERT_CARD_SIZE[0] - 10
+    app.tr.set_language("zh")
+    empty = pygame.Surface((app.width, app.height), pygame.SRCALPHA)
+    saved_current = gs._cert_current
+    gs._cert_current = None
+    gs._render_cert_popup(empty)
+    assert empty.get_bounding_rect().width == 0
+    gs._cert_current = saved_current
+
+    # 队列推进：总时长后切到下一张，队列清空后关闭
+    total = CERT_SLIDE_IN + CERT_HOLD + CERT_SLIDE_OUT
+    gs._cert_timer = 0.0
+    gs._update_cert_popup(CERT_SLIDE_IN + CERT_HOLD)
+    assert gs._cert_current == 2 and gs._cert_queue == [3, 4]
+    gs._update_cert_popup(CERT_SLIDE_OUT + 0.02)
+    assert gs._cert_current == 3 and gs._cert_timer == 0.0
+    assert gs._cert_queue == [4]
+    gs._update_cert_popup(total)
+    assert gs._cert_current == 4 and gs._cert_queue == []
+    gs._update_cert_popup(total)
+    assert gs._cert_current is None and gs._cert_timer == 0.0
+    gs._update_cert_popup(1.0)
+    assert gs._cert_current is None
+
+    # 运行中 update 推进计时；暂停冻结；结算阶段也不推进
+    gs._push_cert(2)
+    key(app, pygame.K_SPACE)
+    assert gs.paused is True
+    for _ in range(4):
+        app.step(0.2)
+    assert gs._cert_current == 2 and gs._cert_timer == 0.0
+    key(app, pygame.K_SPACE)
+    assert gs.paused is False
+    app.step(0.1)
+    assert gs._cert_current == 2
+    assert gs._cert_timer == pytest.approx(0.1, abs=0.02)
+    frozen = gs._cert_timer
+    model._game_over("wall")
+    gs._finish_timer = 5.0
+    app.step(0.1)
+    assert app.scene_name == "game"
+    assert gs._cert_timer == pytest.approx(frozen)
+
+
+def test_round4_achievement_event_issues_certificate_popup(app: App) -> None:
+    app.start_game(initial_length=6, injected_group="none", difficulty="normal")
+    app.step(1 / 60)
+    gs = app.scene
+    clear_field(gs.model)
+    # 新档在启动时已静默颁发第 1 档「见习实验员」证书并入盘
+    assert app.achievement_state["certs"]["trainee"]["rank"] == 1
+    # 解锁链长家 4 级 + 职阶阶梯 1 级 = 5 级 → 达到第 2 档「助理实验员」
+    achievements.unlock(
+        app.achievement_state, ["carbon_c8", "chemist_lv3"], timestamp="t"
+    )
+    gs._handle_events([{"kind": "achievement", "id": "length_12", "x": 5, "y": 5}])
+    assert gs._cert_current == 2
+    assert app.run_certificates == [2]
+    assert app.achievement_state["certs"]["assistant"]["rank"] == 2
+    number = app.achievement_state["certs"]["assistant"]["no"]
+    assert number.startswith("CC-") and number.endswith("-02")
+    # 同一成就事件重复处理不会重复发证或重复排队
+    gs._cert_queue.clear()
+    gs._handle_events([{"kind": "achievement", "id": "length_12", "x": 5, "y": 5}])
+    assert gs._cert_queue == []
+    assert app.run_certificates == [2]
+    saved = json.loads(
+        config_store.achievements_path(app.data_dir).read_text(encoding="utf-8")
+    )
+    assert saved["certs"]["assistant"]["rank"] == 2
+    assert saved["certs"]["trainee"]["rank"] == 1
+
+
+def test_game_scene_round4_hud_medium_progress_and_fog_vignette(
+    app: App, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.modules.scenes import game_scene
+
+    texts: list[str] = []
+    real_draw_text = game_scene.ui.draw_text
+
+    def spy(surface, text, *args, **kwargs):
+        texts.append(str(text))
+        return real_draw_text(surface, text, *args, **kwargs)
+
+    monkeypatch.setattr(game_scene.ui, "draw_text", spy)
+    app.start_game(initial_length=6, injected_group="none", difficulty="normal")
+    app.step(1 / 60)
+    gs = app.scene
+    model = gs.model
+    clear_field(model)
+    assert model.medium_progress_cap == pytest.approx(110.0)
+
+    # 固相 44 秒：进度 40%；HUD 有相变进程胶囊与进度条
+    texts.clear()
+    model.time = 44.0
+    app.step(1 / 60)
+    assert "相变进程 40%" in texts
+    assert "固相 · 障碍 0" in texts
+
+    # 液相 88 秒：进度 80%
+    texts.clear()
+    model.time = 88.0
+    app.step(1 / 60)
+    assert "液相 · 微粒" in texts
+    assert "相变进程 80%" in texts
+    app.tr.set_language("en")
+    texts.clear()
+    app.step(1 / 60)
+    assert "Phase 80%" in texts
+    assert "Liquid · Particles" in texts
+    app.tr.set_language("zh")
+
+    # 气相：进度封顶 100%，HUD 提示迷雾
+    model.time = 111.0
+    model._medium_last = "liquid"
+    model._update_medium(0.01)
+    assert model.medium_stage == "gas"
+    texts.clear()
+    app.step(1 / 60)
+    assert "气相 · 迷雾" in texts
+    assert "相变进程 100%" in texts
+    assert model.visibility_radius == pytest.approx(7.0)
+
+    # 迷雾 + 暗角：白底探针上蛇头附近透出亮白，场地角落被雾与暗角压暗
+    fog_on = pygame.Surface((app.width, app.height))
+    fog_on.fill((255, 255, 255))
+    gs._render_fog(fog_on, model)
+    saved_vignette = gs.settings["medium"]["fog_vignette"]
+    assert saved_vignette == 64
+    gs.settings["medium"]["fog_vignette"] = 0
+    fog_off = pygame.Surface((app.width, app.height))
+    fog_off.fill((255, 255, 255))
+    gs._render_fog(fog_off, model)
+    gs.settings["medium"]["fog_vignette"] = saved_vignette
+    corner = pygame.Rect(gs.field_x + 2, gs.field_y + 2, 28, 28)
+    on_bright = sum(pygame.transform.average_color(fog_on.subsurface(corner))[:3])
+    off_bright = sum(pygame.transform.average_color(fog_off.subsurface(corner))[:3])
+    assert on_bright < off_bright
+    head_px = (
+        gs.field_x + int((model.head.x + 0.5) * gs.cell - gs.cam_x),
+        gs.field_y + int((model.head.y + 0.5) * gs.cell - gs.cam_y),
+    )
+    head_rect = pygame.Rect(head_px[0] - 6, head_px[1] - 6, 12, 12)
+    head_bright = sum(pygame.transform.average_color(fog_on.subsurface(head_rect))[:3])
+    assert head_bright > on_bright + 60
+
+
+def test_round4_lab_certs_result_and_menu_rank_render(
+    app: App, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.modules.scenes import game_scene
+
+    texts: list[str] = []
+    real_draw_text = game_scene.ui.draw_text
+
+    def spy(surface, text, *args, **kwargs):
+        texts.append(str(text))
+        return real_draw_text(surface, text, *args, **kwargs)
+
+    state = app.achievement_state
+    state["unlocked"] = {aid: "t" for aid in achievements.DEF_BY_ID}
+    state["counters"]["total_score"] = 1200
+    # 满级：8 家族 39 级 → 第 1 档已在启动时补发，本次补发第 2–7 档
+    issued = app.sync_certificates()
+    assert [int(c["rank"]) for c in issued] == [2, 3, 4, 5, 6, 7]
+    assert app.run_certificates == [2, 3, 4, 5, 6, 7]
+    assert achievements.rank_total(state) == 39
+    assert achievements.rank_of(state).id == "chief_chemist"
+    assert set(state["certs"]) == {rank.id for rank in achievements.RANKS}
+    assert app.sync_certificates() == []
+    assert app.run_certificates == [2, 3, 4, 5, 6, 7]
+
+    monkeypatch.setattr(game_scene.ui, "draw_text", spy)
+
+    # 主菜单展示当前职阶与勋章等级合计
+    app.switch("menu")
+    texts.clear()
+    app.step(1 / 60)
+    assert "职阶：首席化学家（勋章等级 39）" in texts
+
+    # 实验手册：证书页签渲染 7 张证书卡 + 总览卡，中英文整帧正常
+    app.switch("lab")
+    app.step(1 / 60)
+    lab = app.scene
+    click(app, lab.tab_buttons["certs"].rect.center)
+    assert lab.tab == "certs"
+    texts.clear()
+    app.step(1 / 60)
+    assert "已获得证书 7/7" in texts
+    assert "兹授予 首席化学家 职阶" in texts
+    assert "已满级" in texts
+    assert "未获得" not in texts
+    app.tr.set_language("en")
+    texts.clear()
+    app.step(1 / 60)
+    assert any("Certificates 7/7" in t for t in texts)
+    assert "Awarded the rank of Chief Chemist" in texts
+    app.tr.set_language("zh")
+
+    # 得分家 15 级 + 全成就：成就页紧凑渲染不崩溃
+    click(app, lab.tab_buttons["achievements"].rect.center)
+    assert lab.tab == "achievements"
+    app.step(1 / 60)
+    assert len(lab.medal_cards) == 8
+
+    # 结算页：前两张职阶晋升逐条展示，其余折叠为 +4 …
+    app.switch(
+        "result",
+        summary={
+            "mode": "goal",
+            "won": True,
+            "score": 1200,
+            "best": 1200,
+            "new_record": True,
+            "length": 30,
+            "level": 5,
+            "credits": 40,
+            "reason": "goal",
+            "achievements": list(achievements.DEF_BY_ID),
+            "certs": list(app.run_certificates),
+        },
+    )
+    texts.clear()
+    app.step(1 / 60)
+    assert "职阶晋升：助理实验员" in texts
+    assert "职阶晋升：实验员" in texts
+    assert "+4 …" in texts
+    assert "职阶晋升：助理研究员" not in texts
+    app.tr.set_language("en")
+    texts.clear()
+    app.step(1 / 60)
+    assert "Rank up: Assistant Chemist" in texts
+    assert "Rank up: Chemist" in texts
+    app.tr.set_language("zh")
+
+
+# ---------------------------------------------------------------------
+# 第五轮：科学考察与收藏（危险科普条、化学史横幅、复活/拆弹考核、元素周期表）
+# ---------------------------------------------------------------------
+
+SUMMARY_KEYS = {
+    "score",
+    "length",
+    "won",
+    "mode",
+    "reason",
+    "new_record",
+    "best",
+    "level",
+    "credits",
+    "achievements",
+    "certs",
+}
+
+
+def test_round5_hazard_tip_first_seen_not_repeated(full_app: App) -> None:
+    app = full_app
+    app.start_game(initial_length=6, injected_group="none", difficulty="normal")
+    app.step(1 / 60)
+    gs = app.scene
+    model = gs.model
+    clear_field(model)
+    assert gs._hazard_tip_kind is None
+    assert app.achievement_state["collection"]["hazards"] == {}
+
+    # 首次遇到危险品：记录收藏并弹出 9 秒科普条，同时进入拆弹考核
+    model._start_fuse("peroxide")
+    gs._handle_events(model.pop_events())
+    assert model.quiz_mode == "fuse"
+    assert "peroxide" in app.achievement_state["collection"]["hazards"]
+    assert gs._hazard_tip_kind == "peroxide"
+    assert gs._hazard_tip_timer == pytest.approx(9.0)
+    saved = config_store.load_achievements(app.data_dir)
+    assert "peroxide" in saved["collection"]["hazards"]
+
+    # 拆弹弹窗期间不绘制科普条；单独绘制科普条也不报错
+    app.step(1 / 60)
+    assert gs._quiz_pending() is True
+    assert len(gs.quiz_option_rects) == 3
+    surf = pygame.Surface((gs.width, gs.height), pygame.SRCALPHA)
+    gs._render_hazard_tip(surf)
+    assert surf.get_at((gs.width // 2, gs.field_y + gs.view_h - 40)).a > 0
+
+    # 跳过拆弹后恢复正常渲染：科普条显示在场景上，倒计时结束自动消失
+    gs._skip_quiz("skip")
+    assert model.quiz_mode is None
+    app.step(1 / 60)
+    assert gs._hazard_tip_kind == "peroxide"
+    gs._update_toast(9.5)
+    assert gs._hazard_tip_kind is None and gs._hazard_tip_timer == 0.0
+
+    # 同一种危险品第二次出现不再弹科普条
+    model._start_fuse("peroxide")
+    gs._handle_events(model.pop_events())
+    assert gs._hazard_tip_kind is None and gs._hazard_tip_timer == 0.0
+    gs._skip_quiz("skip")
+
+    # 另一种危险品首次出现仍会弹科普条
+    model._start_fuse("azide")
+    gs._handle_events(model.pop_events())
+    assert gs._hazard_tip_kind == "azide"
+    assert gs._hazard_tip_timer == pytest.approx(9.0)
+    assert set(app.achievement_state["collection"]["hazards"]) == {
+        "peroxide",
+        "azide",
+    }
+    gs._skip_quiz("skip")
+
+    # 关闭科普条配置后不再弹出也不再记录新危险品
+    app.settings["collection"]["hazard_tips"] = False
+    gs._hazard_tip_kind = None
+    gs._hazard_tip_timer = 0.0
+    app.achievement_state["collection"]["hazards"].pop("azide", None)
+    model._start_fuse("azide")
+    gs._handle_events(model.pop_events())
+    assert gs._hazard_tip_kind is None and gs._hazard_tip_timer == 0.0
+    assert set(app.achievement_state["collection"]["hazards"]) == {"peroxide"}
+    app.settings["collection"]["hazard_tips"] = True
+
+
+def test_round5_history_banner_pauses_and_closes(full_app: App) -> None:
+    app = full_app
+    app.start_game(initial_length=6, injected_group="none", difficulty="normal")
+    app.step(1 / 60)
+    gs = app.scene
+    model = gs.model
+    clear_field(model)
+    score_before = model.score
+    length_before = model.length
+    stats_before = dict(model.stats)
+
+    first = {
+        "kind": "history_event",
+        "event": "boyle_1661",
+        "year": "1661",
+        "reward": 36,
+        "reward_new": True,
+        "new": True,
+        "x": 10,
+        "y": 11,
+    }
+    gs._handle_events([first])
+    assert gs._history_pending() is True
+    assert gs._history_event["event"] == "boyle_1661"
+    assert gs._history_timer == pytest.approx(6.0)
+    assert gs._history_total == pytest.approx(6.0)
+    coll = app.achievement_state["collection"]
+    assert "boyle_1661" in coll["events"]
+    assert "36" in coll["elements"]
+    saved = config_store.load_achievements(app.data_dir)
+    assert "boyle_1661" in saved["collection"]["events"]
+    assert any("化学史事件" in f["text"] for f in gs.floats)
+    # 纯科普横幅不改动任何数值
+    assert model.score == score_before and model.length == length_before
+    assert model.stats == stats_before
+
+    # 横幅期间对局与场景动画全部冻结，只走横幅倒计时
+    time_before = model.time
+    coords_before = [(s.x, s.y) for s in model.segments]
+    fx_before = gs.fx_time
+    for _ in range(4):
+        app.step(0.5)
+    assert model.time == pytest.approx(time_before)
+    assert [(s.x, s.y) for s in model.segments] == coords_before
+    assert gs.fx_time == pytest.approx(fx_before)
+    assert gs._history_timer == pytest.approx(4.0, abs=0.02)
+    assert gs._history_pending() is True
+    # 方向键被吞掉：不转向也不关闭横幅
+    key(app, pygame.K_UP)
+    assert list(model.pending_dirs) == []
+    assert gs._history_pending() is True
+    # 中英文横幅渲染都不报错
+    app.tr.set_language("en")
+    app.step(0.1)
+    app.tr.set_language("zh")
+    app.step(0.1)
+    # 空格关闭
+    key(app, pygame.K_SPACE)
+    assert gs._history_pending() is False
+    assert gs._history_event is None and gs._history_timer == 0.0
+    app.step(0.1)
+    assert model.time == pytest.approx(time_before + 0.1)
+
+    # 回车关闭
+    gs._handle_events(
+        [
+            {
+                "kind": "history_event",
+                "event": "curie_1898",
+                "year": "1898",
+                "reward": 88,
+                "reward_new": True,
+                "new": True,
+                "x": 10,
+                "y": 11,
+            }
+        ]
+    )
+    assert gs._history_pending() is True
+    key(app, pygame.K_RETURN)
+    assert gs._history_pending() is False
+
+    # 鼠标点击关闭
+    gs._handle_events(
+        [
+            {
+                "kind": "history_event",
+                "event": "haber_1909",
+                "year": "1909",
+                "reward": 7,
+                "reward_new": True,
+                "new": True,
+                "x": 10,
+                "y": 11,
+            }
+        ]
+    )
+    assert gs._history_pending() is True
+    click(app, (gs.width // 2, gs.height // 2))
+    assert gs._history_pending() is False
+
+    # 不操作则 6 秒后自动关闭
+    gs._handle_events(
+        [
+            {
+                "kind": "history_event",
+                "event": "li_ion_2019",
+                "year": "2019",
+                "reward": None,
+                "reward_new": False,
+                "new": True,
+                "x": 10,
+                "y": 11,
+            }
+        ]
+    )
+    assert gs._history_pending() is True
+    app.step(6.2)
+    assert gs._history_pending() is False
+    assert gs._history_event is None and gs._history_timer == 0.0
+    t_after = model.time
+    app.step(0.05)
+    assert model.time > t_after
+    # 四条史实都已收录
+    assert {"boyle_1661", "curie_1898", "haber_1909", "li_ion_2019"} <= set(
+        app.achievement_state["collection"]["events"]
+    )
+
+
+def test_round5_revive_modal_keys_clicks_and_settle(full_app: App) -> None:
+    app = full_app
+
+    def crash_into_wall(row: int) -> tuple[Any, Any]:
+        app.start_game(initial_length=6, injected_group="none", difficulty="normal")
+        app.step(1 / 60)
+        scene = app.scene
+        game = scene.model
+        clear_field(game)
+        game.segments = [
+            Segment(0, row),
+            Segment(1, row),
+            Segment(2, row),
+            Segment(3, row),
+        ]
+        game.direction = (-1, 0)
+        game.pending_dirs.clear()
+        game.move_acc = 0.0
+        game.step()
+        scene._handle_events(game.pop_events())
+        return scene, game
+
+    # 1) 复活考核答题成功：数字键答对两题 → 复活、3 秒无敌、长度回到 6
+    gs, model = crash_into_wall(9)
+    assert model.state == "running" and model.quiz_mode == "revive"
+    assert gs._quiz_pending() is True
+    app.step(1 / 60)
+    assert len(gs.quiz_option_rects) == 3
+    assert gs.quiz_skip_rect is not None
+    rq = model.revive_quiz
+    questions = rq["questions"]
+    assert len(questions) == 3 and rq["needed"] == 2
+
+    # 弹窗期间对局冻结，只有答题倒计时在走
+    time_before = model.time
+    coords_before = [(s.x, s.y) for s in model.segments]
+    app.step(0.5)
+    assert model.time == pytest.approx(time_before)
+    assert [(s.x, s.y) for s in model.segments] == coords_before
+    assert model.quiz_timer == pytest.approx(11.5, abs=0.02)
+
+    number_keys = (pygame.K_1, pygame.K_2, pygame.K_3)
+    key(app, number_keys[questions[0].answer])
+    assert model.quiz_mode == "revive"
+    assert rq["index"] == 1 and rq["correct"] == 1
+    app.step(1 / 60)
+    assert len(gs.quiz_option_rects) == 3
+    key(app, number_keys[questions[1].answer])
+    assert model.quiz_mode is None and model.revive_quiz is None
+    assert model.state == "running"
+    assert model.length == 6
+    assert model.revive_grace_timer == pytest.approx(3.0)
+    assert model.stats["revives"] == 1
+    assert gs._quiz_pending() is False
+    assert any("复活成功" in f["text"] for f in gs.floats)
+    assert {questions[0].id, questions[1].id} <= set(
+        app.achievement_state["collection"]["quiz"]
+    )
+    # 无敌保护期间 HUD 与场景渲染正常
+    app.step(0.05)
+    assert model.revive_grace_timer == pytest.approx(2.95, abs=0.01)
+
+    # 无敌过期后再次撞墙 → 本局复活已用完，正常结算
+    model.revive_grace_timer = 0.0
+    model.segments = [
+        Segment(0, 12),
+        Segment(1, 12),
+        Segment(2, 12),
+        Segment(3, 12),
+    ]
+    model.direction = (-1, 0)
+    model.pending_dirs.clear()
+    model.step()
+    gs._handle_events(model.pop_events())
+    assert model.state == "game_over" and model.quiz_mode is None
+    finish_to_result(app)
+    summary = app.scene.summary
+    assert set(summary) == SUMMARY_KEYS
+    assert summary["reason"] == "wall"
+    assert summary["length"] == 4
+    assert summary["score"] == model.score
+
+    # 2) 鼠标点错选项 + 点跳过 → 两题计错，复活失败后正常结算
+    gs, model = crash_into_wall(7)
+    assert model.quiz_mode == "revive"
+    app.step(1 / 60)
+    q0 = model.revive_quiz["questions"][0]
+    click(app, gs.quiz_option_rects[(q0.answer + 1) % 3].center)
+    assert model.quiz_mode == "revive" and model.revive_quiz["wrong"] == 1
+    assert any("答错" in f["text"] for f in gs.floats)
+    app.step(1 / 60)
+    click(app, gs.quiz_skip_rect.center)
+    assert model.state == "game_over"
+    assert model.quiz_mode is None and gs._quiz_pending() is False
+    assert model.stats["revives"] == 0
+    finish_to_result(app)
+    summary = app.scene.summary
+    assert set(summary) == SUMMARY_KEYS
+    assert summary["reason"] == "wall"
+    assert summary["length"] == 4
+
+
+def test_round5_fuse_quiz_modal_and_collection_toasts(full_app: App) -> None:
+    app = full_app
+    app.start_game(initial_length=6, injected_group="none", difficulty="normal")
+    app.step(1 / 60)
+    gs = app.scene
+    model = gs.model
+    clear_field(model)
+
+    # 吃到过氧化物 → 起引信并弹拆弹题
+    head = model.head
+    model.foods.append(FieldItem("food", "PEROX", head.x + 1, head.y))
+    model.step()
+    gs._handle_events(model.pop_events())
+    assert model.fuse_kind == "peroxide"
+    assert model.quiz_mode == "fuse"
+    assert gs._quiz_pending() is True
+    app.step(1 / 60)
+    question = model.fuse_quiz["question"]
+    assert question.id in quiz.FUSE_TOPIC_IDS
+    assert len(gs.quiz_option_rects) == 3
+
+    # 弹窗期间引信与对局时间冻结，只有答题倒计时在走
+    time_before = model.time
+    fuse_before = model.fuse_timer
+    app.step(0.5)
+    assert model.time == pytest.approx(time_before)
+    assert model.fuse_timer == pytest.approx(fuse_before)
+    assert model.quiz_timer == pytest.approx(9.5, abs=0.02)
+
+    # 鼠标点正确选项 → 拆弹成功 +2 分，答对的题进入收藏
+    score_before = model.score
+    click(app, gs.quiz_option_rects[question.answer].center)
+    assert model.quiz_mode is None and model.fuse_kind is None
+    assert model.stats["fuse_disarms"] == 1
+    assert model.score == score_before + 2
+    assert question.id in app.achievement_state["collection"]["quiz"]
+    assert any("拆弹成功" in f["text"] for f in gs.floats)
+    app.step(1 / 60)
+
+    # 点错选项：引信保留剩余时间，弹窗关闭
+    model._start_fuse("azide")
+    gs._handle_events(model.pop_events())
+    app.step(1 / 60)
+    bad_q = model.fuse_quiz["question"]
+    click(app, gs.quiz_option_rects[(bad_q.answer + 1) % 3].center)
+    assert model.quiz_mode is None
+    assert model.fuse_kind == "azide"
+    assert model.fuse_timer == pytest.approx(2.2)
+    assert any("拆弹失败" in f["text"] for f in gs.floats)
+    app.step(1 / 60)
+
+    # 点跳过按钮：引信保留
+    model._start_fuse("peroxide")
+    gs._handle_events(model.pop_events())
+    app.step(1 / 60)
+    click(app, gs.quiz_skip_rect.center)
+    assert model.quiz_mode is None
+    assert model.fuse_kind == "peroxide"
+    assert model.fuse_timer == pytest.approx(3.0)
+    assert any("跳过拆弹" in f["text"] for f in gs.floats)
+    app.step(1 / 60)
+
+    # 超时：引信继续
+    model._start_fuse("azide")
+    gs._handle_events(model.pop_events())
+    app.step(1 / 60)
+    app.step(model.quiz_time_limit + 0.5)
+    assert model.quiz_mode is None
+    assert model.fuse_kind == "azide" and model.fuse_timer > 0.0
+    assert any("拆弹超时" in f["text"] for f in gs.floats)
+    model.fuse_kind = None
+    model.fuse_timer = 0.0
+    model.fuse_total = 0.0
+
+    # 元素晶片收集：浮字、收藏落盘与收藏 toast 渲染
+    model._collect_element(8, model.head.x, model.head.y)
+    gs._handle_events(model.pop_events())
+    assert "8" in app.achievement_state["collection"]["elements"]
+    assert any("首次点亮" in f["text"] for f in gs.floats)
+    saved = config_store.load_achievements(app.data_dir)
+    assert "8" in saved["collection"]["elements"]
+    app.step(1 / 60)
+
+    # 118 个元素全部点亮：弹出整墙庆祝 toast
+    app.achievement_state["collection"]["elements"] = {
+        str(z): "2026-12-15" for z in range(1, 119)
+    }
+    app.achievement_state["collection"]["elements_complete"] = "2026-12-15"
+    model._collect_element(8, model.head.x, model.head.y)
+    gs._handle_events(model.pop_events())
+    assert gs._toast_text == app.tr.t("ev.element_complete")
+    assert gs._toast_timer == pytest.approx(4.2)
+    app.step(1 / 60)
+
+
+def test_round5_lab_manual_full_collection_renders(full_app: App) -> None:
+    app = full_app
+    coll = app.achievement_state["collection"]
+    coll["elements"] = {str(z): "2026-12-15" for z in range(1, 119)}
+    coll["elements_complete"] = "2026-12-15"
+    coll["events"] = {e.id: "2026-12-15" for e in science.HISTORY_EVENTS}
+    coll["chemists"] = {c.id: "2026-12-15" for c in science.CHEMISTS}
+    app.save_achievements()
+
+    app.switch("lab", tab="elements")
+    lab = app.scene
+    app.step(1 / 60)
+    assert lab.tab == "elements"
+    assert len(lab.element_cell_rects) == 118
+    for lang in ("zh", "en", "zh"):
+        app.tr.set_language(lang)
+        app.step(1 / 60)
+
+    # 悬停 + 点击固定/取消固定信息卡：镧系、锕系、无中文名超重元素与末号元素
+    for z in (57, 89, 104, 118):
+        rect = lab.element_cell_rects[z]
+        app.handle_event(
+            pygame.event.Event(
+                pygame.MOUSEMOTION,
+                pos=rect.center,
+                rel=(0, 0),
+                buttons=(0, 0, 0),
+            )
+        )
+        assert lab.hover_element_z == z
+        app.step(1 / 60)
+        click(app, rect.center)
+        assert lab.pinned_element_z == z
+        app.step(1 / 60)
+        click(app, rect.center)
+        assert lab.pinned_element_z is None
+
+    # 化学史页签与化学家页签（14 位全部解锁，真实肖像渲染）中英文都正常
+    click(app, lab.tab_buttons["history"].rect.center)
+    assert lab.tab == "history"
+    for lang in ("zh", "en", "zh"):
+        app.tr.set_language(lang)
+        app.step(1 / 60)
+
+    click(app, lab.tab_buttons["chemists"].rect.center)
+    assert lab.tab == "chemists"
+    for lang in ("zh", "en", "zh"):
+        app.tr.set_language(lang)
+        app.step(1 / 60)
+
+    saved = config_store.load_achievements(app.data_dir)
+    assert len(saved["collection"]["elements"]) == 118
+    assert len(saved["collection"]["chemists"]) == 14
+
+
+def test_desktop_menu_keeps_high_detail_background_and_reuses_layers(
+    app: App,
+) -> None:
+    assert app.is_web is False
+    assert app.background.low_power is False
+    menu = app.scenes["menu"]
+    assert menu._hero_shadow is None
+    surface = pygame.Surface((app.width, app.height))
+
+    def draw_menu() -> bytes:
+        app.background.render(surface)
+        menu.render(surface)
+        return pygame.image.tobytes(surface, "RGB")
+
+    first = draw_menu()
+    first_shadow = menu._hero_shadow
+    assert first_shadow is not None
+    assert menu._sparkle_cache, "装饰星芒层应进入缓存"
+    menu.time = 1.5
+    assert draw_menu() != first
+    assert menu._hero_shadow is first_shadow
+    # 清掉字体/面板缓存后整帧重绘结果保持一致（缓存不影响画面内容）
+    from src.modules import ui
+
+    ui.clear_font_cache()
+    menu.time = 0.0
+    assert draw_menu() == first
