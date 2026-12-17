@@ -13,18 +13,52 @@ import json
 from typing import Any
 
 
+def _attr(obj: Any, name: str) -> Any:
+    try:
+        return getattr(obj, name, None)
+    except Exception:
+        return None
+
+
+def _js_scopes() -> list[Any]:
+    """JS 全局作用域：优先 pygbag 的 js（globalThis），回退 platform.window。"""
+    scopes: list[Any] = []
+    try:
+        import js as js_global  # pygbag: sys.modules["js"] = window.globalThis
+    except Exception:
+        js_global = None
+    if js_global is not None:
+        scopes.append(js_global)
+    window = emscripten_window()
+    if window is not None:
+        scopes.append(window)
+    return scopes
+
+
+def _bridge(name: str) -> Any:
+    for scope in _js_scopes():
+        hook = _attr(scope, name)
+        if hook is not None:
+            return hook
+    return None
+
+
 def emscripten_window() -> Any:
     """返回 pygbag 注入的 platform.window；非网页环境返回 None。"""
     try:
         import platform as em_platform  # pygbag 提供的 emscripten platform
     except ImportError:
         return None
-    return getattr(em_platform, "window", None)
+    return _attr(em_platform, "window")
 
 
 def _input_shim() -> Any:
-    window = emscripten_window()
-    return getattr(window, "ccInput", None) if window is not None else None
+    return _bridge("ccInput")
+
+
+def net_shim() -> Any:
+    """返回 web/cc_net.js 暴露的 window.ccNet（网页版 WebSocket 桥）。"""
+    return _bridge("ccNet")
 
 
 def input_available() -> bool:
@@ -114,10 +148,7 @@ def poll_input() -> list[dict[str, Any]]:
 
 def mark_ready() -> bool:
     """通知启动页：主菜单首帧已渲染，可以淡出。"""
-    window = emscripten_window()
-    if window is None:
-        return False
-    hook = getattr(window, "ccMarkReady", None)
+    hook = _bridge("ccMarkReady")
     if hook is None:
         return False
     try:
@@ -125,3 +156,31 @@ def mark_ready() -> bool:
         return True
     except Exception:
         return False
+
+
+def storage_get(name: str) -> str:
+    """从浏览器 localStorage 取回存档文本；非网页/无桥接返回空串。"""
+    hook = _storage_shim()
+    if hook is None:
+        return ""
+    try:
+        raw = hook.get(str(name or ""))
+        return "" if raw is None else str(raw)
+    except Exception:
+        return ""
+
+
+def storage_set(name: str, text: str) -> bool:
+    """把存档文本写进浏览器 localStorage，刷新页面后仍在。"""
+    hook = _storage_shim()
+    if hook is None:
+        return False
+    try:
+        hook.set(str(name or ""), str(text or ""))
+        return True
+    except Exception:
+        return False
+
+
+def _storage_shim() -> Any:
+    return _bridge("ccStore")

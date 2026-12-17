@@ -1417,9 +1417,40 @@ def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]
     return result
 
 
+def _web_store_key(path: Path) -> str:
+    return Path(path).name
+
+
+def _web_storage_read(name: str) -> str:
+    """网页版：从浏览器 localStorage 读回存档文本（桌面版返回空串）。"""
+    try:
+        from . import web_bridge
+    except Exception:
+        return ""
+    return web_bridge.storage_get(name)
+
+
+def _web_storage_write(name: str, text: str) -> None:
+    try:
+        from . import web_bridge
+    except Exception:
+        return
+    web_bridge.storage_set(name, text)
+
+
 def _read_json(path: Path) -> dict[str, Any] | None:
-    """读取 JSON 对象；不存在或损坏返回 None，损坏文件备份为 .bak。"""
+    """读取 JSON 对象；不存在或损坏返回 None，损坏文件备份为 .bak。
+
+    网页版文件系统只在内存里，实际数据来自浏览器 localStorage。
+    """
     if not path.exists():
+        cached = _web_storage_read(_web_store_key(path))
+        if cached:
+            try:
+                data = json.loads(cached)
+            except (ValueError, TypeError):
+                return None
+            return data if isinstance(data, dict) else None
         return None
     try:
         with path.open("r", encoding="utf-8") as handle:
@@ -1434,10 +1465,13 @@ def _read_json(path: Path) -> dict[str, Any] | None:
 
 
 def _write_json(path: Path, data: dict[str, Any]) -> None:
+    text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    if is_web_runtime():
+        # 网页版以浏览器 localStorage 为准，先落盘再写文件，读写失败也不丢进度
+        _web_storage_write(_web_store_key(path), text)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as handle:
-        json.dump(data, handle, ensure_ascii=False, indent=2)
-        handle.write("\n")
+        handle.write(text)
 
 
 def _safe_write_json(path: Path, data: dict[str, Any]) -> None:

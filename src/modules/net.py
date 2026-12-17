@@ -366,12 +366,9 @@ class JsWsConnection:
 
     @staticmethod
     def _shim_from_window() -> Any:
-        try:
-            import platform as em_platform  # pygbag 提供的 emscripten platform
-        except ImportError:
-            return None
-        window = getattr(em_platform, "window", None)
-        return getattr(window, "ccNet", None) if window is not None else None
+        from . import web_bridge
+
+        return web_bridge.net_shim()
 
     def begin_open(self) -> None:
         """发起浏览器 WebSocket 连接（立即返回，结果由 poll 上报）。"""

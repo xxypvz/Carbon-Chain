@@ -18,6 +18,44 @@
     queue.push(JSON.stringify(obj));
   }
 
+  /* 网页版存档：浏览器 localStorage 持久化（桌面版走本机数据目录，不用这里）。 */
+  var STORE_PREFIX = "carbonchain:";
+  window.ccStore = {
+    get: function (name) {
+      try {
+        var v = window.localStorage.getItem(STORE_PREFIX + String(name || ""));
+        return v == null ? "" : String(v);
+      } catch (e) {
+        return "";
+      }
+    },
+    set: function (name, text) {
+      try {
+        window.localStorage.setItem(STORE_PREFIX + String(name || ""), String(text == null ? "" : text));
+        return true;
+      } catch (e) {
+        return false;
+      }
+    },
+    clear: function () {
+      try {
+        var keys = [];
+        for (var i = 0; i < window.localStorage.length; i += 1) {
+          var k = window.localStorage.key(i);
+          if (k && k.indexOf(STORE_PREFIX) === 0) {
+            keys.push(k);
+          }
+        }
+        for (var j = 0; j < keys.length; j += 1) {
+          window.localStorage.removeItem(keys[j]);
+        }
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+  };
+
   function css(el, styles) {
     for (var k in styles) {
       if (Object.prototype.hasOwnProperty.call(styles, k)) {
@@ -62,7 +100,7 @@
       left: "0",
       right: "0",
       bottom: "0",
-      zIndex: "40",
+      zIndex: "1000003",
       display: "none",
       alignItems: "center",
       gap: "8px",
@@ -104,7 +142,7 @@
       left: "12px",
       right: "12px",
       bottom: "calc(74px + env(safe-area-inset-bottom))",
-      zIndex: "41",
+      zIndex: "1000004",
       display: "none",
       fontFamily: "system-ui, -apple-system, 'Noto Sans SC', sans-serif",
       fontSize: "13px",
@@ -126,7 +164,8 @@
     );
     bar.appendChild(
       button("取消", function () {
-        push({ t: "key", k: "escape" });
+        // 只收起输入条并交回焦点，不能把 Esc 送给游戏（在大厅里会直接退回主菜单）
+        push({ t: "blur" });
         closeBar();
       })
     );
@@ -281,6 +320,10 @@
     );
     bar.style.display = "flex";
     showHint("");
+    var rotate = document.getElementById("cc-rotate");
+    if (rotate) {
+      rotate.style.display = "none";
+    }
     // 必须在 pointerdown 的同一个任务里 focus，iOS 才会弹出软键盘
     try {
       field.focus({ preventScroll: true });
@@ -303,6 +346,10 @@
     }
     showHint("");
     restoreCanvasFocus();
+    var rotate = document.getElementById("cc-rotate");
+    if (rotate) {
+      rotate.style.display = "";
+    }
     if (field && document.activeElement === field) {
       try {
         field.blur();
@@ -387,7 +434,8 @@
       push({ t: "focus", k: zone.kind });
       openBar(zone.kind, "", 0);
     } else if (activeKind !== null) {
-      push({ t: "key", k: "escape" });
+      // 点到输入条外面：只收起输入条，不向游戏发送任何按键
+      push({ t: "blur" });
       closeBar();
     }
   }
@@ -402,11 +450,30 @@
       } catch (e) {
         hotzones = [];
       }
+      // 诊断用：把热区数量写到 <html data-cc-zones="N">，便于排查桥接是否连通
+      try {
+        document.documentElement.setAttribute(
+          "data-cc-zones",
+          String(hotzones.length)
+        );
+        document.documentElement.setAttribute(
+          "data-cc-zones-json",
+          JSON.stringify(hotzones)
+        );
+      } catch (e) {}
     },
     focus: function (kind, text, limit) {
       kind = String(kind || "");
       if (!kind) {
         closeBar();
+        return;
+      }
+      if (activeKind === kind && bar && bar.style.display !== "none") {
+        // 已经在编辑这个字段：只保证焦点，绝不重置已输入内容
+        maxLen = Math.max(0, parseInt(limit, 10) || maxLen);
+        try {
+          field.focus({ preventScroll: true });
+        } catch (e) {}
         return;
       }
       openBar(kind, text == null ? "" : String(text), limit);

@@ -884,6 +884,20 @@ def test_build_web_repo_metadata_files() -> None:
 # ------------------------------------------------------------ 网页输入桥 / 启动握手
 
 
+class FakeStoreShim:
+    """模拟 window.ccStore（localStorage 存档桥）。"""
+
+    def __init__(self) -> None:
+        self.data: dict[str, str] = {}
+
+    def get(self, name: str) -> str:
+        return self.data.get(name, "")
+
+    def set(self, name: str, text: str) -> bool:
+        self.data[name] = text
+        return True
+
+
 class FakeInputShim:
     """模拟 window.ccInput（web/cc_input.js）的 Python 桩。"""
 
@@ -1012,6 +1026,26 @@ def test_web_bridge_wraps_input_shim_and_ready_hook(
     web_bridge.clear()
     assert web_bridge.poll_input() == []
     assert web_bridge.mark_ready() is False
+
+
+def test_web_storage_bridge_roundtrip(monkeypatch: pytest.MonkeyPatch) -> None:
+    """网页版存档：ccStore 读写 + localStorage 缺失时安全降级。"""
+    import platform as platform_mod
+
+    from src.modules import web_bridge
+
+    store = FakeStoreShim()
+    monkeypatch.setattr(
+        platform_mod, "window", SimpleNamespace(ccStore=store), raising=False
+    )
+    assert web_bridge.storage_set("profile.json", '{"xp": 3}') is True
+    assert store.data["profile.json"] == '{"xp": 3}'
+    assert web_bridge.storage_get("profile.json") == '{"xp": 3}'
+    assert web_bridge.storage_get("missing.json") == ""
+
+    monkeypatch.delattr(platform_mod, "window", raising=False)
+    assert web_bridge.storage_set("profile.json", "x") is False
+    assert web_bridge.storage_get("profile.json") == ""
 
 
 def test_web_lobby_input_bridge_drives_focus_text_and_keys(
@@ -1780,6 +1814,8 @@ def test_start_web_bat_and_bridge_script_markers() -> None:
         "focus",
         "blur",
         "clear",
+        "ccStore",
+        "localStorage",
     ):
         assert marker in cc_input
     build_script = (ROOT / "tools" / "build_web.py").read_text(encoding="utf-8")

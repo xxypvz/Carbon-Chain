@@ -75,7 +75,7 @@ canvas.emscripten { touch-action: none; }
 #cc-splash { position: fixed; inset: 0; z-index: 1000000; display: flex;
   flex-direction: column; align-items: center; justify-content: center; gap: 14px;
   background: radial-gradient(circle at 50% 35%, #16283f 0%, #0a1220 72%);
-  color: #e8f2ff; transition: opacity 0.35s ease;
+  color: #e8f2ff; transition: opacity 0.35s ease; pointer-events: none;
   font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif; }
 #cc-splash.cc-hide { opacity: 0; pointer-events: none; }
 #cc-splash .cc-logo { font-size: clamp(34px, 8vw, 64px); font-weight: 800;
@@ -90,6 +90,12 @@ canvas.emscripten { touch-action: none; }
 #cc-splash .cc-status { font-size: clamp(12px, 2.8vw, 15px); color: #c6d8ec;
   min-height: 1.4em; text-align: center; padding: 0 18px; }
 #cc-splash.cc-ready .cc-status { color: #ffe08a; font-weight: 700; }
+#cc-tap { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  z-index: 1000001; display: none; padding: 14px 26px; border-radius: 28px;
+  background: rgba(10, 18, 32, 0.9); border: 1px solid #3d7ab8; color: #ffe08a;
+  font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-size: clamp(15px, 4vw, 20px); font-weight: 700; pointer-events: none;
+  white-space: nowrap; }
 #cc-rotate { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%);
   z-index: 1000001; display: none; padding: 10px 18px; border-radius: 22px;
   background: rgba(10, 18, 32, 0.92); border: 1px solid #3d7ab8; color: #e8f2ff;
@@ -113,6 +119,7 @@ BODY_HTML = """<div id="cc-splash">
   <div class="cc-status" id="cc-status-text">正在初始化…</div>
 </div>
 <div id="cc-rotate">建议横屏游玩：旋转手机可获得更宽视野</div>
+<div id="cc-tap">点击屏幕开始游戏</div>
 <button id="cc-fullscreen" type="button">全屏</button>"""
 
 BODY_SCRIPT = """<script id="cc-web-boot">
@@ -151,6 +158,20 @@ BODY_SCRIPT = """<script id="cc-web-boot">
       }, 420);
     }
   }
+  function hideSplash() {
+    // 运行时就绪后立刻让开：加��页不再挡住画布上的点击
+    if (!splash || splash.classList.contains("cc-hide")) { return; }
+    splash.classList.add("cc-hide");
+    setTimeout(function () {
+      if (splash) { splash.style.display = "none"; }
+    }, 420);
+    var tap = document.getElementById("cc-tap");
+    if (tap) { tap.style.display = "block"; }
+  }
+  window.addEventListener("pointerdown", function () {
+    var tap = document.getElementById("cc-tap");
+    if (tap) { tap.style.display = "none"; }
+  }, true);
   function mapText(raw) {
     var t = (raw || "").trim();
     if (!t) { return ""; }
@@ -183,6 +204,7 @@ BODY_SCRIPT = """<script id="cc-web-boot">
     if (!boxHidden) { seenBox = true; }
     var ready = boxText.indexOf("Ready to start") === 0;
     if (splash) { splash.classList.toggle("cc-ready", ready); }
+    if (ready) { hideSplash(); }
     setStatus(mapText(boxText) || mapText(statusText) || "正在初始化…",
       ready ? 1 : ratio);
   }
