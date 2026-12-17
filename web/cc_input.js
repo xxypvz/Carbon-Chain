@@ -377,6 +377,13 @@
       return;
     }
     if (zone) {
+      if (zone.kind === activeKind && bar && bar.style.display !== "none") {
+        // 已经在这个输入框里：只把焦点还给输入条，别把已输入的字符清空
+        try {
+          field.focus({ preventScroll: true });
+        } catch (e) {}
+        return;
+      }
       push({ t: "focus", k: zone.kind });
       openBar(zone.kind, "", 0);
     } else if (activeKind !== null) {
