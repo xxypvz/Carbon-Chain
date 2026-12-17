@@ -236,8 +236,42 @@
     }
   }
 
+  function muteCanvasFocus() {
+    // 输入条打开期间把画布变成不可聚焦，pygbag 的 click→canvas.focus() 就不会
+    // 把焦点从输入框抢走（否则手机键盘会立刻收起）
+    var ids = ["canvas3d", "canvas"];
+    for (var i = 0; i < ids.length; i++) {
+      var el = document.getElementById(ids[i]);
+      if (!el || el.getAttribute("data-cc-tabindex") !== null) {
+        continue;
+      }
+      var tab = el.getAttribute("tabindex");
+      el.setAttribute("data-cc-tabindex", tab === null ? "" : tab);
+      el.removeAttribute("tabindex");
+    }
+  }
+
+  function restoreCanvasFocus() {
+    var ids = ["canvas3d", "canvas"];
+    for (var i = 0; i < ids.length; i++) {
+      var el = document.getElementById(ids[i]);
+      if (!el) {
+        continue;
+      }
+      var tab = el.getAttribute("data-cc-tabindex");
+      if (tab === null) {
+        continue;
+      }
+      el.removeAttribute("data-cc-tabindex");
+      if (tab !== "") {
+        el.setAttribute("tabindex", tab);
+      }
+    }
+  }
+
   function openBar(kind, text, limit) {
     ensureBar();
+    muteCanvasFocus();
     activeKind = kind;
     maxLen = Math.max(0, parseInt(limit, 10) || 0);
     field.value = sanitize(text || "");
@@ -268,6 +302,7 @@
       bar.style.display = "none";
     }
     showHint("");
+    restoreCanvasFocus();
     if (field && document.activeElement === field) {
       try {
         field.blur();
@@ -275,11 +310,37 @@
     }
   }
 
+  function gameCanvas() {
+    // pygbag 同时输出 #canvas（2D）与 #canvas3d（WebGL），实际可见的那个才是坐标基准
+    var ids = ["canvas3d", "canvas"];
+    var best = null;
+    var bestArea = 0;
+    for (var i = 0; i < ids.length; i++) {
+      var el = document.getElementById(ids[i]);
+      if (!el) {
+        continue;
+      }
+      var rect = el.getBoundingClientRect();
+      var style = window.getComputedStyle(el);
+      var visible =
+        !el.hidden &&
+        style.display !== "none" &&
+        style.visibility !== "hidden" &&
+        rect.width > 1 &&
+        rect.height > 1;
+      if (visible && rect.width * rect.height > bestArea) {
+        best = el;
+        bestArea = rect.width * rect.height;
+      }
+    }
+    return best || document.getElementById("canvas3d") || document.getElementById("canvas");
+  }
+
   function hitZone(ev) {
     if (!hotzones.length) {
       return null;
     }
-    var canvas = document.getElementById("canvas");
+    var canvas = gameCanvas();
     if (!canvas) {
       return null;
     }
