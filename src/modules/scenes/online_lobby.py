@@ -237,6 +237,9 @@ class OnlineLobbyScene(Scene):
         if not self.room_code:
             return
         self.app.audio.play("click")  # type: ignore[attr-defined]
+        if self._is_web() and web_bridge.copy_text(self.room_code):
+            self.copied_timer = COPIED_SECONDS
+            return
         try:
             import pygame.scrap as scrap
 
@@ -422,7 +425,22 @@ class OnlineLobbyScene(Scene):
                     "h": round(rect.h / h, 5),
                 }
             )
-        key = tuple((z["kind"], z["x"], z["y"], z["w"], z["h"]) for z in zones)
+        if self.role == "host" and self.room_code:
+            copy_rect = self.copy_btn.rect
+            zones.append(
+                {
+                    "kind": "copy",
+                    "copy": self.room_code,
+                    "x": round(copy_rect.x / w, 5),
+                    "y": round(copy_rect.y / h, 5),
+                    "w": round(copy_rect.w / w, 5),
+                    "h": round(copy_rect.h / h, 5),
+                }
+            )
+        key = tuple(
+            (z["kind"], z["x"], z["y"], z["w"], z["h"], z.get("copy", ""))
+            for z in zones
+        )
         if key == self._web_zones_key:
             return
         self._web_zones_key = key
@@ -442,6 +460,10 @@ class OnlineLobbyScene(Scene):
                 self._set_focus(target)
             elif kind == "text":
                 self._append_text(str(item.get("s") or ""))
+            elif kind == "set":
+                self._set_focused_text(str(item.get("s") or ""))
+            elif kind == "copied":
+                self.copied_timer = COPIED_SECONDS
             elif kind == "key":
                 code = WEB_KEY_CODES.get(str(item.get("k") or ""))
                 if code is not None:
@@ -464,7 +486,9 @@ class OnlineLobbyScene(Scene):
             except pygame.error:
                 pass
             if self.focus in ("code", "server"):
-                web_bridge.focus(self.focus)
+                limit = CODE_LEN if self.focus == "code" else SERVER_MAX_LEN
+                text = self.code_text if self.focus == "code" else self.server_text
+                web_bridge.focus(self.focus, text, limit)
             else:
                 web_bridge.blur()
             return
@@ -515,6 +539,21 @@ class OnlineLobbyScene(Scene):
         except Exception:
             pass
         return ""
+
+    def _set_focused_text(self, text: str) -> None:
+        """网页输入条整体回写（浏览器侧已是最终值，这里只做一次过滤）。"""
+        if self.focus == "code":
+            clean = "".join(ch for ch in text if ch.isascii() and ch.isalnum())[
+                :CODE_LEN
+            ]
+            self.code_text = clean.upper()
+            if clean:
+                self._clear_error()
+        elif self.focus == "server":
+            clean = "".join(ch for ch in text if ch and ch.isprintable())
+            self.server_text = clean[:SERVER_MAX_LEN]
+            if clean:
+                self._clear_error()
 
     def _append_text(self, text: str) -> None:
         """把键入/输入法提交的文本写入当前聚焦输入框（房间码只留字母数字）。"""

@@ -176,6 +176,13 @@ class AudioManager:
             return
         path = self.music_dir / MUSIC_FILES[track]
         if not path.exists():
+            # 网页包会把背景音乐转成体积更小的 ogg，桌面版仍用 wav
+            for suffix in (".ogg", ".mp3", ".wav"):
+                candidate = path.with_suffix(suffix)
+                if candidate.exists():
+                    path = candidate
+                    break
+        if not path.exists():
             self._music_playing = False
             return
         try:

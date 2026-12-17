@@ -831,8 +831,11 @@ def test_build_web_stage_subsets_fonts_and_drops_caches(tmp_path: Path) -> None:
     assert not (stage / "tests").exists() and not (stage / "data").exists()
     assert not any(p.name == "__pycache__" for p in stage.rglob("__pycache__"))
     assert not any(p.suffix == ".pyc" for p in stage.rglob("*.pyc"))
-    # 资源随包，但 16MB 全量字体被裁剪为只含实际用字的小字体
-    assert (stage / "assets" / "music" / "menu_theme.wav").is_file()
+    # 资源随包；背景音乐在有 ffmpeg 时会被压成 ogg，否则保留 wav
+    music_dir = stage / "assets" / "music"
+    assert (music_dir / "menu_theme.wav").exists() or (
+        music_dir / "menu_theme.ogg"
+    ).exists()
     assert (stage / "assets" / "sounds").is_dir()
     assert (stage / "assets" / "portraits").is_dir()
     assert (stage / "assets" / "fonts" / "OFL.txt").is_file()
@@ -887,6 +890,8 @@ class FakeInputShim:
     def __init__(self) -> None:
         self.zones: list[str] = []
         self.focus_calls: list[str] = []
+        self.focus_extra: list[tuple[str, int]] = []
+        self.copied: list[str] = []
         self.blur_calls = 0
         self.clear_calls = 0
         self.lines: list[str] = []
@@ -894,8 +899,13 @@ class FakeInputShim:
     def setHotzones(self, json_text: str) -> None:
         self.zones.append(json_text)
 
-    def focus(self, kind: str) -> None:
+    def focus(self, kind: str, text: str = "", limit: int = 0) -> None:
         self.focus_calls.append(kind)
+        self.focus_extra.append((text, limit))
+
+    def copyText(self, text: str) -> bool:
+        self.copied.append(text)
+        return True
 
     def blur(self) -> None:
         self.blur_calls += 1
@@ -930,9 +940,13 @@ def test_web_bridge_wraps_input_shim_and_ready_hook(
     assert json.loads(shim.zones[0]) == zones
     assert '"kind":"code"' in shim.zones[0]
     web_bridge.focus("server")
+    web_bridge.focus("code", "AB12", 6)
+    assert web_bridge.copy_text("AB12C9") is True
+    assert shim.copied == ["AB12C9"]
     web_bridge.blur()
     web_bridge.clear()
-    assert shim.focus_calls == ["server"]
+    assert shim.focus_calls == ["server", "code"]
+    assert shim.focus_extra == [("", 0), ("AB12", 6)]
     assert shim.blur_calls == 1
     assert shim.clear_calls == 1
 
@@ -1062,6 +1076,9 @@ def test_web_lobby_input_bridge_drives_focus_text_and_keys(
         assert lobby.code_text == "AB12C3"
         feed({"t": "key", "k": "backspace"})
         assert lobby.code_text == "AB12C"
+        # 输入条整体回写（手机端粘贴/一次输入整串）：过滤 + 截断到 CODE_LEN
+        feed({"t": "set", "s": "ab-12c9xyz"})
+        assert lobby.code_text == "AB12C9"
         feed({"t": "text", "s": "9"})
         assert lobby.code_text == "AB12C9"
         # 回车：把完整房间码记为待发 intent（当前未连接，连上后发送）
@@ -1091,6 +1108,17 @@ def test_web_lobby_input_bridge_drives_focus_text_and_keys(
         assert lobby.focus == "code"
         feed({"t": "blur"})
         assert lobby.focus is None
+        # 房主点“复制”热区：JS 已在手势里写入剪贴板，Python 只负责点亮提示
+        lobby.role = "host"
+        lobby.room_code = "AB12C9"
+        lobby.copied_timer = 0.0
+        feed({"t": "copied"})
+        assert lobby.copied_timer > 0.0
+        kinds = [z["kind"] for z in json.loads(shim.zones[-1])]
+        assert kinds == ["server", "copy"]
+        assert json.loads(shim.zones[-1])[1]["copy"] == "AB12C9"
+        lobby.role = None
+        lobby.room_code = ""
         # 非法事件被忽略：未知焦点目标、未知按键、缺字段文本、无焦点退格
         feed(
             {"t": "focus", "k": "bogus"},
@@ -1744,13 +1772,14 @@ def test_start_web_bat_and_bridge_script_markers() -> None:
         "pointerdown",
         "setHotzones",
         "compositionend",
-        "beforeinput",
-        "deleteContentBackward",
+        "cc-inputbar",
+        "navigator.clipboard",
+        "copyText",
+        "粘贴",
         "poll",
         "focus",
         "blur",
         "clear",
-        "__ccInputGuard",
     ):
         assert marker in cc_input
     build_script = (ROOT / "tools" / "build_web.py").read_text(encoding="utf-8")

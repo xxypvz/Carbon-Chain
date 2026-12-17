@@ -260,6 +260,48 @@ def subset_font(src: Path, dst: Path, chars: str) -> None:
     font.close()
 
 
+def shrink_music(stage: Path) -> None:
+    """把暂存目录里的背景音乐从 wav 转成 ogg（体积约降到 1/4），减少首屏下载量。
+
+    有 ffmpeg 才转；没有则保留 wav（音频模块会按 .ogg/.wav 自动回退）。
+    """
+    music = stage / "assets" / "music"
+    if not music.is_dir():
+        return
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        print("[build_web] 未找到 ffmpeg，背景音乐保持 wav")
+        return
+    for wav in sorted(music.glob("*.wav")):
+        ogg = wav.with_suffix(".ogg")
+        proc = subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                str(wav),
+                "-ac",
+                "1",
+                "-ar",
+                "22050",
+                "-c:a",
+                "libvorbis",
+                "-q:a",
+                "2",
+                str(ogg),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode == 0 and ogg.is_file() and ogg.stat().st_size > 1024:
+            wav.unlink()
+        else:
+            ogg.unlink(missing_ok=True)
+            print(f"[build_web] 音乐转码失败，保留 wav：{wav.name}")
+
+
 def stage_project(stage: Path, chars: str | None = None) -> str:
     """把 main.py、src/ 与按需子集化的 assets/ 暂存到打包目录（保留 build 缓存）。"""
     stage.mkdir(parents=True, exist_ok=True)
@@ -282,6 +324,7 @@ def stage_project(stage: Path, chars: str | None = None) -> str:
         if not src.is_file():
             raise FileNotFoundError(f"缺少随包字体：{src}")
         subset_font(src, fonts_out / name, chars)
+    shrink_music(stage)
     return chars
 
 

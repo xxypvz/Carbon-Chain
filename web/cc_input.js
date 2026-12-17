@@ -1,137 +1,278 @@
-/* 《碳链》网页版文本输入桥：把大厅的服务器地址 / 房间码输入接到一个隐藏的
-   <input> 上，兼容桌面中文输入法、Ctrl+V 粘贴与手机软键盘。
-   由 tools/build_web.py 注入 index.html，供 src/modules/web_bridge.py 在主线程轮询。 */
+/* 《碳链》网页版文本输入桥 v2。
+   把大厅的「服务器地址 / 房间码」输入接到一个**可见的 HTML 覆盖输入条**上：
+   点画布上的输入框会从屏幕底部滑出一条真实 input，自带「粘贴 / 确定 / 取消」
+   按钮，手机能正常弹出软键盘、长按粘贴，桌面输入法与 Ctrl+V 也照常工作。
+   由 tools/build_web.py 注入 index.html，供 src/modules/web_bridge.py 轮询。 */
 (function () {
   "use strict";
   var queue = [];
   var hotzones = [];
-  var input = null;
+  var bar = null;
+  var field = null;
   var activeKind = null;
+  var maxLen = 0;
   var composing = false;
+  var hintEl = null;
 
   function push(obj) {
     queue.push(JSON.stringify(obj));
   }
 
-  function ensureInput() {
-    if (input) {
-      return input;
+  function css(el, styles) {
+    for (var k in styles) {
+      if (Object.prototype.hasOwnProperty.call(styles, k)) {
+        el.style[k] = styles[k];
+      }
     }
-    input = document.createElement("input");
-    input.type = "text";
-    input.id = "cc-input";
-    input.setAttribute("autocomplete", "off");
-    input.setAttribute("autocorrect", "off");
-    input.setAttribute("autocapitalize", "off");
-    input.setAttribute("spellcheck", "false");
-    input.setAttribute("aria-hidden", "true");
-    input.setAttribute("tabindex", "-1");
-    input.style.position = "fixed";
-    input.style.left = "0px";
-    input.style.top = "0px";
-    input.style.width = "2px";
-    input.style.height = "2px";
-    input.style.opacity = "0";
-    input.style.fontSize = "16px";
-    input.style.border = "0";
-    input.style.padding = "0";
-    input.style.margin = "0";
-    input.style.outline = "none";
-    input.style.background = "transparent";
-    input.style.color = "transparent";
-    input.style.caretColor = "transparent";
-    input.style.zIndex = "20";
-    input.style.pointerEvents = "none";
-    document.body.appendChild(input);
+  }
 
-    // 输入框聚焦期间阻止 pygbag 运行时的 MM.focus_handler 在画布
-    // click/mouseenter 时调用 canvas.focus() 把焦点抢回去（会导致误报 blur）
-    var canvasEl = document.getElementById("canvas");
-    if (canvasEl && !canvasEl.__ccInputGuard) {
-      canvasEl.__ccInputGuard = true;
-      var guardFocus = function (ev) {
-        if (activeKind !== null) {
-          ev.stopImmediatePropagation();
-          ev.stopPropagation();
-        }
-      };
-      canvasEl.addEventListener("click", guardFocus, true);
-      canvasEl.addEventListener("mouseenter", guardFocus, true);
+  function button(label, onClick) {
+    var b = document.createElement("button");
+    b.type = "button";
+    b.textContent = label;
+    css(b, {
+      flex: "0 0 auto",
+      fontFamily: "system-ui, -apple-system, 'Noto Sans SC', sans-serif",
+      fontSize: "15px",
+      lineHeight: "1",
+      padding: "10px 12px",
+      color: "#eaf2ff",
+      background: "#1d3352",
+      border: "1px solid #33507a",
+      borderRadius: "8px",
+      cursor: "pointer",
+      touchAction: "manipulation"
+    });
+    b.addEventListener("click", function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      onClick(ev);
+    });
+    return b;
+  }
+
+  function ensureBar() {
+    if (bar) {
+      return bar;
     }
+    bar = document.createElement("div");
+    bar.id = "cc-inputbar";
+    css(bar, {
+      position: "fixed",
+      left: "0",
+      right: "0",
+      bottom: "0",
+      zIndex: "40",
+      display: "none",
+      alignItems: "center",
+      gap: "8px",
+      padding: "10px 12px calc(10px + env(safe-area-inset-bottom))",
+      background: "rgba(10, 18, 32, 0.96)",
+      borderTop: "1px solid #2b3f5c",
+      boxShadow: "0 -8px 24px rgba(0,0,0,0.45)",
+      boxSizing: "border-box"
+    });
 
-    input.addEventListener("compositionstart", function () {
+    field = document.createElement("input");
+    field.type = "text";
+    field.id = "cc-input";
+    field.setAttribute("autocomplete", "off");
+    field.setAttribute("autocorrect", "off");
+    field.setAttribute("autocapitalize", "characters");
+    field.setAttribute("spellcheck", "false");
+    field.setAttribute("enterkeyhint", "done");
+    field.setAttribute("placeholder", "输入后点确定");
+    css(field, {
+      flex: "1 1 auto",
+      minWidth: "0",
+      fontFamily: "system-ui, -apple-system, 'Noto Sans SC', sans-serif",
+      fontSize: "17px",
+      letterSpacing: "0.08em",
+      padding: "11px 12px",
+      color: "#eaf2ff",
+      background: "#16243a",
+      border: "1px solid #3a5c8c",
+      borderRadius: "8px",
+      outline: "none",
+      boxSizing: "border-box"
+    });
+
+    hintEl = document.createElement("div");
+    hintEl.id = "cc-inputhint";
+    css(hintEl, {
+      position: "fixed",
+      left: "12px",
+      right: "12px",
+      bottom: "calc(74px + env(safe-area-inset-bottom))",
+      zIndex: "41",
+      display: "none",
+      fontFamily: "system-ui, -apple-system, 'Noto Sans SC', sans-serif",
+      fontSize: "13px",
+      color: "#ffd479",
+      textShadow: "0 1px 3px rgba(0,0,0,0.7)"
+    });
+
+    bar.appendChild(field);
+    bar.appendChild(
+      button("粘贴", function () {
+        pasteInto();
+      })
+    );
+    bar.appendChild(
+      button("确定", function () {
+        push({ t: "key", k: "enter" });
+        closeBar();
+      })
+    );
+    bar.appendChild(
+      button("取消", function () {
+        push({ t: "key", k: "escape" });
+        closeBar();
+      })
+    );
+    document.body.appendChild(bar);
+    document.body.appendChild(hintEl);
+
+    field.addEventListener("compositionstart", function () {
       composing = true;
     });
-    input.addEventListener("compositionend", function (ev) {
+    field.addEventListener("compositionend", function () {
       composing = false;
-      var text = ev.data || input.value || "";
-      input.value = "";
-      if (text) {
-        push({ t: "text", s: text });
-      }
+      reportValue();
     });
-    input.addEventListener("input", function () {
+    field.addEventListener("input", function () {
       if (composing) {
         return;
       }
-      var text = input.value || "";
-      if (!text) {
-        return;
-      }
-      input.value = "";
-      push({ t: "text", s: text });
+      reportValue();
     });
-    input.addEventListener("keydown", function (ev) {
+    field.addEventListener("keydown", function (ev) {
       if (ev.isComposing || composing || ev.keyCode === 229) {
-        // 输入法组合期间的按键不要冒泡到画布（否则 SDL 会误删/误触发）
-        ev.stopPropagation();
         return;
       }
-      var handled = true;
       if (ev.key === "Enter") {
+        ev.preventDefault();
         push({ t: "key", k: "enter" });
-      } else if (ev.key === "Backspace") {
-        push({ t: "key", k: "backspace" });
+        closeBar();
       } else if (ev.key === "Escape") {
+        ev.preventDefault();
         push({ t: "key", k: "escape" });
+        closeBar();
+      }
+    });
+    field.addEventListener("paste", function () {
+      // 浏览器会把内容插进 input 并触发 input 事件，这里只阻止冒泡给 SDL 画布
+      setTimeout(reportValue, 0);
+    });
+    return bar;
+  }
+
+  function showHint(text) {
+    if (!hintEl) {
+      return;
+    }
+    hintEl.textContent = text || "";
+    hintEl.style.display = text ? "block" : "none";
+    if (text) {
+      clearTimeout(showHint._t);
+      showHint._t = setTimeout(function () {
+        hintEl.style.display = "none";
+      }, 2600);
+    }
+  }
+
+  function sanitize(text) {
+    var out = String(text == null ? "" : text);
+    if (activeKind === "code") {
+      out = out.toUpperCase().replace(/[^0-9A-Z]/g, "");
+    } else {
+      out = out.replace(/[^\x21-\x7e]/g, "");
+    }
+    if (maxLen > 0 && out.length > maxLen) {
+      out = out.slice(0, maxLen);
+    }
+    return out;
+  }
+
+  function reportValue() {
+    if (!field) {
+      return;
+    }
+    var clean = sanitize(field.value);
+    if (clean !== field.value) {
+      var pos = clean.length;
+      field.value = clean;
+      try {
+        field.setSelectionRange(pos, pos);
+      } catch (e) {}
+    }
+    push({ t: "set", s: clean });
+  }
+
+  function pasteInto() {
+    var done = function (text) {
+      if (text) {
+        field.value = sanitize(text);
+        reportValue();
+        showHint("");
       } else {
-        handled = false;
+        showHint("剪贴板为空，可长按输入框手动粘贴");
       }
-      if (handled) {
-        ev.preventDefault();
-        ev.stopPropagation();
+    };
+    var fallback = function () {
+      showHint("浏览器不允许直接读取剪贴板，请长按输入框选择「粘贴」");
+      try {
+        field.focus();
+      } catch (e) {}
+    };
+    try {
+      if (navigator.clipboard && navigator.clipboard.readText) {
+        navigator.clipboard.readText().then(done, fallback);
+      } else {
+        fallback();
       }
-    });
-    input.addEventListener("beforeinput", function (ev) {
-      if (ev.inputType === "deleteContentBackward") {
-        // 隐藏输入框始终为空，手机软键盘的退格只能在这里捕获
-        push({ t: "key", k: "backspace" });
-        ev.preventDefault();
-      }
-    });
-    input.addEventListener("paste", function (ev) {
-      // 让浏览器正常插入并触发 input 事件，只是不再冒泡给 SDL
-      ev.stopPropagation();
-    });
-    input.addEventListener("blur", function () {
-      if (activeKind === null) {
-        return;
-      }
-      // 非主动失焦（运行时抢焦点 / 窗口焦点变化）：下一拍把焦点拿回来，
-      // 不向 Python 上报 blur，避免输入框被悄悄关掉
-      setTimeout(function () {
-        if (activeKind !== null && document.activeElement !== input) {
-          try {
-            input.focus({ preventScroll: true });
-          } catch (e) {
-            try {
-              input.focus();
-            } catch (e2) {}
-          }
-        }
-      }, 0);
-    });
-    return input;
+    } catch (e) {
+      fallback();
+    }
+  }
+
+  function openBar(kind, text, limit) {
+    ensureBar();
+    activeKind = kind;
+    maxLen = Math.max(0, parseInt(limit, 10) || 0);
+    field.value = sanitize(text || "");
+    field.setAttribute(
+      "placeholder",
+      kind === "code" ? "6 位房间码" : "中继服务器地址"
+    );
+    bar.style.display = "flex";
+    showHint("");
+    // 必须在 pointerdown 的同一个任务里 focus，iOS 才会弹出软键盘
+    try {
+      field.focus({ preventScroll: true });
+    } catch (e) {
+      try {
+        field.focus();
+      } catch (e2) {}
+    }
+    var n = field.value.length;
+    try {
+      field.setSelectionRange(n, n);
+    } catch (e3) {}
+  }
+
+  function closeBar() {
+    activeKind = null;
+    maxLen = 0;
+    if (bar) {
+      bar.style.display = "none";
+    }
+    showHint("");
+    if (field && document.activeElement === field) {
+      try {
+        field.blur();
+      } catch (e) {}
+    }
   }
 
   function hitZone(ev) {
@@ -154,48 +295,32 @@
     for (var i = 0; i < hotzones.length; i++) {
       var z = hotzones[i];
       if (nx >= z.x && nx <= z.x + z.w && ny >= z.y && ny <= z.y + z.h) {
-        return z.kind;
+        return z;
       }
     }
     return null;
-  }
-
-  function focusInput(kind, ev) {
-    var el = ensureInput();
-    activeKind = kind;
-    if (ev) {
-      // 隐藏输入框挪到点击处，避免手机键盘弹起时把画布滚走
-      el.style.left = Math.max(0, Math.round(ev.clientX)) + "px";
-      el.style.top = Math.max(0, Math.round(ev.clientY)) + "px";
-    }
-    try {
-      el.focus({ preventScroll: true });
-    } catch (e) {
-      try {
-        el.focus();
-      } catch (e2) {}
-    }
-  }
-
-  function userBlur() {
-    activeKind = null;
-    if (input && document.activeElement === input) {
-      try {
-        input.blur();
-      } catch (e) {}
-    }
   }
 
   function onPointerDown(ev) {
     if (!hotzones.length) {
       return;
     }
-    var kind = hitZone(ev);
-    if (kind) {
-      focusInput(kind, ev);
-      push({ t: "focus", k: kind });
-    } else if (activeKind !== null || (input && document.activeElement === input)) {
-      userBlur();
+    if (bar && bar.contains(ev.target)) {
+      return;
+    }
+    var zone = hitZone(ev);
+    if (zone && zone.kind === "copy") {
+      // 复制必须在用户手势的同一个任务里完成，iOS/Chrome 才允许写剪贴板
+      var ok = window.ccInput.copyText(zone.copy || "");
+      push({ t: ok ? "copied" : "copy_failed" });
+      return;
+    }
+    if (zone) {
+      push({ t: "focus", k: zone.kind });
+      openBar(zone.kind, "", 0);
+    } else if (activeKind !== null) {
+      push({ t: "key", k: "escape" });
+      closeBar();
     }
   }
 
@@ -210,24 +335,48 @@
         hotzones = [];
       }
     },
-    focus: function (kind) {
+    focus: function (kind, text, limit) {
       kind = String(kind || "");
       if (!kind) {
-        userBlur();
+        closeBar();
         return;
       }
-      if (activeKind === kind && input && document.activeElement === input) {
-        return;
-      }
-      focusInput(kind, null);
+      openBar(kind, text == null ? "" : String(text), limit);
     },
     blur: function () {
-      userBlur();
+      closeBar();
     },
     clear: function () {
-      userBlur();
+      closeBar();
       hotzones = [];
       queue = [];
+    },
+    copyText: function (text) {
+      var value = String(text == null ? "" : text);
+      if (!value) {
+        return false;
+      }
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(value);
+          return true;
+        }
+      } catch (e) {}
+      try {
+        var ta = document.createElement("textarea");
+        ta.value = value;
+        ta.setAttribute("readonly", "true");
+        ta.style.position = "fixed";
+        ta.style.left = "-1000px";
+        ta.style.top = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        var ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        return !!ok;
+      } catch (e2) {
+        return false;
+      }
     },
     poll: function () {
       if (!queue.length) {

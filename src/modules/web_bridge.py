@@ -43,14 +43,29 @@ def set_hotzones(zones: list[dict[str, Any]]) -> bool:
         return False
 
 
-def focus(kind: str) -> None:
+def focus(kind: str, text: str = "", limit: int = 0) -> None:
+    """打开浏览器输入条：带入当前文本与长度上限，方便手机端续写/粘贴。"""
     shim = _input_shim()
     if shim is None:
         return
     try:
-        shim.focus(str(kind or ""))
+        shim.focus(str(kind or ""), str(text or ""), int(limit))
     except Exception:
         pass
+
+
+def copy_text(text: str) -> bool:
+    """把文本写进系统剪贴板（web 走 navigator.clipboard，含 execCommand 兜底）。"""
+    shim = _input_shim()
+    if shim is None:
+        return False
+    hook = getattr(shim, "copyText", None)
+    if hook is None:
+        return False
+    try:
+        return bool(hook(str(text or "")))
+    except Exception:
+        return False
 
 
 def blur() -> None:
