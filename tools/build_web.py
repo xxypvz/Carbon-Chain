@@ -426,7 +426,7 @@ BODY_SCRIPT = """<script id="cc-web-boot">
         clientX: r.left + Math.max(1, r.width / 2),
         clientY: r.top + Math.max(1, r.height / 2)
       });
-      // 打上标记：这是脚本代点，别让它触发我们自己的 beginBoot（会把提示改回"正在启动引擎…"）
+      // 打标记：脚本代点不触发 beginBoot（否则会把提示改回"正在启动引擎…"）
       ev.__ccPoke = true;
       canvas.dispatchEvent(ev);
       return true;
@@ -535,7 +535,8 @@ BODY_SCRIPT = """<script id="cc-web-boot">
     if (window.__ccPriming) { return; }
     // 运行时已就位：pygbag 还会在 0% 上停一会儿，别让用户再看见那个 0%
     if (window.__ccCached) {
-      setStatus(mapText(text) || "正在启动运行环境…");
+      // 缓存命中时没有字节可报，直接给满格，别让"0%"继续挂在屏幕上
+      setStatus(mapText(text) || "正在启动运行环境…", 1);
       return;
     }
     setStatus(mapText(text) || "正在初始化…", ratio);

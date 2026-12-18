@@ -127,11 +127,18 @@ class App:
         self.width = int(display["width"])
         self.height = int(display["height"])
         if self.is_web:
-            # 浏览器横屏：把逻辑画布加宽到接近窗口比例，配合等比缩放铺满屏幕，
-            # 避免"四周一圈黑边/中间一个方框"；竖屏保持原尺寸（有横屏提示）。
+            # 网页版逻辑画布直接取浏览器视口像素尺寸，保持同比例。
+            # 关键：pygame 的鼠标/触摸坐标是按逻辑画布给的，若逻辑尺寸与 canvas
+            # 实际像素不一致（例如逻辑 640x400、canvas 1280x800），点击会整体
+            # 偏移一倍——桌面上出现"点左边按钮亮右边"，手机上表现为"点了没反应"。
             view = web_bridge.viewport_size()
-            if view is not None:
-                self.width, self.height = fit_web_canvas(self.width, self.height, view)
+            if view is not None and int(view[0]) > 0 and int(view[1]) > 0:
+                vw, vh = int(view[0]), int(view[1])
+                width = max(640, min(WEB_CANVAS_MAX_W, vw))
+                width = (width // 8) * 8
+                height = max(360, int(round(width * vh / vw)))
+                height = (height // 8) * 8
+                self.width, self.height = width, height
                 display["width"] = self.width
                 display["height"] = self.height
                 # 场地跟着画布横向铺开（而不是居中留白成"方框"）
@@ -182,7 +189,7 @@ class App:
             "game": GameScene(self),
             "result": ResultScene(self),
         }
-        self.online_client = RelayClient()
+        self.online_client = RelayClient(timeout=12.0)
         self.scene_name = "menu"
         self.scene: Any = self.scenes["menu"]
         self._apply_scene_background("menu")

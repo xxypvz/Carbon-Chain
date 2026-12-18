@@ -14,6 +14,9 @@ CODE_LEN = 6
 DEFAULT_SERVER_URL = "ws://127.0.0.1:8765"
 SERVER_MAX_LEN = 64
 COPIED_SECONDS = 1.6
+# 公共中继（broker.emqx.io）偶发抖动时自动补连：次数与间隔
+RETRY_LIMIT = 2
+RETRY_DELAY = 2.5
 PANEL_SIZE = (880, 520)
 COLUMN_SIZE = (384, 320)
 COLUMN_TOP = 306
@@ -129,12 +132,16 @@ class OnlineLobbyScene(Scene):
         self.starting = False
         self._joining = False
         self._pending: tuple[str, str] | None = None
+        self._retry_at = 0.0
+        self.retries_left = RETRY_LIMIT
         self._web_zones_key: tuple[tuple[Any, ...], ...] = ()
 
     # ------------------------------------------------------------------ 生命周期
 
     def on_enter(self, **kwargs: object) -> None:
         self.time = 0.0
+        self.retries_left = RETRY_LIMIT
+        self._retry_at = 0.0
         self._reset_state()
         for button in self._all_buttons():
             button.hovered = False
@@ -178,6 +185,7 @@ class OnlineLobbyScene(Scene):
             return
         self.connected = False
         self.conn_state = "connecting"
+        self._retry_at = 0.0
         self.role = None
         self.room_code = ""
         self.peer_joined = False
@@ -190,12 +198,13 @@ class OnlineLobbyScene(Scene):
             return
         self.app.audio.play("click")  # type: ignore[attr-defined]
         self._clear_error()
-        if self.connected:
-            self.client.send_raw({"t": "create"})
-        else:
-            self._pending = ("create", "")
-            if self.conn_state != "connecting":
-                self._connect()
+        if self.connected and self.client.send_raw({"t": "create"}):
+            return
+        # 连接标志与实际连接不一致（公共中继偶发）时不要静默失败：
+        # 登记待办并真正发起/重建连接，连上后由 connected 事件补发。
+        self._pending = ("create", "")
+        if self.conn_state != "connecting":
+            self._connect()
 
     def _join(self) -> None:
         if self.role is not None or self.starting:
@@ -207,13 +216,12 @@ class OnlineLobbyScene(Scene):
             self._set_focus("code")
             return
         self._clear_error()
-        if self.connected:
+        if self.connected and self.client.send_raw({"t": "join", "room": code}):
             self._joining = True
-            self.client.send_raw({"t": "join", "room": code})
-        else:
-            self._pending = ("join", code)
-            if self.conn_state != "connecting":
-                self._connect()
+            return
+        self._pending = ("join", code)
+        if self.conn_state != "connecting":
+            self._connect()
 
     def _start_match(self) -> None:
         if self.role != "host" or not self.peer_joined or self.starting:
@@ -274,6 +282,9 @@ class OnlineLobbyScene(Scene):
         self.time += dt
         if self.copied_timer > 0.0:
             self.copied_timer = max(0.0, self.copied_timer - dt)
+        if self._retry_at and self.time >= self._retry_at:
+            self._retry_at = 0.0
+            self._connect()
         self._sync_web_hotzones()
         if self._is_web() and web_bridge.input_available():
             self._poll_web_input()
@@ -306,9 +317,15 @@ class OnlineLobbyScene(Scene):
         elif kind == "connect_failed":
             self.connected = False
             self.conn_state = "failed"
+            was_pending = self._pending is not None
             self._pending = None
             self._joining = False
             self._set_error("online.err_connect_failed")
+            # 公共中继偶发抖动（同一出口短时间反复建连会被限流）：
+            # 进大厅或点按钮发起的这次连接失败后自动补两次，避免"点了没反应"。
+            if (was_pending or self.role is None) and self.retries_left > 0:
+                self.retries_left -= 1
+                self._retry_at = self.time + RETRY_DELAY
         elif kind == "disconnected":
             was_started = self.starting
             self.connected = False
