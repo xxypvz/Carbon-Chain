@@ -82,7 +82,16 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
   -webkit-user-select: none; user-select: none;
   -webkit-tap-highlight-color: transparent; }
 body { position: fixed; inset: 0; }
-canvas.emscripten { touch-action: none; }
+canvas.emscripten { touch-action: none; display: block !important;
+  margin: 0 !important; }
+/* 画布铺满视口：pygbag 只给固定尺寸，窗口一大就留黑边。
+   铺满后点击坐标与画面 1:1 对应，不会点偏。 */
+#canvas, #canvas3d, canvas.emscripten {
+  position: static !important; transform: none !important; margin: 0 !important;
+  width: 100vw !important; height: 100vh !important;
+  max-width: none !important; max-height: none !important;
+  left: auto !important; top: auto !important; }
+body.cc-running { display: flex; align-items: center; justify-content: center; }
 #infobox { background: rgba(10, 18, 32, 0.94) !important; color: #e8f2ff !important;
   border: 1px solid #3d7ab8; border-radius: 14px; max-width: 86vw; text-align: center;
   font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif; }
@@ -182,8 +191,6 @@ BODY_SCRIPT = """<script id="cc-web-boot">
     var tap = document.getElementById("cc-tap");
     if (tap) { tap.style.display = "block"; }
   }
-  // 把一次点击真正送到游戏画布上：启动页让开、画布拿到焦点并收到 pointer/mouse 事件，
-  // 这样"点击屏幕开始游戏"之后不会再出现点了没反应、必须手动刷新的情况。
   function gameCanvas() {
     var c = document.getElementById("canvas3d");
     if (c && c.getBoundingClientRect().width > 0) { return c; }
@@ -191,46 +198,99 @@ BODY_SCRIPT = """<script id="cc-web-boot">
     if (c) { return c; }
     return document.querySelector("canvas");
   }
-  function pokeCanvas() {
-    var canvas = gameCanvas();
-    if (!canvas) { return false; }
-    try { if (canvas.focus) { canvas.focus(); } } catch (e) {}
-    var r = canvas.getBoundingClientRect();
-    var x = r.left + Math.max(1, r.width / 2);
-    var y = r.top + Math.max(1, r.height / 2);
-    var base = { bubbles: true, cancelable: true, view: window };
-    base.clientX = x;
-    base.clientY = y;
-    try {
-      canvas.dispatchEvent(new PointerEvent("pointerdown", {
-        bubbles: true, cancelable: true, clientX: x, clientY: y,
-        pointerId: 1, pointerType: "touch", isPrimary: true
-      }));
-    } catch (e) {}
-    try { canvas.dispatchEvent(new MouseEvent("mousedown", base)); } catch (e) {}
-    try { canvas.dispatchEvent(new MouseEvent("mouseup", base)); } catch (e) {}
-    try { canvas.dispatchEvent(new MouseEvent("click", base)); } catch (e) {}
-    return true;
+  // 画布尺寸适配：pygbag 只给一个固定 CSS 尺寸，窗口大时四周留黑边。
+  // 这里按"等比铺满、居中"重新算，保证点击坐标和画面一一对应。
+  function fitCanvas() {
+    var c = gameCanvas();
+    if (!c) { return; }
+    var iw = c.width || 1280;
+    var ih = c.height || 720;
+    if (!iw || !ih) { return; }
+    var scale = Math.min(window.innerWidth / iw, window.innerHeight / ih);
+    var w = Math.max(1, Math.round(iw * scale));
+    var h = Math.max(1, Math.round(ih * scale));
+    // 不提前 return：pygbag 每帧都会改写画布内联样式，这里持续覆盖才不会被抢回去
+    c.style.setProperty("width", w + "px", "important");
+    c.style.setProperty("height", h + "px", "important");
+    c.style.setProperty("max-width", "none", "important");
+    c.style.setProperty("max-height", "none", "important");
+    // 居中：pygbag 把画布直接挂在 body 下，用绝对定位最稳，避免贴左上角
+    c.style.setProperty("position", "absolute", "important");
+    c.style.setProperty("left", "50%", "important");
+    c.style.setProperty("top", "50%", "important");
+    c.style.setProperty("transform", "translate(-50%, -50%)", "important");
+    c.style.setProperty("margin", "0", "important");
   }
+  window.addEventListener("resize", fitCanvas);
+  window.addEventListener("orientationchange", function () {
+    setTimeout(fitCanvas, 260);
+  });
+  setInterval(fitCanvas, 800);
+
+  // pygbag 的"Ready to start"是挂在 #infobox 这个提示框上的：
+  // 点别处不会启动，必须让这个框收到一次 click。我们代劳这一次点击。
+  var poking = false;
+  function startBox() {
+    var box = document.getElementById("infobox");
+    if (!box) { return null; }
+    if (box.style.display === "none") { return null; }
+    var r = box.getBoundingClientRect();
+    if (r.width <= 0 && r.height <= 0) { return null; }
+    return box;
+  }
+  function pokeCanvas() {
+    if (poking) { return false; }
+    poking = true;
+    try {
+      var box = startBox();
+      if (box) {
+        try { box.click(); } catch (e) {}
+        return true;
+      }
+      var canvas = gameCanvas();
+      if (!canvas) { return false; }
+      try { if (canvas.focus) { canvas.focus(); } } catch (e) {}
+      // bubbles:false —— 不能冒泡回本文件的 pointerdown 监听，否则会无限递归
+      var r = canvas.getBoundingClientRect();
+      canvas.dispatchEvent(new MouseEvent("click", {
+        bubbles: false, cancelable: true, view: window,
+        clientX: r.left + Math.max(1, r.width / 2),
+        clientY: r.top + Math.max(1, r.height / 2)
+      }));
+      return true;
+    } catch (e) {
+      return false;
+    } finally {
+      poking = false;
+    }
+  }
+  var pokeTimer = null;
   function startGame() {
     var tap = document.getElementById("cc-tap");
     if (tap) { tap.style.display = "none"; }
-    // 画布可能还在等一次点击：连着补发几次，直到 pygbag 真的开始跑
-    var tries = 0;
-    var timer = setInterval(function () {
-      tries += 1;
-      if (started || tries > 12) { clearInterval(timer); return; }
-      pokeCanvas();
-    }, 250);
     pokeCanvas();
+    if (pokeTimer) { return; }
+    // 连点几次兜底：启动框偶尔在首帧前一闪而过
+    var tries = 0;
+    pokeTimer = setInterval(function () {
+      tries += 1;
+      if (started || tries > 10) {
+        clearInterval(pokeTimer);
+        pokeTimer = null;
+        return;
+      }
+      pokeCanvas();
+    }, 400);
   }
   window.addEventListener("pointerdown", function () {
+    if (poking) { return; }
     var tap = document.getElementById("cc-tap");
     if (tap) { tap.style.display = "none"; }
     if (!started) { startGame(); }
   }, true);
   document.addEventListener("keydown", function () {
-    if (!started) { startGame(); }
+    if (poking || started) { return; }
+    startGame();
   }, true);
   function mapText(raw) {
     var t = (raw || "").trim();
