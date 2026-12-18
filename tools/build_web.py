@@ -343,6 +343,10 @@ BODY_SCRIPT = """<script id="cc-web-boot">
   var ccT0 = 0;
   var ccHits = 0;
   function ccMb(n) { return (n / 1048576).toFixed(1) + " MB"; }
+  function ccEta(secs) {
+    if (secs >= 90) { return "约需 " + Math.round(secs / 60) + " 分钟"; }
+    return "约需 " + Math.ceil(secs) + " 秒";
+  }
   function ccProgress() {
     if (!ccTotal) { return; }
     var ratio = Math.min(1, ccLoaded / ccTotal);
@@ -352,9 +356,21 @@ BODY_SCRIPT = """<script id="cc-web-boot">
     if (speed > 0) {
       txt += " · " + Math.round(speed / 1024) + " KB/s";
       var left = (ccTotal - ccLoaded) / speed;
-      if (left > 3) { txt += " · 约需 " + Math.ceil(left) + " 秒"; }
+      if (left > 3) { txt += " · " + ccEta(left); }
     }
     setStatus(txt, ratio);
+  }
+  // 只问体积不下载：总大小必须一开始就准，否则进度会先到 100% 再退回 50%
+  function ccHeadSize(url) {
+    try {
+      return fetch(url, { method: "HEAD", cache: "no-store" })
+        .then(function (r) {
+          return r.ok ? Number(r.headers.get("content-length") || 0) : 0;
+        })
+        .catch(function () { return 0; });
+    } catch (e) {
+      return Promise.resolve(0);
+    }
   }
   function ccPrimeOne(cache, absPath, mime) {
     try {
@@ -367,7 +383,9 @@ BODY_SCRIPT = """<script id="cc-web-boot">
         var gz = absPath + ".gz";
         return fetch(gz, { cache: "reload" }).then(function (res) {
         if (!res.ok || !res.body) { throw new Error("gz " + res.status); }
-        ccTotal += Number(res.headers.get("content-length") || 0);
+        if (!window.__ccTotalFixed) {
+          ccTotal += Number(res.headers.get("content-length") || 0);
+        }
         var reader = res.body.getReader();
         var parts = [];
         function pump() {
@@ -417,12 +435,24 @@ BODY_SCRIPT = """<script id="cc-web-boot">
       Promise.race([ready, guard])
         .then(function () { return caches.open("carbon-chain-runtime-v3"); })
         .then(function (cache) {
-          return ccPrimeOne(cache, base + "cpython312/main.wasm", "application/wasm")
-            .catch(function () {})
+          var wasm = base + "cpython312/main.wasm";
+          var data = base + "cpython312/main.data";
+          // 先把两个文件的实际体积问清楚：否则总大小只算到第一个文件，
+          // 进度冲到 100% 再掉回 50%，还冒出"约需 192 秒"这种吓人的数字。
+          return Promise.all([ccHeadSize(wasm + ".gz"), ccHeadSize(data + ".gz")])
+            .then(function (sizes) {
+              var sum = (sizes[0] || 0) + (sizes[1] || 0);
+              if (sum > 0) {
+                ccTotal = sum;
+                window.__ccTotalFixed = true;
+                ccProgress();
+              }
+              return ccPrimeOne(cache, wasm, "application/wasm").catch(function () {});
+            })
             .then(function () {
               return ccPrimeOne(
                 cache,
-                base + "cpython312/main.data",
+                data,
                 "application/octet-stream"
               ).catch(function () {});
             });
