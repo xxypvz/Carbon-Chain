@@ -6,7 +6,7 @@
    其余请求（页面本身、http 接口）原样走网络，避免把旧页面钉死。 */
 (function () {
   "use strict";
-  var CACHE = "carbon-chain-runtime-v1";
+  var CACHE = "carbon-chain-runtime-v2";
   var PREFIX = "cdn/";
 
   self.addEventListener("install", function (event) {
@@ -87,6 +87,35 @@
       });
   }
 
+  // 同一个运行时文件常被两边同时要（页面预热 + pygbag 启动），合并成一次下载，
+  // 否则首访会白下一份 4 MB 级的 .gz。
+  var inflight = Object.create(null);
+
+  function shareRuntime(request, url) {
+    var key = url.pathname;
+    if (inflight[key]) {
+      return inflight[key];
+    }
+    var task = fetchRuntime(request, url)
+      .then(function (response) {
+        if (!response || response.status !== 200) {
+          delete inflight[key];
+          return null;
+        }
+        return response.arrayBuffer();
+      })
+      .then(function (buffer) {
+        delete inflight[key];
+        return buffer;
+      })
+      .catch(function () {
+        delete inflight[key];
+        return null;
+      });
+    inflight[key] = task;
+    return task;
+  }
+
   self.addEventListener("fetch", function (event) {
     var request = event.request;
     if (request.method !== "GET") {
@@ -101,15 +130,27 @@
     if (!isRuntime(url)) {
       return;
     }
+    // 用「同源 + 路径」当缓存键：预热与 pygbag 的真实请求 header 未必一致，
+    // 直接拿 request 当 key 会命中不了，导致同一份又下一次。
+    var key = url.origin + url.pathname;
     event.respondWith(
       caches.open(CACHE).then(function (cache) {
-        return cache.match(request).then(function (hit) {
+        return cache.match(key).then(function (hit) {
           if (hit) {
             return hit;
           }
-          return fetchRuntime(request, url).then(function (response) {
-            if (response && response.status === 200) {
-              cache.put(request, response.clone()).catch(function () {});
+          return shareRuntime(request, url).then(function (buffer) {
+            var headers = {
+              "Content-Type": contentFor(url)
+            };
+            if (buffer) {
+              headers["Content-Length"] = String(buffer.byteLength);
+            }
+            var response = buffer
+              ? new Response(buffer, { status: 200, headers: headers })
+              : new Response("", { status: 404 });
+            if (response.status === 200) {
+              cache.put(key, response.clone()).catch(function () {});
             }
             return response;
           });

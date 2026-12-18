@@ -1397,7 +1397,7 @@ def test_build_web_postprocess_self_host_cdn_rewrites_runtime() -> None:
     assert 'data-os="snd,gui"' in out and "vtx" not in out
     assert "browserfs.min.js" not in out
     assert 'src="cdn/0.9.3/empty.html"' in out
-    assert "CC_CDN_BASE" in out and 'new URL("cdn/", ' in out
+    assert "CC_CDN_BASE" in out and 'new URL("cdn/0.9.3/", ' in out
     assert "cc_self_host_cdn" in out
     # PYGPI 注入在 pygbag 内嵌 Python 的 shell.source 之前（仍在 Python 注释块内）
     assert (

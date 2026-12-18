@@ -259,23 +259,40 @@ BODY_SCRIPT = """<script id="cc-web-boot">
 
   // 提前把运行时（cpython wasm / 数据包 / pygame 轮子）拉进缓存：
   // pygbag 要等用户点"开始"之后才去下载，先预热就不会点完再等一大截。
-  // 已被 Service Worker 接管（二次访问起）时改预热 .gz，避免白拉 12.8 MB 原文件。
+  // 关键：Service Worker 还没接管时不能预热原文件——那会白下 19 MB，等接管后
+  // pygbag 又走 .gz（SW 拦截）再下一次。所以先等接管，接管后按 .gz 预热；
+  // 迟迟接管不了（非 HTTPS 等）才退回预热原文件。
   function prefetchRuntime() {
     var base = window.CC_CDN_BASE || "cdn/0.9.3/";
     if (base.charAt(base.length - 1) !== "/") { base += "/"; }
-    var covered = !!(navigator.serviceWorker && navigator.serviceWorker.controller);
-    var files = covered
-      ? ["cpython312/main.wasm.gz", "cpython312/main.data.gz"]
-      : [
-          "cpython312/main.wasm",
-          "cpython312/main.data",
-          "cp312/pygame_ce-2.5.7-cp312-cp312-wasm32_bi_emscripten.whl"
-        ];
-    for (var i = 0; i < files.length; i += 1) {
+    var gzFiles = ["cpython312/main.wasm", "cpython312/main.data"];
+    var rawFiles = ["cpython312/main.wasm", "cpython312/main.data"];
+    function pull(list) {
+      for (var i = 0; i < list.length; i += 1) {
+        try {
+          fetch(base + list[i]).catch(function () {});
+        } catch (e) {}
+      }
+      // 游戏本体（pygbag 的 apk 包）在站点根目录，也先拉一遍
       try {
-        fetch(base + files[i], { cache: "force-cache" }).catch(function () {});
+        var apk = new URL("carbon_chain.tar.gz", document.baseURI).href;
+        fetch(apk).catch(function () {});
       } catch (e) {}
     }
+    if (!("serviceWorker" in navigator)) { pull(rawFiles); return; }
+    if (navigator.serviceWorker.controller) { pull(gzFiles); return; }
+    var settled = false;
+    var timer = setTimeout(function () {
+      if (settled) { return; }
+      settled = true;
+      pull(rawFiles);
+    }, 6000);
+    navigator.serviceWorker.addEventListener("controllerchange", function () {
+      if (settled) { return; }
+      settled = true;
+      clearTimeout(timer);
+      pull(gzFiles);
+    });
   }
   prefetchRuntime();
 
@@ -752,17 +769,15 @@ def postprocess_index(html: str, relay_url: str = "", self_host: bool = False) -
     ]
     if self_host:
         head_parts.append(
-            '<script>window.CC_CDN_BASE = new URL("cdn/", '
+            f'<script>window.CC_CDN_BASE = new URL("cdn/{PYGBAG_VERSION}/", '
             "document.baseURI).href;</script>"
         )
     head_parts += [
         f'<script src="cc_net.js?v={web_version()}"></script>',
         f'<script src="cc_input.js?v={web_version()}"></script>',
-        "<script>"
-        'if ("serviceWorker" in navigator) {'
-        'window.addEventListener("load", function () {'
+        "<script>" 'if ("serviceWorker" in navigator) {'
+        # 立刻注册：越早接管，后续运行时请求才走 .gz，首访不会白下原文件
         'navigator.serviceWorker.register("sw.js").catch(function () {});'
-        "});"
         "}"
         "</script>",
     ]
