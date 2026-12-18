@@ -188,6 +188,34 @@ def viewport_size() -> tuple[int, int] | None:
     return None
 
 
+def set_logical_size(width: int, height: int) -> bool:
+    """把逻辑画布尺寸告诉页面，页面据此给 canvas 做等比缩放铺满屏幕。"""
+    for scope in _js_scopes():
+        hook = _attr(scope, "ccSetLogical")
+        if hook is None:
+            continue
+        try:
+            hook(int(width), int(height))
+            return True
+        except Exception:
+            return False
+    return False
+
+
+def canvas_size() -> tuple[int, int] | None:
+    """画布实际像素尺寸（canvas.width/height）；未就绪或非网页返回 None。
+
+    SDL 在网页上会把 canvas 设成窗口像素尺寸，它才是鼠标坐标真正对齐的基准；
+    启动早期 canvas 还是 1×1 占位，此时返回 None 让调用方继续等。
+    """
+    for scope in _js_scopes():
+        width = _js_int(scope, "ccCanvasWidth")
+        height = _js_int(scope, "ccCanvasHeight")
+        if width and height and width >= 64 and height >= 64:
+            return width, height
+    return None
+
+
 def storage_get(name: str) -> str:
     """从浏览器 localStorage 取回存档文本；非网页/无桥接返回空串。"""
     hook = _storage_shim()

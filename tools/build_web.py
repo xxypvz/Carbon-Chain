@@ -187,6 +187,15 @@ BODY_SCRIPT = """<script id="cc-web-boot">
   // 给 Python 读窗口尺寸用（pygbag 的 platform.window 只暴露 DOM 白名单）
   window.ccViewportWidth = function () { return window.innerWidth || 0; };
   window.ccViewportHeight = function () { return window.innerHeight || 0; };
+  // 画布真实像素：SDL 建好画布后才是鼠标坐标的对齐基准（未就绪返回 0）
+  window.ccCanvasWidth = function () {
+    var c = document.getElementById("canvas") || document.querySelector("canvas");
+    return (c && c.width) || 0;
+  };
+  window.ccCanvasHeight = function () {
+    var c = document.getElementById("canvas") || document.querySelector("canvas");
+    return (c && c.height) || 0;
+  };
 
   document.addEventListener("contextmenu", function (e) { e.preventDefault(); });
   document.addEventListener("gesturestart", function (e) { e.preventDefault(); });
@@ -225,10 +234,25 @@ BODY_SCRIPT = """<script id="cc-web-boot">
     var tap = document.getElementById("cc-tap");
     if (tap) { tap.style.display = "block"; }
   }
+  // 逻辑画布尺寸由 Python 决定（固定 1280 宽 + 屏幕比例的高度），页面只负责
+  // 把 canvas 等比缩放到窗口里。缩放不改布局盒尺寸，所以浏览器算出的鼠标坐标
+  // 天然就是逻辑坐标——这正是"点了不准"的根治办法。
+  var ccLogical = { w: 1280, h: 800 };
   function gameCanvas() {
-    var c = document.getElementById("canvas");
-    if (c) { return c; }
-    return document.querySelector("canvas");
+    // 找"真正在出画"的那块：面积最大、可见的 canvas（#canvas3d 是 pygbag 的
+    // 备用缓冲，我们不碰）。早期还是 1×1 占位时也返回它，先把容器铺好。
+    var list = document.querySelectorAll("canvas");
+    var best = null;
+    var bestArea = -1;
+    for (var i = 0; i < list.length; i++) {
+      var c = list[i];
+      if (c.id === "canvas3d") { continue; }
+      var cs = window.getComputedStyle(c);
+      if (cs.display === "none") { continue; }
+      var area = (c.width || 0) * (c.height || 0);
+      if (area > bestArea) { bestArea = area; best = c; }
+    }
+    return best || document.getElementById("canvas");
   }
   // 把画布搬进 #cc-stage 这层容器：pygbag 会不停重写画布自身的内联样式，
   // 缩放容器就不会被它抢回去。
@@ -239,20 +263,15 @@ BODY_SCRIPT = """<script id="cc-web-boot">
       stage.id = "cc-stage";
       document.body.appendChild(stage);
     }
-    if (c.parentNode !== stage) { stage.appendChild(c); }
-    var alt = document.getElementById("canvas3d");
-    if (alt && alt.parentNode !== stage) { stage.appendChild(alt); }
+    if (c && c.parentNode !== stage) { stage.appendChild(c); }
     return stage;
   }
-  // 画布尺寸适配：逻辑画布已按窗口比例生成，这里只做等比缩放铺满，
-  // 不再额外放大裁边，HUD 与场地边缘不会被切断。
   function fitCanvas() {
     var c = gameCanvas();
     if (!c) { return; }
-    var bw = c.width || 1280;
-    var bh = c.height || 800;
-    // 启动中的 1×1 占位缓冲不能参与缩放，否则会被放大成几千倍
-    if (!bw || !bh || bw < 256 || bh < 256) { return; }
+    var bw = ccLogical.w;
+    var bh = ccLogical.h;
+    if (!(bw > 0 && bh > 0)) { return; }
     var stage = ensureStage(c);
     var vw = window.innerWidth;
     var vh = window.innerHeight;
@@ -266,7 +285,12 @@ BODY_SCRIPT = """<script id="cc-web-boot">
       "important"
     );
     stage.style.setProperty("visibility", "visible", "important");
+    window.__ccScale = k;
   }
+  window.ccSetLogical = function (w, h) {
+    if (w > 0 && h > 0) { ccLogical = { w: w, h: h }; }
+    fitCanvas();
+  };
   window.addEventListener("resize", fitCanvas);
   window.addEventListener("orientationchange", function () {
     setTimeout(fitCanvas, 260);
@@ -535,8 +559,15 @@ BODY_SCRIPT = """<script id="cc-web-boot">
     if (window.__ccPriming) { return; }
     // 运行时已就位：pygbag 还会在 0% 上停一会儿，别让用户再看见那个 0%
     if (window.__ccCached) {
-      // 缓存命中时没有字节可报，直接给满格，别让"0%"继续挂在屏幕上
-      setStatus(mapText(text) || "正在启动运行环境…", 1);
+      // 缓存命中时没有字节可报，直接给满格，别让"0%"继续挂在屏幕上；
+      // 之后是"解包 + 编译 WASM"的等待期，把已等待秒数写出来，避免像卡死。
+      if (!window.__ccCachedAt) { window.__ccCachedAt = Date.now(); }
+      var waited = Math.round((Date.now() - window.__ccCachedAt) / 1000);
+      var msg = mapText(text) || "正在启动运行环境…";
+      if (waited >= 6) {
+        msg += "（已等 " + waited + " 秒，手机上首次启动较慢）";
+      }
+      setStatus(msg, 1);
       return;
     }
     setStatus(mapText(text) || "正在初始化…", ratio);

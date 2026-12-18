@@ -127,22 +127,17 @@ class App:
         self.width = int(display["width"])
         self.height = int(display["height"])
         if self.is_web:
-            # 网页版逻辑画布直接取浏览器视口像素尺寸，保持同比例。
-            # 关键：pygame 的鼠标/触摸坐标是按逻辑画布给的，若逻辑尺寸与 canvas
-            # 实际像素不一致（例如逻辑 640x400、canvas 1280x800），点击会整体
-            # 偏移一倍——桌面上出现"点左边按钮亮右边"，手机上表现为"点了没反应"。
+            # 网页版逻辑画布固定 1280×800（与桌面一致）：各页面布局都是按这个
+            # 尺寸排的固定坐标，跟着窗口改尺寸会让面板/按钮溢出画面（手机上曾
+            # 出现"主菜单只剩背景、没有按钮"）。铺满屏幕交给 JS 做等比缩放，
+            # 缩放不会改布局盒尺寸，因此点击坐标天然 1:1。
             view = web_bridge.viewport_size()
             if view is not None and int(view[0]) > 0 and int(view[1]) > 0:
-                vw, vh = int(view[0]), int(view[1])
-                width = max(640, min(WEB_CANVAS_MAX_W, vw))
-                width = (width // 8) * 8
-                height = max(360, int(round(width * vh / vw)))
-                height = (height // 8) * 8
-                self.width, self.height = width, height
+                self.width, self.height = 1280, 800
                 display["width"] = self.width
                 display["height"] = self.height
-                # 场地跟着画布横向铺开（而不是居中留白成"方框"）
                 fit_web_view(display, self.width)
+                web_bridge.set_logical_size(self.width, self.height)
             print(f"[cc] viewport={view} canvas={self.width}x{self.height}")
         self.fps = int(display["fps"])
         self.screen = self._open_screen()
