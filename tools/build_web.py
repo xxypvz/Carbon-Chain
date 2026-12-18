@@ -35,6 +35,8 @@ OUT_DIR = BUILD_ROOT / "web"
 ICON_PATH = BUILD_ROOT / "favicon.png"
 APP_NAME = "carbon_chain"
 APP_TITLE = "《碳链》Carbon Chain"
+# 免服务器的公共 MQTT 中继（cc_net.js 见到 /mqtt 路径即切 MQTT 传输）
+DEFAULT_MQTT_RELAY = "wss://broker.emqx.io:8084/mqtt"
 FONT_NAMES = ("NotoSansSC-Regular.otf", "NotoSansSC-Bold.otf")
 
 EXTRA_CHARS = (
@@ -84,13 +86,20 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
 body { position: fixed; inset: 0; }
 canvas.emscripten { touch-action: none; display: block !important;
   margin: 0 !important; }
-/* 画布铺满视口：pygbag 只给固定尺寸，窗口一大就留黑边。
-   铺满后点击坐标与画面 1:1 对应，不会点偏。 */
-#canvas, #canvas3d, canvas.emscripten {
-  position: static !important; transform: none !important; margin: 0 !important;
-  width: 100vw !important; height: 100vh !important;
+/* 真正出画的是 #canvas（SDL 的 2D 渲染画布），让它铺满视口：
+   画面不再是窗口里的小方块，点击坐标与画面 1:1 对应。
+   #canvas3d 是 pygbag 多建的一层 WebGL 空画布，盖在上面会吃掉点击，压到下一层。 */
+#canvas {
+  position: absolute !important; left: 0 !important; top: 0 !important;
+  margin: 0 !important; width: 100vw !important; height: 100vh !important;
   max-width: none !important; max-height: none !important;
-  left: auto !important; top: auto !important; }
+  transform: none !important; z-index: 2 !important;
+  opacity: 1 !important; pointer-events: auto !important; }
+#canvas3d { position: absolute !important; left: 0 !important; top: 0 !important;
+  margin: 0 !important; width: 100vw !important; height: 100vh !important;
+  max-width: none !important; max-height: none !important;
+  transform: none !important; z-index: 1 !important;
+  opacity: 0 !important; pointer-events: none !important; }
 body.cc-running { display: flex; align-items: center; justify-content: center; }
 #infobox { background: rgba(10, 18, 32, 0.94) !important; color: #e8f2ff !important;
   border: 1px solid #3d7ab8; border-radius: 14px; max-width: 86vw; text-align: center;
@@ -734,7 +743,7 @@ def build_web(
     cdn_cache: Path | None = None,
 ) -> Path:
     """完整构建流程；返回产物目录 build/web。"""
-    relay = normalize_relay_url(relay_url)
+    relay = normalize_relay_url(relay_url or DEFAULT_MQTT_RELAY)
     if not (ROOT / "main.py").is_file():
         raise FileNotFoundError("缺少根目录 main.py（pygbag 入口）")
     for js_name in ("cc_net.js", "cc_input.js", "sw.js"):
@@ -780,7 +789,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--relay-url",
         default=os.environ.get("CC_RELAY_URL", ""),
-        help="注入 index.html 的默认 wss:// 中继地址（默认读环境变量 CC_RELAY_URL）",
+        help="注入 index.html 的默认 wss:// 中继地址（默认读环境变量 CC_RELAY_URL，"
+        "留空则用免服务器的公共 MQTT 中继）",
     )
     parser.add_argument(
         "--no-self-host-cdn",
@@ -794,7 +804,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[build_web] 构建失败：{exc}", file=sys.stderr)
         return 1
     print(f"[build_web] 构建完成：{out_dir}")
-    relay = normalize_relay_url(args.relay_url)
+    relay = normalize_relay_url(args.relay_url or DEFAULT_MQTT_RELAY)
     print(f"[build_web] 默认中继地址：{relay or '（未注入，使用大厅默认地址）'}")
     index_text = (out_dir / "index.html").read_text(encoding="utf-8")
     if "cc_self_host_cdn" in index_text:

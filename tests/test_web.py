@@ -875,9 +875,14 @@ def test_build_web_repo_metadata_files() -> None:
     cc_net = (ROOT / "web" / "cc_net.js").read_text(encoding="utf-8")
     assert "CC_DEFAULT_RELAY" in cc_net and "defaultRelay" in cc_net
     assert "lastError" in cc_net and "ccNet" in cc_net
+    # 免服务器联机：见到 /mqtt 地址就切内置 MQTT 客户端，主题按房间码隔离
+    assert "carbonchain/v1/r/" in cc_net
+    assert '"MQTT"' in cc_net and "peer_joined" in cc_net
 
     build_script = (ROOT / "tools" / "build_web.py").read_text(encoding="utf-8")
     assert "--no_opt" in build_script and "--disable-sound-format-error" in build_script
+    # 没配 CC_RELAY_URL 时默认用公共 MQTT 中继，网页版开箱即可联机
+    assert "DEFAULT_MQTT_RELAY" in build_script and "/mqtt" in build_script
     assert (ROOT / "main.py").is_file()
 
 
