@@ -91,8 +91,8 @@ TOUCH_BUTTON_SIZE = 58
 TOUCH_BUTTON_GAP = 6
 TOUCH_HIT_INFLATE = 16
 # 手机摇杆：底座半径、摇柄半径、死区比例（相对底座半径）
-TOUCH_JOY_RADIUS = 74
-TOUCH_JOY_KNOB = 30
+TOUCH_JOY_RADIUS = 112
+TOUCH_JOY_KNOB = 46
 TOUCH_JOY_DEADZONE = 0.30
 TOUCH_DIRECTIONS: dict[str, tuple[int, int]] = {
     "up": (0, -1),

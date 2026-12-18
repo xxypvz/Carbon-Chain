@@ -512,6 +512,11 @@ def stage_project(stage: Path, chars: str | None = None) -> str:
             shutil.rmtree(target)
         elif target.exists():
             target.unlink()
+    # pygbag 会把整个 stage 目录打进 apk/main.data：上轮产物必须先清掉，
+    # 否则 apk 里包着上一版 apk，首屏数据每构建一次就膨胀一截。
+    stale_out = stage / "build" / "web"
+    if stale_out.is_dir():
+        shutil.rmtree(stale_out)
     shutil.copy2(ROOT / "main.py", stage / "main.py")
     ignore = shutil.ignore_patterns("__pycache__", "*.pyc", *FONT_NAMES)
     shutil.copytree(ROOT / "src", stage / "src", ignore=ignore)
