@@ -29,6 +29,27 @@ MUSIC_VOLUME_STEP = 0.1
 WEB_FPS_CAP = 30
 WEB_PARTICLES = 18
 WEB_STARS = 20
+# 网页版逻辑画布宽度范围：太窄会挤压场地，太宽会浪费渲染
+WEB_CANVAS_MIN_W = 1024
+WEB_CANVAS_MAX_W = 1680
+
+
+def fit_web_canvas(base_w: int, base_h: int, view: tuple[int, int]) -> tuple[int, int]:
+    """按浏览器可视区比例算出网页版逻辑画布尺寸。
+
+    只在窗口比游戏更宽（横屏）时加宽画布，宽度取 8 的倍数；窗口更窄/竖屏时
+    保持原尺寸，由页面等比缩放并显示横屏提示。
+    """
+    vw, vh = int(view[0]), int(view[1])
+    if vw <= 0 or vh <= 0 or base_w <= 0 or base_h <= 0:
+        return base_w, base_h
+    aspect = vw / vh
+    if aspect <= base_w / base_h:
+        return base_w, base_h
+    width = int(round(base_h * aspect))
+    width = max(WEB_CANVAS_MIN_W, min(WEB_CANVAS_MAX_W, width))
+    width = (width // 8) * 8
+    return width, base_h
 
 
 class App:
@@ -84,6 +105,20 @@ class App:
         display = self.settings["display"]
         self.width = int(display["width"])
         self.height = int(display["height"])
+        if self.is_web:
+            # 浏览器横屏：把逻辑画布加宽到接近窗口比例，配合等比缩放铺满屏幕，
+            # 避免"四周一圈黑边/中间一个方框"；竖屏保持原尺寸（有横屏提示）。
+            view = web_bridge.viewport_size()
+            if view is not None:
+                self.width, self.height = fit_web_canvas(self.width, self.height, view)
+                display["width"] = self.width
+                display["height"] = self.height
+                # 场地在加宽后的画布里居中，两侧留出游戏自己的背景
+                view_w = int(display["view_cols"]) * int(display["cell"])
+                display["field_x"] = max(
+                    int(display["field_x"]), (self.width - view_w) // 2
+                )
+            print(f"[cc] viewport={view} canvas={self.width}x{self.height}")
         self.fps = int(display["fps"])
         self.screen = self._open_screen()
         # pygame 2 默认开启文本输入，系统输入法会把字母/数字键转成 TextEditing 组合，

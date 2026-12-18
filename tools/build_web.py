@@ -14,6 +14,7 @@ cc_net.js、cc_input.js、cdn/、.nojekyll），可直接交给 GitHub Pages 或
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 import math
@@ -86,20 +87,18 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
 body { position: fixed; inset: 0; }
 canvas.emscripten { touch-action: none; display: block !important;
   margin: 0 !important; }
-/* 真正出画的是 #canvas（SDL 的 2D 渲染画布），让它铺满视口：
-   画面不再是窗口里的小方块，点击坐标与画面 1:1 对应。
-   #canvas3d 是 pygbag 多建的一层 WebGL 空画布，盖在上面会吃掉点击，压到下一层。 */
-#canvas {
-  position: absolute !important; left: 0 !important; top: 0 !important;
-  margin: 0 !important; width: 100vw !important; height: 100vh !important;
-  max-width: none !important; max-height: none !important;
-  transform: none !important; z-index: 2 !important;
-  opacity: 1 !important; pointer-events: auto !important; }
-#canvas3d { position: absolute !important; left: 0 !important; top: 0 !important;
-  margin: 0 !important; width: 100vw !important; height: 100vh !important;
-  max-width: none !important; max-height: none !important;
-  transform: none !important; z-index: 1 !important;
-  opacity: 0 !important; pointer-events: none !important; }
+/* 真正出画的是 #canvas（SDL 的 2D 渲染画布）。pygbag 每帧会重写它的内联样式，
+   所以不跟它抢：把画布塞进 #cc-stage 这个我们自己的容器里，缩放容器而不是画布。 */
+#cc-stage { position: fixed !important; left: 50% !important; top: 50% !important;
+  transform-origin: center center !important; overflow: hidden !important;
+  z-index: 3 !important; background: transparent !important;
+  visibility: hidden !important; }
+#cc-stage canvas { position: static !important; inset: auto !important;
+  left: auto !important; top: auto !important; margin: 0 !important;
+  width: 100% !important; height: 100% !important; max-width: none !important;
+  max-height: none !important; transform: none !important;
+  visibility: visible !important; }
+#canvas3d { display: none !important; }
 body.cc-running { display: flex; align-items: center; justify-content: center; }
 #infobox { background: rgba(10, 18, 32, 0.94) !important; color: #e8f2ff !important;
   border: 1px solid #3d7ab8; border-radius: 14px; max-width: 86vw; text-align: center;
@@ -168,6 +167,9 @@ BODY_SCRIPT = """<script id="cc-web-boot">
   window.ccMarkReady = function () {
     window.__ccReady = true;
   };
+  // 给 Python 读窗口尺寸用（pygbag 的 platform.window 只暴露 DOM 白名单）
+  window.ccViewportWidth = function () { return window.innerWidth || 0; };
+  window.ccViewportHeight = function () { return window.innerHeight || 0; };
 
   document.addEventListener("contextmenu", function (e) { e.preventDefault(); });
   document.addEventListener("gesturestart", function (e) { e.preventDefault(); });
@@ -183,6 +185,8 @@ BODY_SCRIPT = """<script id="cc-web-boot">
     if (started) { return; }
     started = true;
     document.body.classList.add("cc-running");
+    var tap = document.getElementById("cc-tap");
+    if (tap) { tap.style.display = "none"; }
     if (splash) {
       splash.classList.add("cc-hide");
       setTimeout(function () {
@@ -201,40 +205,70 @@ BODY_SCRIPT = """<script id="cc-web-boot">
     if (tap) { tap.style.display = "block"; }
   }
   function gameCanvas() {
-    var c = document.getElementById("canvas3d");
-    if (c && c.getBoundingClientRect().width > 0) { return c; }
-    c = document.getElementById("canvas");
+    var c = document.getElementById("canvas");
     if (c) { return c; }
     return document.querySelector("canvas");
   }
-  // 画布尺寸适配：pygbag 只给一个固定 CSS 尺寸，窗口大时四周留黑边。
-  // 这里按"等比铺满、居中"重新算，保证点击坐标和画面一一对应。
+  // 把画布搬进 #cc-stage 这层容器：pygbag 会不停重写画布自身的内联样式，
+  // 缩放容器就不会被它抢回去。
+  function ensureStage(c) {
+    var stage = document.getElementById("cc-stage");
+    if (!stage) {
+      stage = document.createElement("div");
+      stage.id = "cc-stage";
+      document.body.appendChild(stage);
+    }
+    if (c.parentNode !== stage) { stage.appendChild(c); }
+    var alt = document.getElementById("canvas3d");
+    if (alt && alt.parentNode !== stage) { stage.appendChild(alt); }
+    return stage;
+  }
+  // 画布尺寸适配：逻辑画布已按窗口比例生成，这里只做等比缩放铺满，
+  // 不再额外放大裁边，HUD 与场地边缘不会被切断。
   function fitCanvas() {
     var c = gameCanvas();
     if (!c) { return; }
-    var iw = c.width || 1280;
-    var ih = c.height || 720;
-    if (!iw || !ih) { return; }
-    var scale = Math.min(window.innerWidth / iw, window.innerHeight / ih);
-    var w = Math.max(1, Math.round(iw * scale));
-    var h = Math.max(1, Math.round(ih * scale));
-    // 不提前 return：pygbag 每帧都会改写画布内联样式，这里持续覆盖才不会被抢回去
-    c.style.setProperty("width", w + "px", "important");
-    c.style.setProperty("height", h + "px", "important");
-    c.style.setProperty("max-width", "none", "important");
-    c.style.setProperty("max-height", "none", "important");
-    // 居中：pygbag 把画布直接挂在 body 下，用绝对定位最稳，避免贴左上角
-    c.style.setProperty("position", "absolute", "important");
-    c.style.setProperty("left", "50%", "important");
-    c.style.setProperty("top", "50%", "important");
-    c.style.setProperty("transform", "translate(-50%, -50%)", "important");
-    c.style.setProperty("margin", "0", "important");
+    var bw = c.width || 1280;
+    var bh = c.height || 800;
+    // 启动中的 1×1 占位缓冲不能参与缩放，否则会被放大成几千倍
+    if (!bw || !bh || bw < 256 || bh < 256) { return; }
+    var stage = ensureStage(c);
+    var vw = window.innerWidth;
+    var vh = window.innerHeight;
+    var k = Math.min(vw / bw, vh / bh);
+    if (!isFinite(k) || k <= 0) { return; }
+    stage.style.setProperty("width", bw + "px", "important");
+    stage.style.setProperty("height", bh + "px", "important");
+    stage.style.setProperty(
+      "transform",
+      "translate(-50%, -50%) scale(" + k.toFixed(4) + ")",
+      "important"
+    );
+    stage.style.setProperty("visibility", "visible", "important");
   }
   window.addEventListener("resize", fitCanvas);
   window.addEventListener("orientationchange", function () {
     setTimeout(fitCanvas, 260);
   });
   setInterval(fitCanvas, 800);
+
+  // 提前把运行时（cpython wasm / 数据包 / pygame 轮子）拉进缓存：
+  // pygbag 要等用户点"开始"之后才去下载，先预热就不会点完再等一大截。
+  function prefetchRuntime() {
+    var base = window.CC_CDN_BASE || "cdn/0.9.3/";
+    if (base.charAt(base.length - 1) !== "/") { base += "/"; }
+    var files = [
+      "cpython312/main.wasm",
+      "cpython312/main.data",
+      "cp312/pygame_ce-2.5.7-cp312-cp312-wasm32_bi_emscripten.whl"
+    ];
+    for (var i = 0; i < files.length; i += 1) {
+      try {
+        fetch(base + files[i], { cache: "force-cache" }).catch(function () {});
+      } catch (e) {}
+    }
+  }
+  setTimeout(prefetchRuntime, 1500);
 
   // pygbag 的"Ready to start"是挂在 #infobox 这个提示框上的：
   // 点别处不会启动，必须让这个框收到一次 click。我们代劳这一次点击。
@@ -253,6 +287,12 @@ BODY_SCRIPT = """<script id="cc-web-boot">
     try {
       var box = startBox();
       if (box) {
+        // pygbag 的启动监听挂在 pointerdown 上，只 click 不生效
+        try {
+          box.dispatchEvent(new PointerEvent("pointerdown", {
+            bubbles: true, cancelable: true, view: window
+          }));
+        } catch (e) {}
         try { box.click(); } catch (e) {}
         return true;
       }
@@ -274,9 +314,17 @@ BODY_SCRIPT = """<script id="cc-web-boot">
     }
   }
   var pokeTimer = null;
-  function startGame() {
+  // 点过之后不要让提示消失：改成"正在进入"，等真正进游戏（finish）再收起，
+  // 避免"点了没反应/怎么又重新加载"的错觉。
+  function markStarting() {
     var tap = document.getElementById("cc-tap");
-    if (tap) { tap.style.display = "none"; }
+    if (tap) {
+      tap.textContent = "正在进入游戏…";
+      tap.classList.add("cc-waiting");
+    }
+  }
+  function startGame() {
+    markStarting();
     pokeCanvas();
     if (pokeTimer) { return; }
     // 连点几次兜底：启动框偶尔在首帧前一闪而过
@@ -293,8 +341,6 @@ BODY_SCRIPT = """<script id="cc-web-boot">
   }
   window.addEventListener("pointerdown", function () {
     if (poking) { return; }
-    var tap = document.getElementById("cc-tap");
-    if (tap) { tap.style.display = "none"; }
     if (!started) { startGame(); }
   }, true);
   document.addEventListener("keydown", function () {
@@ -780,8 +826,41 @@ def build_web(
     shutil.copy2(WEB_DIR / "sw.js", OUT_DIR / "sw.js")
     if mirror_files:
         copy_cdn(cache_dir, OUT_DIR, mirror_files)
+        gz_runtime(OUT_DIR)
     (OUT_DIR / ".nojekyll").write_text("", encoding="utf-8")
     return OUT_DIR
+
+
+def gz_runtime(out_dir: Path, min_bytes: int = 512 * 1024) -> list[str]:
+    """给运行时大文件生成 .gz 副本。
+
+    GitHub Pages 不会压缩 application/wasm 与二进制数据，12.8 MB 的 cpython wasm
+    原样下发；Service Worker 抓到请求后改拉 .gz 并用 DecompressionStream 解开，
+    首屏下载量大约降到三分之一。
+    """
+    made: list[str] = []
+    cdn = out_dir / "cdn"
+    if not cdn.is_dir():
+        return made
+    for path in sorted(cdn.rglob("*")):
+        if not path.is_file() or path.suffix not in (".wasm", ".data"):
+            continue
+        if path.stat().st_size < min_bytes:
+            continue
+        target = path.with_name(path.name + ".gz")
+        with (
+            path.open("rb") as src,
+            gzip.GzipFile(
+                filename="",
+                mode="wb",
+                compresslevel=6,
+                fileobj=target.open("wb"),
+                mtime=0,
+            ) as dst,
+        ):
+            shutil.copyfileobj(src, dst, 1024 * 1024)
+        made.append(target.relative_to(out_dir).as_posix())
+    return made
 
 
 def main(argv: list[str] | None = None) -> int:

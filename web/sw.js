@@ -1,7 +1,8 @@
 /* 《碳链》网页版缓存脚本。
-   目的：第一次访问把运行时（cdn/ 下的 wasm、data、pyodide）落到本地缓存，之后
-   再打开秒进，不必每次都从网络重新拉 12 MB 的 cpython wasm。
-   策略：同源 cdn/ 与大文件走 cache-first（命中直接返回，未命中请求后回填）；
+   目的：① 第一次访问把运行时（cdn/ 下的 wasm、data、pyodide）落到本地缓存，
+   之后再打开秒进；② GitHub Pages 不压缩 wasm/data，这里改拉构建时生成的
+   .gz 副本，用 DecompressionStream 解开，首屏下载量降到约三分之一。
+   策略：同源 cdn/ 走 cache-first（命中直接返回，未命中请求后回填）；
    其余请求（页面本身、http 接口）原样走网络，避免把旧页面钉死。 */
 (function () {
   "use strict";
@@ -33,6 +34,59 @@
     return url.pathname.indexOf(PREFIX) !== -1;
   }
 
+  // 只有这两类大二进制在构建时会额外产出 .gz，其它文件照常直连
+  function wantsGz(url) {
+    return /\.(wasm|data)$/.test(url.pathname);
+  }
+
+  function contentFor(url) {
+    return /\.wasm$/.test(url.pathname) ? "application/wasm" : "application/octet-stream";
+  }
+
+  // 解 gzip：优先 DecompressionStream（Chrome/Edge 80+、Safari 16.4+）
+  function gunzip(buffer) {
+    if (typeof DecompressionStream === "undefined") {
+      return Promise.resolve(null);
+    }
+    try {
+      var stream = new Response(buffer).body.pipeThrough(
+        new DecompressionStream("gzip")
+      );
+      return new Response(stream).arrayBuffer();
+    } catch (e) {
+      return Promise.resolve(null);
+    }
+  }
+
+  // 先试 .gz（省流量），失败再退回原文件，保证功能不因压缩缺失而挂掉
+  function fetchRuntime(request, url) {
+    if (!wantsGz(url)) {
+      return fetch(request);
+    }
+    return fetch(url.pathname + ".gz", { cache: "no-cache" })
+      .then(function (response) {
+        if (!response || !response.ok) {
+          return null;
+        }
+        return response.arrayBuffer().then(gunzip);
+      })
+      .then(function (buffer) {
+        if (!buffer) {
+          return fetch(request);
+        }
+        return new Response(buffer, {
+          status: 200,
+          headers: {
+            "Content-Type": contentFor(url),
+            "Content-Length": String(buffer.byteLength)
+          }
+        });
+      })
+      .catch(function () {
+        return fetch(request);
+      });
+  }
+
   self.addEventListener("fetch", function (event) {
     var request = event.request;
     if (request.method !== "GET") {
@@ -53,8 +107,8 @@
           if (hit) {
             return hit;
           }
-          return fetch(request).then(function (response) {
-            if (response && (response.status === 200 || response.type === "opaque")) {
+          return fetchRuntime(request, url).then(function (response) {
+            if (response && response.status === 200) {
               cache.put(request, response.clone()).catch(function () {});
             }
             return response;

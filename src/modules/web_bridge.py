@@ -158,6 +158,36 @@ def mark_ready() -> bool:
         return False
 
 
+def _js_int(scope: Any, name: str) -> int | None:
+    """读一个 JS 数值（属性或零参函数），读不到返回 None。"""
+    value = _attr(scope, name)
+    if value is None:
+        return None
+    if callable(value):
+        try:
+            value = value()
+        except Exception:
+            return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def viewport_size() -> tuple[int, int] | None:
+    """浏览器可视区尺寸（CSS 像素）；非网页/拿不到时返回 None。"""
+    for scope in _js_scopes():
+        for width_name, height_name in (
+            ("ccViewportWidth", "ccViewportHeight"),
+            ("innerWidth", "innerHeight"),
+        ):
+            width = _js_int(scope, width_name)
+            height = _js_int(scope, height_name)
+            if width and height and width > 0 and height > 0:
+                return width, height
+    return None
+
+
 def storage_get(name: str) -> str:
     """从浏览器 localStorage 取回存档文本；非网页/无桥接返回空串。"""
     hook = _storage_shim()

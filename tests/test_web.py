@@ -482,7 +482,7 @@ def test_touch_swipe_queues_turns_with_threshold_and_dedupe(app: App) -> None:
     assert gs._swipe_origin is None and gs._swipe_finger is None
 
 
-def test_touch_buttons_and_pause_respect_web_flag_and_hit_inflate(app: App) -> None:
+def test_touch_joystick_and_pause_respect_web_flag_and_hit_inflate(app: App) -> None:
     application = app
     application.start_game(
         initial_length=6, injected_group="none", environment="classic"
@@ -491,58 +491,78 @@ def test_touch_buttons_and_pause_respect_web_flag_and_hit_inflate(app: App) -> N
     place_snake(gs, [(24, 15), (23, 15), (22, 15), (21, 15)], (1, 0))
     model = gs.model
 
-    # 桌面端：FINGER 不命中虚拟按键（按键只在网页绘制），而是记为滑动手势起点
-    up_rect = gs.touch_buttons["up"]
-    application.handle_event(finger(gs, pygame.FINGERDOWN, *up_rect.center))
+    joy = gs.touch_joy_rect
+    # 桌面端：FINGER 不命中摇杆（摇杆只在网页绘制），而是记为滑动手势起点
+    application.handle_event(finger(gs, pygame.FINGERDOWN, *joy.center))
     assert list(model.pending_dirs) == []
-    assert gs._swipe_origin == up_rect.center
-    application.handle_event(finger(gs, pygame.FINGERUP, *up_rect.center))
+    assert gs._swipe_origin == joy.center
+    application.handle_event(finger(gs, pygame.FINGERUP, *joy.center))
     assert gs._swipe_origin is None
 
-    # 桌面端：鼠标按下虚拟按键区域也不触发（网页鼠标才启用按键）
-    click(application, up_rect.center)
+    # 桌面端：鼠标按下摇杆区域也不触发（网页鼠标才启用）
+    click(application, joy.center)
     assert list(model.pending_dirs) == []
     assert gs._swipe_origin is None
 
-    # 网页端：鼠标点按屏幕方向键可转向，热区外扩 TOUCH_HIT_INFLATE 仍命中
-    from src.modules.scenes.game_scene import TOUCH_HIT_INFLATE
+    # 网页端：按住摇杆中心是死区，不转向；向上拖出死区立刻上转
+    from src.modules.scenes.game_scene import TOUCH_JOY_RADIUS
 
     gs.is_web = True
-    click(application, up_rect.center)
-    assert list(model.pending_dirs) == [(0, -1)]
-    model.pending_dirs.clear()
-    half = TOUCH_HIT_INFLATE // 2
-    edge = (up_rect.right + half - 2, up_rect.centery)
-    assert not up_rect.collidepoint(edge)
-    click(application, edge)
-    assert list(model.pending_dirs) == [(0, -1)]
-    model.pending_dirs.clear()
-    # 外扩热区之外：不转向，作为滑动起点
-    outside = (up_rect.right + half + 8, up_rect.centery)
-    application.handle_event(
-        pygame.event.Event(pygame.MOUSEBUTTONDOWN, pos=outside, button=1)
-    )
-    assert list(model.pending_dirs) == []
-    assert gs._swipe_origin == outside
-    application.handle_event(
-        pygame.event.Event(pygame.MOUSEBUTTONUP, pos=outside, button=1)
-    )
-    assert gs._swipe_origin is None and gs._swipe_mouse is False
-
-    # 网页端：鼠标拖拽滑动转向（按下 -> 拖动越阈值）
-    cx, cy = field_center(gs)
+    cx, cy = joy.center
     application.handle_event(
         pygame.event.Event(pygame.MOUSEBUTTONDOWN, pos=(cx, cy), button=1)
+    )
+    assert gs._joy_mouse is True
+    assert list(model.pending_dirs) == []
+    application.handle_event(
+        pygame.event.Event(
+            pygame.MOUSEMOTION, pos=(cx, cy - 60), rel=(0, -60), buttons=(1, 0, 0)
+        )
+    )
+    assert list(model.pending_dirs) == [(0, -1)]
+    model.pending_dirs.clear()
+    # 同一方向不重复入队，换方向才入队
+    application.handle_event(
+        pygame.event.Event(
+            pygame.MOUSEMOTION, pos=(cx, cy - 70), rel=(0, -10), buttons=(1, 0, 0)
+        )
+    )
+    assert list(model.pending_dirs) == []
+    application.handle_event(
+        pygame.event.Event(
+            pygame.MOUSEMOTION, pos=(cx, cy + 70), rel=(0, 140), buttons=(1, 0, 0)
+        )
+    )
+    assert list(model.pending_dirs) == [(0, 1)]
+    model.pending_dirs.clear()
+    # 摇柄不会跑出底座
+    application.handle_event(
+        pygame.event.Event(
+            pygame.MOUSEMOTION, pos=(cx, cy + 400), rel=(0, 400), buttons=(1, 0, 0)
+        )
+    )
+    _, knob_y = gs._joy_knob
+    assert knob_y - cy <= TOUCH_JOY_RADIUS
+    application.handle_event(
+        pygame.event.Event(pygame.MOUSEBUTTONUP, pos=(cx, cy), button=1)
+    )
+    assert gs._joy_mouse is False and gs._joy_knob is None
+
+    # 摇杆外仍是滑动转向：按住场地中央往上滑
+    model.pending_dirs.clear()
+    sx, sy = field_center(gs)
+    application.handle_event(
+        pygame.event.Event(pygame.MOUSEBUTTONDOWN, pos=(sx, sy), button=1)
     )
     assert gs._swipe_mouse is True
     application.handle_event(
         pygame.event.Event(
-            pygame.MOUSEMOTION, pos=(cx, cy - 40), rel=(0, -40), buttons=(1, 0, 0)
+            pygame.MOUSEMOTION, pos=(sx, sy - 40), rel=(0, -40), buttons=(1, 0, 0)
         )
     )
     assert list(model.pending_dirs) == [(0, -1)]
     application.handle_event(
-        pygame.event.Event(pygame.MOUSEBUTTONUP, pos=(cx, cy - 40), button=1)
+        pygame.event.Event(pygame.MOUSEBUTTONUP, pos=(sx, sy - 40), button=1)
     )
     assert gs._swipe_mouse is False
     model.pending_dirs.clear()
@@ -557,10 +577,16 @@ def test_touch_buttons_and_pause_respect_web_flag_and_hit_inflate(app: App) -> N
     assert gs._swipe_origin is None
     gs.paused = False
 
-    # 网页端：FINGER 点按方向键也命中（use_buttons=is_web）
-    application.handle_event(finger(gs, pygame.FINGERDOWN, *up_rect.center))
+    # 网页端：FINGER 同样驱动摇杆（按下 -> 拖出死区 -> 抬起归位）
+    model.pending_dirs.clear()
+    jx, jy = gs.touch_joy_rect.center
+    application.handle_event(finger(gs, pygame.FINGERDOWN, jx, jy))
+    assert gs._joy_finger == 1
+    application.handle_event(finger(gs, pygame.FINGERMOTION, jx, jy - 60))
     assert list(model.pending_dirs) == [(0, -1)]
-    application.handle_event(finger(gs, pygame.FINGERUP, *up_rect.center))
+    application.handle_event(finger(gs, pygame.FINGERUP, jx, jy - 60))
+    assert gs._joy_finger is None and gs._joy_knob is None
+    model.pending_dirs.clear()
 
 
 def test_touch_controls_render_only_on_web_and_draw_buttons(
@@ -578,13 +604,13 @@ def test_touch_controls_render_only_on_web_and_draw_buttons(
     surface = pygame.Surface((gs.width, gs.height), pygame.SRCALPHA)
     surface.fill((0, 0, 0, 0))
     gs._render_touch_controls(surface)
-    up_center = gs.touch_buttons["up"].center
-    assert tuple(surface.get_at(up_center))[:3] == (226, 240, 255)
+    joy_center = gs.touch_joy_rect.center
+    assert tuple(surface.get_at(joy_center))[:3] == (226, 240, 255)
     pause_rect = gs.touch_pause_rect
     bar_px = (pause_rect.centerx - 6, pause_rect.centery)
     assert tuple(surface.get_at(bar_px))[:3] == (226, 240, 255)
-    # 方向键外框半透明面板已落到画面上（非纯透明）
-    corner_px = (gs.touch_buttons["left"].left + 2, gs.touch_buttons["left"].centery)
+    # 摇杆底座半透明面板已落到画面上（非纯透明）
+    corner_px = (gs.touch_joy_rect.left + 3, gs.touch_joy_rect.centery)
     assert surface.get_at(corner_px).a > 0
 
     calls: list[int] = []
@@ -627,9 +653,20 @@ def test_touch_swipe_online_guest_sends_input_and_host_queues(tmp_path: Path) ->
         guest.handle_event(finger(gs, pygame.FINGERUP, cx, cy - 40))
         assert guest_conn.sent == [{"type": "input", "dir": [0, -1]}]
 
-        # 屏幕方向键同样走联机通道
-        click(guest, gs.touch_buttons["left"].center)
-        assert guest_conn.sent[-1] == {"type": "input", "dir": [-1, 0]}
+        # 摇杆同样走联机通道：按住摇杆向右拖
+        jx, jy = gs.touch_joy_rect.center
+        guest.handle_event(
+            pygame.event.Event(pygame.MOUSEBUTTONDOWN, pos=(jx, jy), button=1)
+        )
+        guest.handle_event(
+            pygame.event.Event(
+                pygame.MOUSEMOTION, pos=(jx + 60, jy), rel=(60, 0), buttons=(1, 0, 0)
+            )
+        )
+        guest.handle_event(
+            pygame.event.Event(pygame.MOUSEBUTTONUP, pos=(jx + 60, jy), button=1)
+        )
+        assert guest_conn.sent[-1] == {"type": "input", "dir": [1, 0]}
     finally:
         guest.close()
 
@@ -1289,6 +1326,21 @@ def http_get(url: str) -> tuple[int, dict[str, str], bytes]:
         return int(exc.code), headers, exc.read()
 
 
+def test_fit_web_canvas_widens_only_for_wide_viewports() -> None:
+    from src.modules.app import fit_web_canvas
+
+    # 横屏加宽：逻辑画布贴近窗口比例，交给页面等比缩放铺满
+    assert fit_web_canvas(1280, 800, (1920, 1080)) == (1416, 800)
+    assert fit_web_canvas(1280, 800, (1600, 900)) == (1416, 800)
+    # 超宽屏封顶，避免渲染浪费
+    assert fit_web_canvas(1280, 800, (3440, 1440)) == (1680, 800)
+    # 竖屏/接近 16:10 的窗口保持原尺寸
+    assert fit_web_canvas(1280, 800, (390, 844)) == (1280, 800)
+    assert fit_web_canvas(1280, 800, (1024, 768)) == (1280, 800)
+    # 视口异常时安全回退
+    assert fit_web_canvas(1280, 800, (0, 900)) == (1280, 800)
+
+
 def test_build_web_postprocess_self_host_cdn_rewrites_runtime() -> None:
     build_web = load_build_web()
     out = build_web.postprocess_index(SAMPLE_PYGBAG_CDN_HTML, "", self_host=True)
@@ -1318,7 +1370,8 @@ def test_build_web_postprocess_self_host_cdn_rewrites_runtime() -> None:
     plain = build_web.postprocess_index(SAMPLE_PYGBAG_CDN_HTML, "")
     assert "https://pygame-web.github.io/cdn/0.9.3/pythons.js" in plain
     assert 'data-os="vtx,snd,gui"' in plain
-    assert "cc_self_host_cdn" not in plain and "CC_CDN_BASE" not in plain
+    assert "cc_self_host_cdn" not in plain
+    assert "window.CC_CDN_BASE = new URL(" not in plain
 
     # 缺少 shell.source 注入点：自托管后处理直接报错
     with pytest.raises(ValueError):

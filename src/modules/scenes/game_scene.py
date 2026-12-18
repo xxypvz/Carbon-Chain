@@ -85,11 +85,15 @@ ONLINE_DEAD_TINT: RGB = (128, 134, 144)
 ONLINE_DEFAULT_HZ = 15.0
 ONLINE_MAX_EVENTS = 48
 
-# 第二阶段：网页/手机触屏（滑动转向 + 屏幕方向键/暂停键，命中区外扩）
+# 第二阶段：网页/手机触屏（滑动转向 + 屏幕摇杆/暂停键，命中区外扩）
 TOUCH_SWIPE_THRESHOLD = 26
 TOUCH_BUTTON_SIZE = 58
 TOUCH_BUTTON_GAP = 6
 TOUCH_HIT_INFLATE = 16
+# 手机摇杆：底座半径、摇柄半径、死区比例（相对底座半径）
+TOUCH_JOY_RADIUS = 74
+TOUCH_JOY_KNOB = 30
+TOUCH_JOY_DEADZONE = 0.30
 TOUCH_DIRECTIONS: dict[str, tuple[int, int]] = {
     "up": (0, -1),
     "down": (0, 1),
@@ -315,7 +319,11 @@ class GameScene(Scene):
         self._bg_surface: pygame.Surface | None = None
         self._field_bg_rect: pygame.Rect | None = None
         self._cull_rect = pygame.Rect(0, 0, 1, 1)
-        self.touch_buttons, self.touch_pause_rect = self._build_touch_layout()
+        self.touch_joy_rect, self.touch_pause_rect = self._build_touch_layout()
+        self._joy_knob: tuple[int, int] | None = None
+        self._joy_finger: int | None = None
+        self._joy_mouse = False
+        self._joy_dir: tuple[int, int] | None = None
         self._swipe_origin: tuple[int, int] | None = None
         self._swipe_finger: int | None = None
         self._swipe_mouse = False
@@ -642,27 +650,28 @@ class GameScene(Scene):
 
     def _build_touch_layout(
         self,
-    ) -> tuple[dict[str, pygame.Rect], pygame.Rect]:
-        """屏幕方向键（场地左下 3×3 网格）与暂停键（场地右上）的矩形。"""
-        size, gap = TOUCH_BUTTON_SIZE, TOUCH_BUTTON_GAP
-        bx = self.field_x + 16
-        by = self.field_y + self.view_h - 16 - (size * 3 + gap * 2)
-        buttons = {
-            "up": pygame.Rect(bx + size + gap, by, size, size),
-            "left": pygame.Rect(bx, by + size + gap, size, size),
-            "right": pygame.Rect(bx + (size + gap) * 2, by + size + gap, size, size),
-            "down": pygame.Rect(bx + size + gap, by + (size + gap) * 2, size, size),
-        }
+    ) -> tuple[pygame.Rect, pygame.Rect]:
+        """手机摇杆底座（场地左下）与暂停键（场地右上）的矩形。"""
+        r = TOUCH_JOY_RADIUS
+        cx = self.field_x + 24 + r
+        cy = self.field_y + self.view_h - 24 - r
+        joy = pygame.Rect(cx - r, cy - r, r * 2, r * 2)
         pause = pygame.Rect(
             self.field_x + self.view_w - 16 - 50, self.field_y + 14, 50, 50
         )
-        return buttons, pause
+        return joy, pause
 
     def _reset_swipe(self) -> None:
         self._swipe_origin = None
         self._swipe_finger = None
         self._swipe_mouse = False
         self._swipe_last_dir = None
+
+    def _reset_joystick(self) -> None:
+        self._joy_knob = None
+        self._joy_finger = None
+        self._joy_mouse = False
+        self._joy_dir = None
 
     def _touch_playable(self, model: GameModel) -> bool:
         return (
@@ -698,6 +707,30 @@ class GameScene(Scene):
         self._swipe_last_dir = direction
         self._queue_direction(*direction)
 
+    def _update_joystick(self, px: int, py: int) -> None:
+        """摇杆：摇柄离开死区就立刻转向；同一方向只在变化时入队一次。"""
+        base = self.touch_joy_rect
+        cx, cy = base.center
+        dx = px - cx
+        dy = py - cy
+        limit = TOUCH_JOY_RADIUS
+        dist = math.hypot(dx, dy)
+        if dist > limit:
+            scale = limit / dist
+            dx, dy = int(dx * scale), int(dy * scale)
+        self._joy_knob = (cx + dx, cy + dy)
+        if dist < limit * TOUCH_JOY_DEADZONE:
+            self._joy_dir = None
+            return
+        if abs(dx) >= abs(dy):
+            direction = (1 if dx > 0 else -1, 0)
+        else:
+            direction = (0, 1 if dy > 0 else -1)
+        if direction == self._joy_dir:
+            return
+        self._joy_dir = direction
+        self._queue_direction(*direction)
+
     def _touch_down_at(
         self,
         px: int,
@@ -709,13 +742,15 @@ class GameScene(Scene):
         if not field_rect.collidepoint(px, py):
             return False
         if use_buttons:
-            for name, rect in self.touch_buttons.items():
-                if rect.inflate(TOUCH_HIT_INFLATE, TOUCH_HIT_INFLATE).collidepoint(
-                    px, py
-                ):
-                    self._reset_swipe()
-                    self._queue_direction(*TOUCH_DIRECTIONS[name])
-                    return True
+            if self.touch_joy_rect.inflate(
+                TOUCH_HIT_INFLATE * 2, TOUCH_HIT_INFLATE * 2
+            ).collidepoint(px, py):
+                self._reset_swipe()
+                self._joy_finger = finger_id
+                self._joy_mouse = finger_id is None
+                self._joy_dir = None
+                self._update_joystick(px, py)
+                return True
             if self.touch_pause_rect.inflate(
                 TOUCH_HIT_INFLATE, TOUCH_HIT_INFLATE
             ).collidepoint(px, py):
@@ -730,7 +765,7 @@ class GameScene(Scene):
     def _handle_touch_controls(
         self, event: pygame.event.Event, model: GameModel
     ) -> bool:
-        """触屏与网页鼠标：手指/拖拽滑动转向、点按屏幕方向键与暂停键。"""
+        """触屏与网页鼠标：摇杆转向（滑动亦可）、点按暂停键。"""
         etype = event.type
         if etype == pygame.FINGERDOWN:
             px = int(event.x * self.width)
@@ -741,6 +776,14 @@ class GameScene(Scene):
             return True
         if etype == pygame.FINGERMOTION:
             if (
+                self._joy_finger is not None
+                and getattr(event, "finger_id", 0) == self._joy_finger
+            ):
+                self._update_joystick(
+                    int(event.x * self.width), int(event.y * self.height)
+                )
+                return True
+            if (
                 self._swipe_finger is not None
                 and getattr(event, "finger_id", 0) == self._swipe_finger
             ):
@@ -749,6 +792,12 @@ class GameScene(Scene):
                 )
             return True
         if etype == pygame.FINGERUP:
+            if (
+                self._joy_finger is not None
+                and getattr(event, "finger_id", 0) == self._joy_finger
+            ):
+                self._reset_joystick()
+                return True
             if (
                 self._swipe_finger is not None
                 and getattr(event, "finger_id", 0) == self._swipe_finger
@@ -760,37 +809,44 @@ class GameScene(Scene):
             return False
         if etype == pygame.MOUSEBUTTONDOWN and event.button == 1:
             return self._touch_down_at(int(event.pos[0]), int(event.pos[1]), None)
-        if etype == pygame.MOUSEMOTION and self._swipe_mouse:
-            self._update_swipe(int(event.pos[0]), int(event.pos[1]))
-            return True
-        if etype == pygame.MOUSEBUTTONUP and event.button == 1 and self._swipe_mouse:
-            self._swipe_mouse = False
-            self._swipe_origin = None
-            return True
+        if etype == pygame.MOUSEMOTION:
+            if self._joy_mouse:
+                self._update_joystick(int(event.pos[0]), int(event.pos[1]))
+                return True
+            if self._swipe_mouse:
+                self._update_swipe(int(event.pos[0]), int(event.pos[1]))
+                return True
+            return False
+        if etype == pygame.MOUSEBUTTONUP and event.button == 1:
+            if self._joy_mouse:
+                self._reset_joystick()
+                return True
+            if self._swipe_mouse:
+                self._swipe_mouse = False
+                self._swipe_origin = None
+                return True
         return False
 
     def _render_touch_controls(self, surface: pygame.Surface) -> None:
-        """网页/手机对局中的半透明方向键与暂停键。"""
-        for name, rect in self.touch_buttons.items():
-            ui.draw_panel(
-                surface,
-                rect,
-                fill=(10, 18, 34),
-                border=(150, 200, 244),
-                radius=14,
-                alpha=118,
-                border_width=2,
-            )
-            cx, cy = rect.center
-            if name == "up":
-                pts = [(cx, cy - 11), (cx + 11, cy + 8), (cx - 11, cy + 8)]
-            elif name == "down":
-                pts = [(cx, cy + 11), (cx + 11, cy - 8), (cx - 11, cy - 8)]
-            elif name == "left":
-                pts = [(cx - 11, cy), (cx + 8, cy - 11), (cx + 8, cy + 11)]
-            else:
-                pts = [(cx + 11, cy), (cx - 8, cy - 11), (cx - 8, cy + 11)]
-            pygame.draw.polygon(surface, (226, 240, 255), pts)
+        """网页/手机对局中的半透明摇杆与暂停键。"""
+        base = self.touch_joy_rect
+        cx, cy = base.center
+        # 底座：外圈 + 内圈，摇杆未按下时摇柄居中
+        ui.draw_panel(
+            surface,
+            base,
+            fill=(10, 18, 34),
+            border=(150, 200, 244),
+            radius=TOUCH_JOY_RADIUS,
+            alpha=104,
+            border_width=2,
+        )
+        pygame.draw.circle(
+            surface, (78, 120, 166), (cx, cy), int(TOUCH_JOY_RADIUS * 0.62), 1
+        )
+        knob = self._joy_knob or (cx, cy)
+        pygame.draw.circle(surface, (226, 240, 255), knob, TOUCH_JOY_KNOB)
+        pygame.draw.circle(surface, (120, 172, 220), knob, TOUCH_JOY_KNOB, 2)
         rect = self.touch_pause_rect
         ui.draw_panel(
             surface,
