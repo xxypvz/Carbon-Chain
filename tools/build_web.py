@@ -140,6 +140,14 @@ body.cc-running { display: flex; align-items: center; justify-content: center; }
 #cc-splash.cc-starting .cc-logo { animation: ccPulse 1.6s ease-in-out infinite; }
 @keyframes ccFlow { 0%, 100% { opacity: 0.4; } 50% { opacity: 1; } }
 @keyframes ccPulse { 0%, 100% { opacity: 0.82; } 50% { opacity: 1; } }
+/* 下载已完成、正在编译 WASM 时的底部轻提示：不挡画面、不吃点击 */
+#cc-bootnote { position: fixed; left: 50%; transform: translateX(-50%);
+  bottom: calc(14px + env(safe-area-inset-bottom)); z-index: 1000001; display: none;
+  padding: 8px 16px; border-radius: 18px; background: rgba(10, 18, 32, 0.88);
+  border: 1px solid #3d7ab8; color: #cfe4ff; pointer-events: none;
+  font-size: clamp(11px, 2.6vw, 13px); max-width: 92vw; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+  font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif; }
 #cc-tap { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
   z-index: 1000001; display: none; padding: 14px 26px; border-radius: 28px;
   background: rgba(10, 18, 32, 0.9); border: 1px solid #3d7ab8; color: #ffe08a;
@@ -159,7 +167,7 @@ body.cc-running { display: flex; align-items: center; justify-content: center; }
   font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
   font-size: 12px; cursor: pointer; opacity: 0.92;
   transition: opacity 0.3s ease, background 0.2s ease; }
-#cc-fullscreen { display: block; }
+#cc-fullscreen { display: none; }
 /* 静止 2.6 秒后自动变淡：对局右上角有温度条，按钮常亮会挡住读数 */
 #cc-fullscreen.cc-faded { opacity: 0.14; }
 #cc-fullscreen:hover, #cc-fullscreen:focus, #cc-fullscreen.cc-faded:hover {
@@ -173,11 +181,12 @@ BODY_HTML = """<div id="cc-splash">
   <div class="cc-status" id="cc-status-text">正在初始化…</div>
   <div class="cc-pct" id="cc-pct-text"></div>
   <div class="cc-hint" id="cc-hint-text">
-    首次进入要下载运行环境（约 11 MB），下完就一直留在本机，之后几秒即开
+    首次进入要下载运行环境（约 11 MB，手机约 30–60 秒），下完就留在本机，之后几秒即开
   </div>
 </div>
 <div id="cc-rotate">建议横屏游玩：旋转手机可获得更宽视野</div>
-<div id="cc-tap">点击屏幕开始游戏</div>
+<div id="cc-tap">点击屏幕进入游戏</div>
+<div id="cc-bootnote"></div>
 <button id="cc-fullscreen" type="button">全屏</button>"""
 
 BODY_SCRIPT = """<script id="cc-web-boot">
@@ -189,6 +198,7 @@ BODY_SCRIPT = """<script id="cc-web-boot">
   var pctEl = document.getElementById("cc-pct-text");
   var hintEl = document.getElementById("cc-hint-text");
   var fsBtn = document.getElementById("cc-fullscreen");
+  var noteEl = document.getElementById("cc-bootnote");
   var started = false;
   var seenBox = false;
   var bootClicked = false;
@@ -223,12 +233,26 @@ BODY_SCRIPT = """<script id="cc-web-boot">
       barEl.style.width = pct + "%";
     }
   }
+  function setNote(text) {
+    if (!noteEl) { return; }
+    noteEl.textContent = text;
+    noteEl.style.display = "block";
+  }
+  function hideNote() {
+    if (noteEl) { noteEl.style.display = "none"; }
+  }
   function finish() {
     if (started) { return; }
     started = true;
     document.body.classList.add("cc-running");
     var tap = document.getElementById("cc-tap");
     if (tap) { tap.style.display = "none"; }
+    hideNote();
+    // 全屏按钮只在进入游戏后出现：启动期右上角不该有可点的东西
+    if (fsBtn && fsBtn.getAttribute("data-cc-fs") === "1") {
+      fsBtn.style.display = "block";
+      if (window.ccFsWake) { window.ccFsWake(); }
+    }
     if (splash) {
       splash.classList.add("cc-hide");
       setTimeout(function () {
@@ -236,16 +260,16 @@ BODY_SCRIPT = """<script id="cc-web-boot">
       }, 420);
     }
   }
-  function hideSplash() {
-    // 运行时就绪后立刻让开：加��页不再挡住画布上的点击
-    if (!splash || splash.classList.contains("cc-hide")) { return; }
-    // 让开：启动页不透明会盖住 pygbag 自己的启动进度，必须退出画面
-    splash.classList.add("cc-hide");
-    setTimeout(function () {
-      if (splash) { splash.style.display = "none"; }
-    }, 420);
+  function hideSplash(showTap) {
+    // 让开时要"立刻消失"：编译期 JS 主线程被 WASM 占满，0.35 秒的淡出动画
+    // 和 420ms 的 setTimeout 都会被推迟，半透明的启动页会一直叠在 pygbag 的
+    // "Loading..." 框上，看起来像两层字。
+    if (splash) {
+      splash.classList.add("cc-hide");
+      splash.style.display = "none";
+    }
     var tap = document.getElementById("cc-tap");
-    if (tap) { tap.style.display = "block"; }
+    if (tap) { tap.style.display = showTap ? "block" : "none"; }
   }
   // 逻辑画布尺寸由 Python 决定（固定 1280 宽 + 屏幕比例的高度），页面只负责
   // 把 canvas 等比缩放到窗口里。缩放不改布局盒尺寸，所以浏览器算出的鼠标坐标
@@ -544,13 +568,14 @@ BODY_SCRIPT = """<script id="cc-web-boot">
     if (window.__ccReady) { finish(); return; }
     var text = pygbagText();
     // 引擎就绪：pygbag 只认"真实手势"，脚本代点无效，所以必须让用户看见
-    // 明确的"点击屏幕开始游戏"。之前显示"正在启动引擎…"，用户以为不用点。
+    // 明确的"点击屏幕进入游戏"。之前显示"正在启动引擎…"，用户以为不用点。
     if (text.indexOf("Ready to start") !== -1) {
-      hideSplash();
+      hideSplash(true);
+      hideNote();
       bootClicked = false;
       var tapEl = document.getElementById("cc-tap");
       if (tapEl) {
-        tapEl.textContent = "点击屏幕开始游戏";
+        tapEl.textContent = "点击屏幕进入游戏";
         tapEl.style.display = "block";
       }
       startGame();
@@ -559,6 +584,31 @@ BODY_SCRIPT = """<script id="cc-web-boot">
     var ratio = progressRatio();
     var box = document.getElementById("infobox");
     var boxHidden = !box || box.style.display === "none";
+    // 资源已到手（进度满格或命中缓存）：接下来是解包 + 编译 WASM，主线程会被占满，
+    // 页面在这期间点任何东西都不会有反应。此时必须做两件事，否则用户看到的就是
+    // "一直停在 100%、怎么点都进不去"：
+    //   ① 把不透明的启动页让开，露出 pygbag 自己的进度框；
+    //   ② 底部给一条"正在编译、会自动进入、不用点"的轻提示 + 已等秒数。
+    var downloadsDone =
+      window.__ccCached ||
+      (window.__ccPriming !== true && ratio !== null && ratio >= 1);
+    if (downloadsDone) {
+      if (!window.__ccCompileAt) { window.__ccCompileAt = Date.now(); }
+      var waited = Math.round((Date.now() - window.__ccCompileAt) / 1000);
+      if (waited >= 3) {
+        hideSplash(false);
+        // 只在秒数变化时改 DOM，别每 150ms 重排一次
+        if (window.__ccNoteSec !== waited) {
+          window.__ccNoteSec = waited;
+          setNote(
+            "正在编译运行环境…已等 " + waited + " 秒（会自动进入，不用反复点击）"
+          );
+        }
+        return;
+      }
+      setStatus("资源已就绪，正在编译运行环境…", 1);
+      return;
+    }
     // 刚点完、引擎还没回话：不要显示 0% 这种假进度，容易看成卡死
     if (bootClicked && boxHidden && !seenBox && !text) { return; }
     if (boxHidden && seenBox) {
@@ -570,19 +620,6 @@ BODY_SCRIPT = """<script id="cc-web-boot">
     if (!boxHidden) { seenBox = true; }
     // 预取运行时期间进度由 primeRuntime 报真实字节，别被 pygbag 的 0% 盖回去
     if (window.__ccPriming) { return; }
-    // 运行时已就位：pygbag 还会在 0% 上停一会儿，别让用户再看见那个 0%
-    if (window.__ccCached) {
-      // 缓存命中时没有字节可报，直接给满格，别让"0%"继续挂在屏幕上；
-      // 之后是"解包 + 编译 WASM"的等待期，把已等待秒数写出来，避免像卡死。
-      if (!window.__ccCachedAt) { window.__ccCachedAt = Date.now(); }
-      var waited = Math.round((Date.now() - window.__ccCachedAt) / 1000);
-      var msg = mapText(text) || "正在启动运行环境…";
-      if (waited >= 6) {
-        msg += "（已等 " + waited + " 秒，手机上首次启动较慢）";
-      }
-      setStatus(msg, 1);
-      return;
-    }
     setStatus(mapText(text) || "正在初始化…", ratio);
   }
   setInterval(tick, 150);
@@ -594,6 +631,7 @@ BODY_SCRIPT = """<script id="cc-web-boot">
     if (!reqFs) {
       fsBtn.style.display = "none";
     } else {
+      fsBtn.setAttribute("data-cc-fs", "1");
       fsBtn.addEventListener("click", function (ev) {
         ev.stopPropagation();
         try {
@@ -619,6 +657,7 @@ BODY_SCRIPT = """<script id="cc-web-boot">
           fsBtn.classList.add("cc-faded");
         }, 2600);
       }
+      window.ccFsWake = fsWake;  // 进入游戏时由 finish 唤醒一次，别一进场就是淡的
       ["mousemove", "pointerdown", "touchstart", "keydown"].forEach(function (ev) {
         window.addEventListener(ev, fsWake, { passive: true });
       });
@@ -977,11 +1016,17 @@ def postprocess_index(html: str, relay_url: str = "", self_host: bool = False) -
         # 的 MIME 写成 octet-stream，游戏就永远卡在 0%）。换名字必然是最新的。
         f'navigator.serviceWorker.register("sw-{web_version()}.js")'
         ".catch(function () {});"
-        # 旧 SW 被新 SW 顶掉的那一刻自动刷一次，省得用户手动重开
+        # 旧 SW 被新 SW 顶掉的那一刻自动刷一次，省得用户手动重开。
+        # 但"首次安装"（此前页面没有 SW 接管）必须跳过：那一次刷新会让浏览器
+        # 把 11 MB 运行时和 WASM 编译重做一遍，手机上白白多等几十秒——
+        # 而这正是"点了很久才自己进去"的主要来源。
+        'var ccFirst = !navigator.serviceWorker.controller;'
         'try { if (!sessionStorage.getItem("cc-sw-v")) {'
         'navigator.serviceWorker.addEventListener("controllerchange", function () {'
         'if (sessionStorage.getItem("cc-sw-v")) { return; }'
-        'sessionStorage.setItem("cc-sw-v", "1"); location.reload(); }); } }'
+        'sessionStorage.setItem("cc-sw-v", "1");'
+        'if (ccFirst) { return; }'
+        'location.reload(); }); } }'
         "catch (e) {}"
         "}"
         "</script>",
