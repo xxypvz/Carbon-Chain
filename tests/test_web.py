@@ -7,6 +7,7 @@ import asyncio
 import copy
 import importlib.util
 import json
+import re
 import socket
 import sys
 import threading
@@ -798,7 +799,10 @@ def test_build_web_postprocess_injects_mobile_shell_and_relay() -> None:
     assert "viewport-fit=cover" in out and "user-scalable=no" in out
     assert 'id="cc-web-style"' in out
     assert f'window.CC_DEFAULT_RELAY = "{relay}";' in out
-    assert 'src="cc_net.js?' in out and "sw.js" in out
+    assert 'src="cc_net.js?' in out
+    # Service Worker 必须用带内容指纹的文件名：GitHub Pages 给静态文件 10 分钟
+    # 强缓存，固定名字会让手机一直跑旧 SW（旧版把 main.js 的 MIME 写坏，卡 0%）
+    assert re.search(r'serviceWorker\.register\("sw-[0-9a-f]{8}\.js"\)', out)
     assert 'id="cc-splash"' in out
     assert 'id="cc-rotate"' in out and "建议横屏游玩" in out
     assert 'id="cc-fullscreen"' in out and "全屏" in out

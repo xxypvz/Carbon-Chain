@@ -825,8 +825,18 @@ def postprocess_index(html: str, relay_url: str = "", self_host: bool = False) -
         f'<script src="cc_net.js?v={web_version()}"></script>',
         f'<script src="cc_input.js?v={web_version()}"></script>',
         "<script>" 'if ("serviceWorker" in navigator) {'
-        # 立刻注册：越早接管，后续运行时请求才走 .gz，首访不会白下原文件
-        'navigator.serviceWorker.register("sw.js").catch(function () {});'
+        # 立刻注册：越早接管，后续运行时请求才走 .gz，首访不会白下原文件。
+        # 文件名带内容指纹：GitHub Pages 给静态文件 10 分钟强缓存，
+        # 用固定的 sw.js 会让手机一直跑旧 Service Worker（旧版会把 main.js
+        # 的 MIME 写成 octet-stream，游戏就永远卡在 0%）。换名字必然是最新的。
+        f'navigator.serviceWorker.register("sw-{web_version()}.js")'
+        ".catch(function () {});"
+        # 旧 SW 被新 SW 顶掉的那一刻自动刷一次，省得用户手动重开
+        'try { if (!sessionStorage.getItem("cc-sw-v")) {'
+        'navigator.serviceWorker.addEventListener("controllerchange", function () {'
+        'if (sessionStorage.getItem("cc-sw-v")) { return; }'
+        'sessionStorage.setItem("cc-sw-v", "1"); location.reload(); }); } }'
+        "catch (e) {}"
         "}"
         "</script>",
     ]
@@ -902,6 +912,8 @@ def build_web(
     shutil.copy2(WEB_DIR / "cc_net.js", OUT_DIR / "cc_net.js")
     shutil.copy2(WEB_DIR / "cc_input.js", OUT_DIR / "cc_input.js")
     shutil.copy2(WEB_DIR / "sw.js", OUT_DIR / "sw.js")
+    # 带指纹的副本一起产出：index.html 注册的是这个文件名，确保每次都拿到最新 SW
+    shutil.copy2(WEB_DIR / "sw.js", OUT_DIR / f"sw-{web_version()}.js")
     if mirror_files:
         copy_cdn(cache_dir, OUT_DIR, mirror_files)
         gz_runtime(OUT_DIR)
