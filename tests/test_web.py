@@ -505,8 +505,6 @@ def test_touch_joystick_and_pause_respect_web_flag_and_hit_inflate(app: App) -> 
     assert gs._swipe_origin is None
 
     # 网页端：按住摇杆中心是死区，不转向；向上拖出死区立刻上转
-    from src.modules.scenes.game_scene import TOUCH_JOY_RADIUS
-
     gs.is_web = True
     cx, cy = joy.center
     application.handle_event(
@@ -542,7 +540,7 @@ def test_touch_joystick_and_pause_respect_web_flag_and_hit_inflate(app: App) -> 
         )
     )
     _, knob_y = gs._joy_knob
-    assert knob_y - cy <= TOUCH_JOY_RADIUS
+    assert knob_y - cy <= gs.joy_radius
     application.handle_event(
         pygame.event.Event(pygame.MOUSEBUTTONUP, pos=(cx, cy), button=1)
     )
@@ -605,7 +603,10 @@ def test_touch_controls_render_only_on_web_and_draw_buttons(
     surface.fill((0, 0, 0, 0))
     gs._render_touch_controls(surface)
     joy_center = gs.touch_joy_rect.center
-    assert tuple(surface.get_at(joy_center))[:3] == (226, 240, 255)
+    knob_px = surface.get_at(joy_center)
+    # 摇柄是半透明柔光：够亮、够实，但不完全遮住地面
+    assert knob_px.a >= 140
+    assert min(knob_px[:3]) >= 140
     pause_rect = gs.touch_pause_rect
     bar_px = (pause_rect.centerx - 6, pause_rect.centery)
     assert tuple(surface.get_at(bar_px))[:3] == (226, 240, 255)
@@ -1339,6 +1340,51 @@ def test_fit_web_canvas_widens_only_for_wide_viewports() -> None:
     assert fit_web_canvas(1280, 800, (1024, 768)) == (1280, 800)
     # 视口异常时安全回退
     assert fit_web_canvas(1280, 800, (0, 900)) == (1280, 800)
+
+
+def test_fit_web_view_expands_field_to_fill_canvas() -> None:
+    from src.modules.app import fit_web_view
+
+    # 加宽后的画布：视野扩到接近满宽，field_x 重新居中，不再两侧留白
+    display = {
+        "cell": 32,
+        "cols": 72,
+        "view_cols": 36,
+        "field_x": 64,
+    }
+    fit_web_view(display, 1680)
+    assert display["view_cols"] == 48
+    assert display["field_x"] == (1680 - 48 * 32) // 2
+    assert display["field_x"] * 2 + display["view_cols"] * 32 == 1680
+
+    # 原尺寸画布：视野保持 36 列，位置不动
+    display = {"cell": 32, "cols": 72, "view_cols": 36, "field_x": 64}
+    fit_web_view(display, 1280)
+    assert display["view_cols"] == 36
+    assert display["field_x"] == 64
+
+    # 不超出世界列数
+    display = {"cell": 32, "cols": 40, "view_cols": 36, "field_x": 64}
+    fit_web_view(display, 1680)
+    assert display["view_cols"] == 40
+
+
+def test_touch_joystick_scales_with_field_height(tmp_path: Path) -> None:
+    from src.modules.scenes.game_scene import TOUCH_JOY_RADIUS
+
+    application = App(data_dir=tmp_path / "data", settings=quiet_settings())
+    gs = application.scenes["game"]
+    gs.is_web = True
+    joy, _pause = gs._build_touch_layout()
+    # 底座直径不小于旧版 224，摇柄随之变大
+    assert joy.width == joy.height == gs.joy_radius * 2
+    assert gs.joy_radius >= TOUCH_JOY_RADIUS
+    assert joy.width >= 240
+    assert gs.joy_knob > TOUCH_JOY_RADIUS // 3
+    # 底座仍在场地内
+    assert gs.field_x <= joy.left and joy.right <= gs.field_x + gs.view_w
+    assert gs.field_y <= joy.top and joy.bottom <= gs.field_y + gs.view_h
+    application.close()
 
 
 def test_build_web_postprocess_self_host_cdn_rewrites_runtime() -> None:

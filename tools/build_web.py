@@ -81,7 +81,9 @@ def web_version() -> str:
 
 WEB_STYLE = """<style id="cc-web-style">
 html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
-  background: #0a1220 !important; overscroll-behavior: none; touch-action: none;
+  /* 画布按比例居中，多出来的边用游戏底色的暗紫渐变，避免"黑框"割裂感 */
+  background: radial-gradient(circle at 50% 45%, #241d33 0%, #120f1b 68%) !important;
+  overscroll-behavior: none; touch-action: none;
   -webkit-user-select: none; user-select: none;
   -webkit-tap-highlight-color: transparent; }
 body { position: fixed; inset: 0; }

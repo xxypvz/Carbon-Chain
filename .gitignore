@@ -23,3 +23,7 @@ data/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# 火山引擎 IGA Pages 本地部署脚手架（发布产物，不入库）
+iga-carbon-chain/
+

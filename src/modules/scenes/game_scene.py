@@ -91,8 +91,11 @@ TOUCH_BUTTON_SIZE = 58
 TOUCH_BUTTON_GAP = 6
 TOUCH_HIT_INFLATE = 16
 # 手机摇杆：底座半径、摇柄半径、死区比例（相对底座半径）
+# 底座半径取场地高度的固定比例（正常手游手感，约屏高 1/6 半径），并保留最小值
 TOUCH_JOY_RADIUS = 112
 TOUCH_JOY_KNOB = 46
+TOUCH_JOY_RADIUS_RATIO = 0.19
+TOUCH_JOY_KNOB_RATIO = 0.42
 TOUCH_JOY_DEADZONE = 0.30
 TOUCH_DIRECTIONS: dict[str, tuple[int, int]] = {
     "up": (0, -1),
@@ -652,9 +655,13 @@ class GameScene(Scene):
         self,
     ) -> tuple[pygame.Rect, pygame.Rect]:
         """手机摇杆底座（场地左下）与暂停键（场地右上）的矩形。"""
-        r = TOUCH_JOY_RADIUS
-        cx = self.field_x + 24 + r
-        cy = self.field_y + self.view_h - 24 - r
+        # 摇杆跟着场地高度走：小屏也是"正常手游"的大小，而不是一个小圆圈
+        r = max(TOUCH_JOY_RADIUS, int(round(self.view_h * TOUCH_JOY_RADIUS_RATIO)))
+        r = min(r, max(TOUCH_JOY_RADIUS, self.view_h // 3))
+        self.joy_radius = r
+        self.joy_knob = max(TOUCH_JOY_KNOB, int(round(r * TOUCH_JOY_KNOB_RATIO)))
+        cx = self.field_x + 16 + r
+        cy = self.field_y + self.view_h - 16 - r
         joy = pygame.Rect(cx - r, cy - r, r * 2, r * 2)
         pause = pygame.Rect(
             self.field_x + self.view_w - 16 - 50, self.field_y + 14, 50, 50
@@ -713,7 +720,7 @@ class GameScene(Scene):
         cx, cy = base.center
         dx = px - cx
         dy = py - cy
-        limit = TOUCH_JOY_RADIUS
+        limit = getattr(self, "joy_radius", TOUCH_JOY_RADIUS)
         dist = math.hypot(dx, dy)
         if dist > limit:
             scale = limit / dist
@@ -831,22 +838,32 @@ class GameScene(Scene):
         """网页/手机对局中的半透明摇杆与暂停键。"""
         base = self.touch_joy_rect
         cx, cy = base.center
+        r = getattr(self, "joy_radius", TOUCH_JOY_RADIUS)
+        knob_r = getattr(self, "joy_knob", TOUCH_JOY_KNOB)
         # 底座：外圈 + 内圈，摇杆未按下时摇柄居中
         ui.draw_panel(
             surface,
             base,
             fill=(10, 18, 34),
             border=(150, 200, 244),
-            radius=TOUCH_JOY_RADIUS,
+            radius=r,
             alpha=104,
             border_width=2,
         )
-        pygame.draw.circle(
-            surface, (78, 120, 166), (cx, cy), int(TOUCH_JOY_RADIUS * 0.62), 1
-        )
+        pygame.draw.circle(surface, (78, 120, 166), (cx, cy), int(r * 0.62), 1)
         knob = self._joy_knob or (cx, cy)
-        pygame.draw.circle(surface, (226, 240, 255), knob, TOUCH_JOY_KNOB)
-        pygame.draw.circle(surface, (120, 172, 220), knob, TOUCH_JOY_KNOB, 2)
+        # 摇柄画成半透明柔光，压在地面上也不挡视线
+        pad = 4
+        layer = pygame.Surface(
+            (knob_r * 2 + pad * 2, knob_r * 2 + pad * 2), pygame.SRCALPHA
+        )
+        pygame.draw.circle(
+            layer, (226, 240, 255, 168), (knob_r + pad, knob_r + pad), knob_r
+        )
+        pygame.draw.circle(
+            layer, (150, 200, 240, 220), (knob_r + pad, knob_r + pad), knob_r, 2
+        )
+        surface.blit(layer, (knob[0] - knob_r - pad, knob[1] - knob_r - pad))
         rect = self.touch_pause_rect
         ui.draw_panel(
             surface,
@@ -5021,11 +5038,13 @@ class GameScene(Scene):
             fast_tile=False,  # 压在场地上沿描边上，预混块会擦掉描边
         )
 
-        # 温度 / 热应力 / 毒性仪表（右侧三行）
+        # 温度 / 热应力 / 毒性仪表（右侧三行）：贴着画布右沿排，宽屏也不会挤在中间
         tcfg = settings["temperature"]
         pcfg = settings["pressure"]
         tox_cfg = settings["toxicity"]
-        label_x, bar_x, bar_w = 832, 908, 236
+        bar_w = 236
+        bar_x = max(560, int(self.width) - 78 - bar_w)
+        label_x = bar_x - 76
         row_t, row_p, row_x = 12, 32, 52
         bar_h = 12
         label_font = 14

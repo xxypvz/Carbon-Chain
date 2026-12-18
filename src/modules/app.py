@@ -52,6 +52,27 @@ def fit_web_canvas(base_w: int, base_h: int, view: tuple[int, int]) -> tuple[int
     return width, base_h
 
 
+def fit_web_view(display: dict[str, Any], width: int) -> None:
+    """网页版：让场地视野横向铺满画布，而不是加宽后两侧留白。
+
+    view_cols 随画布宽度增长（不超过世界列数），field_x 重新居中取整。这样
+    窄屏仍是原本的 36 列视野，宽屏看到更宽的世界，画布不会变成"中间一个方框、
+    右边一大片空背景"。
+    """
+    cell = max(1, int(display.get("cell") or 32))
+    base_x = max(0, int(display.get("field_x") or 0))
+    world_cols = int(display.get("cols") or 0)
+    view_cols = max(1, int(display.get("view_cols") or 0))
+    avail = int(width) - base_x * 2
+    if avail <= 0:
+        return
+    fitted = max(view_cols, avail // cell)
+    if world_cols > 0:
+        fitted = min(fitted, world_cols)
+    display["view_cols"] = max(1, fitted)
+    display["field_x"] = max(0, (int(width) - display["view_cols"] * cell) // 2)
+
+
 class App:
     """持有全局资源（配置、偏好、翻译器、音效、成就、背景）并调度各场景。"""
 
@@ -113,11 +134,8 @@ class App:
                 self.width, self.height = fit_web_canvas(self.width, self.height, view)
                 display["width"] = self.width
                 display["height"] = self.height
-                # 场地在加宽后的画布里居中，两侧留出游戏自己的背景
-                view_w = int(display["view_cols"]) * int(display["cell"])
-                display["field_x"] = max(
-                    int(display["field_x"]), (self.width - view_w) // 2
-                )
+                # 场地跟着画布横向铺开（而不是居中留白成"方框"）
+                fit_web_view(display, self.width)
             print(f"[cc] viewport={view} canvas={self.width}x{self.height}")
         self.fps = int(display["fps"])
         self.screen = self._open_screen()
