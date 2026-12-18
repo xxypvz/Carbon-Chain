@@ -368,6 +368,9 @@ BODY_SCRIPT = """<script id="cc-web-boot">
   // 点过之后不要让提示消失：改成"正在进入"，等真正进游戏（finish）再收起，
   // 避免"点了没反应/怎么又重新加载"的错觉。
   function markStarting() {
+    // 启动页还在（资源没就绪）时不要盖胶囊上去：会跟进度文字叠成一团，
+    // 看起来像死机。只有启动页已经让开，才用胶囊接住"正在启动引擎"。
+    if (!splash || !splash.classList.contains("cc-hide")) { return; }
     var tap = document.getElementById("cc-tap");
     if (tap) {
       tap.textContent = "正在启动引擎…";
@@ -443,7 +446,11 @@ BODY_SCRIPT = """<script id="cc-web-boot">
     }
     if (!boxHidden) { seenBox = true; }
     var ready = text.indexOf("Ready to start") === 0;
-    if (ready) { hideSplash(); }
+    if (ready) {
+      hideSplash();
+      // 用户提前点过屏幕：就绪后自动接着启动，不逼他再点第二次
+      if (bootClicked && !started) { startGame(); }
+    }
     setStatus(mapText(text) || "正在初始化…", ready ? 1 : ratio);
   }
   setInterval(tick, 150);
