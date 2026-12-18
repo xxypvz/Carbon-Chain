@@ -447,14 +447,15 @@ BODY_SCRIPT = """<script id="cc-web-boot">
                 window.__ccTotalFixed = true;
                 ccProgress();
               }
-              return ccPrimeOne(cache, wasm, "application/wasm").catch(function () {});
-            })
-            .then(function () {
-              return ccPrimeOne(
-                cache,
-                data,
-                "application/octet-stream"
-              ).catch(function () {});
+              // 两个文件并行下载：GitHub Pages 对单条连接限速（实测单连接
+              // 约 25 KB/s），排队下载时总时长是两个文件相加；两条连接并发
+              // 实测合计约 55 KB/s，首访时间直接砍掉一半。
+              return Promise.all([
+                ccPrimeOne(cache, wasm, "application/wasm").catch(function () {}),
+                ccPrimeOne(
+                  cache, data, "application/octet-stream"
+                ).catch(function () {})
+              ]);
             });
         })
         .catch(function () {})
