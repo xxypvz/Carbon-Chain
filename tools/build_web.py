@@ -81,8 +81,17 @@ def web_version() -> str:
 
 WEB_STYLE = """<style id="cc-web-style">
 html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
-  /* 画布按比例居中，多出来的边用游戏底色的暗紫渐变，避免"黑框"割裂感 */
-  background: radial-gradient(circle at 50% 45%, #241d33 0%, #120f1b 68%) !important;
+  /* 画布按比例居中，两侧多出来的边用游戏同款暗紫 + 星点，避免"黑框"割裂感 */
+  background-color: #120f1b !important;
+  background-image:
+    radial-gradient(circle at 18% 22%, #78aaff29 0 1.2px, #0000 2px),
+    radial-gradient(circle at 68% 38%, #8cd2e621 0 1px, #0000 2px),
+    radial-gradient(circle at 34% 74%, #96beff1f 0 1.3px, #0000 2px),
+    radial-gradient(circle at 82% 82%, #beaaff1c 0 1px, #0000 2px),
+    radial-gradient(circle at 50% 45%, #241d33 0%, #120f1b 68%) !important;
+  background-size: 220px 220px, 300px 300px, 260px 260px, 340px 340px,
+    100% 100% !important;
+  background-repeat: repeat, repeat, repeat, repeat, no-repeat !important;
   overscroll-behavior: none; touch-action: none;
   -webkit-user-select: none; user-select: none;
   -webkit-tap-highlight-color: transparent; }
@@ -144,13 +153,17 @@ body.cc-running { display: flex; align-items: center; justify-content: center; }
   font-size: 14px; pointer-events: none; white-space: nowrap; }
 @media (orientation: portrait) and (max-width: 900px) { #cc-rotate { display: block; } }
 #cc-fullscreen { position: fixed; top: calc(8px + env(safe-area-inset-top));
-  right: calc(8px + env(safe-area-inset-right)); z-index: 1000002; padding: 6px 12px;
-  border-radius: 16px; background: rgba(10, 18, 32, 0.72);
-  border: 1px solid rgba(140, 196, 246, 0.55); color: #dcecff; display: none;
+  right: calc(8px + env(safe-area-inset-right)); z-index: 1000002; padding: 5px 11px;
+  border-radius: 15px; background: rgba(10, 18, 32, 0.55);
+  border: 1px solid rgba(140, 196, 246, 0.42); color: #dcecff; display: none;
   font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
-  font-size: 13px; cursor: pointer; }
+  font-size: 12px; cursor: pointer; opacity: 0.92;
+  transition: opacity 0.3s ease, background 0.2s ease; }
 #cc-fullscreen { display: block; }
-#cc-fullscreen.cc-on { opacity: 0.45; }
+/* 静止 2.6 秒后自动变淡：对局右上角有温度条，按钮常亮会挡住读数 */
+#cc-fullscreen.cc-faded { opacity: 0.14; }
+#cc-fullscreen:hover, #cc-fullscreen:focus, #cc-fullscreen.cc-faded:hover {
+  opacity: 1; background: rgba(10, 18, 32, 0.85); }
 </style>"""
 
 BODY_HTML = """<div id="cc-splash">
@@ -594,8 +607,22 @@ BODY_SCRIPT = """<script id="cc-web-boot">
       document.addEventListener("fullscreenchange", function () {
         var on = !!(document.fullscreenElement || document.webkitFullscreenElement);
         fsBtn.textContent = on ? "退出全屏" : "全屏";
-        fsBtn.classList.toggle("cc-on", on);
+        fsBtn.classList.remove("cc-faded");
       });
+      // 全屏/非全屏都适用：静止一会儿把按钮淡到几乎看不见，避免挡住右上角
+      // 的温度/热力读数；鼠标移动、触摸、按键时立刻恢复。
+      var fsFadeTimer = 0;
+      function fsWake() {
+        fsBtn.classList.remove("cc-faded");
+        clearTimeout(fsFadeTimer);
+        fsFadeTimer = setTimeout(function () {
+          fsBtn.classList.add("cc-faded");
+        }, 2600);
+      }
+      ["mousemove", "pointerdown", "touchstart", "keydown"].forEach(function (ev) {
+        window.addEventListener(ev, fsWake, { passive: true });
+      });
+      fsWake();
     }
   }
 })();
