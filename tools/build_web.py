@@ -121,6 +121,8 @@ body.cc-running { display: flex; align-items: center; justify-content: center; }
 #cc-splash .cc-status { font-size: clamp(12px, 2.8vw, 15px); color: #c6d8ec;
   min-height: 1.4em; text-align: center; padding: 0 18px; }
 #cc-splash.cc-ready .cc-status { color: #ffe08a; font-weight: 700; }
+#cc-splash .cc-hint { font-size: clamp(11px, 2.4vw, 13px); color: #8fa6c0;
+  text-align: center; padding: 0 22px; max-width: 640px; }
 #cc-tap { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
   z-index: 1000001; display: none; padding: 14px 26px; border-radius: 28px;
   background: rgba(10, 18, 32, 0.9); border: 1px solid #3d7ab8; color: #ffe08a;
@@ -148,6 +150,7 @@ BODY_HTML = """<div id="cc-splash">
   <div class="cc-sub">CARBON CHAIN · 化学主题贪吃蛇</div>
   <div class="cc-bar"><i id="cc-bar-fill"></i></div>
   <div class="cc-status" id="cc-status-text">正在初始化…</div>
+  <div class="cc-hint">首次进入要下载运行环境（约 20 MB），之后从缓存几秒即开</div>
 </div>
 <div id="cc-rotate">建议横屏游玩：旋转手机可获得更宽视野</div>
 <div id="cc-tap">点击屏幕开始游戏</div>
