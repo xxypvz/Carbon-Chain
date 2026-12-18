@@ -257,21 +257,25 @@ BODY_SCRIPT = """<script id="cc-web-boot">
 
   // 提前把运行时（cpython wasm / 数据包 / pygame 轮子）拉进缓存：
   // pygbag 要等用户点"开始"之后才去下载，先预热就不会点完再等一大截。
+  // 已被 Service Worker 接管（二次访问起）时改预热 .gz，避免白拉 12.8 MB 原文件。
   function prefetchRuntime() {
     var base = window.CC_CDN_BASE || "cdn/0.9.3/";
     if (base.charAt(base.length - 1) !== "/") { base += "/"; }
-    var files = [
-      "cpython312/main.wasm",
-      "cpython312/main.data",
-      "cp312/pygame_ce-2.5.7-cp312-cp312-wasm32_bi_emscripten.whl"
-    ];
+    var covered = !!(navigator.serviceWorker && navigator.serviceWorker.controller);
+    var files = covered
+      ? ["cpython312/main.wasm.gz", "cpython312/main.data.gz"]
+      : [
+          "cpython312/main.wasm",
+          "cpython312/main.data",
+          "cp312/pygame_ce-2.5.7-cp312-cp312-wasm32_bi_emscripten.whl"
+        ];
     for (var i = 0; i < files.length; i += 1) {
       try {
         fetch(base + files[i], { cache: "force-cache" }).catch(function () {});
       } catch (e) {}
     }
   }
-  setTimeout(prefetchRuntime, 1500);
+  prefetchRuntime();
 
   // pygbag 的"Ready to start"是挂在 #infobox 这个提示框上的：
   // 点别处不会启动，必须让这个框收到一次 click。我们代劳这一次点击。
