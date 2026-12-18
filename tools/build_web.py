@@ -273,53 +273,120 @@ BODY_SCRIPT = """<script id="cc-web-boot">
   });
   setInterval(fitCanvas, 800);
 
-  // 提前把运行时（cpython wasm / 数据包 / pygame 轮子）拉进缓存：
-  // pygbag 要等用户点"开始"之后才去下载，先预热就不会点完再等一大截。
-  // 关键：Service Worker 还没接管时不能预热原文件——那会白下 19 MB，等接管后
-  // pygbag 又走 .gz（SW 拦截）再下一次。所以先等接管，接管后按 .gz 预热；
-  // 迟迟接管不了（非 HTTPS 等）才退回预热原文件。
-  function prefetchRuntime() {
-    var base = window.CC_CDN_BASE || "cdn/0.9.3/";
-    if (base.charAt(base.length - 1) !== "/") { base += "/"; }
-    var gzFiles = ["cpython312/main.wasm", "cpython312/main.data"];
-    var rawFiles = ["cpython312/main.wasm", "cpython312/main.data"];
-    function pull(list) {
-      for (var i = 0; i < list.length; i += 1) {
-        try {
-          fetch(base + list[i]).catch(function () {});
-        } catch (e) {}
-      }
-      // 游戏本体（pygbag 的 apk 包）在站点根目录，也先拉一遍
-      try {
-        var apk = new URL("carbon_chain.tar.gz", document.baseURI).href;
-        fetch(apk).catch(function () {});
-      } catch (e) {}
+  // 预热运行时：自己把 .gz 拉下来、解压、按 Service Worker 的缓存键写进 CacheStorage。
+  // 这样做有两个好处：
+  //   ① 进度条是真实字节数（pygbag 自己的 #progress 长期停在 0%，看着就像死机）；
+  //   ② SW 之后 cache.match 直接命中，不会再多下一份。
+  var ccLoaded = 0;
+  var ccTotal = 0;
+  var ccT0 = 0;
+  var ccHits = 0;
+  function ccMb(n) { return (n / 1048576).toFixed(1) + " MB"; }
+  function ccProgress() {
+    if (!ccTotal) { return; }
+    var ratio = Math.min(1, ccLoaded / ccTotal);
+    var secs = (Date.now() - ccT0) / 1000;
+    var speed = secs > 0.6 ? ccLoaded / secs : 0;
+    var txt = "正在下载运行环境 " + ccMb(ccLoaded) + " / " + ccMb(ccTotal);
+    if (speed > 0) {
+      txt += " · " + Math.round(speed / 1024) + " KB/s";
+      var left = (ccTotal - ccLoaded) / speed;
+      if (left > 3) { txt += " · 约需 " + Math.ceil(left) + " 秒"; }
     }
-    if (!("serviceWorker" in navigator)) { pull(rawFiles); return; }
-    if (navigator.serviceWorker.controller) { pull(gzFiles); return; }
-    var settled = false;
-    var timer = setTimeout(function () {
-      if (settled) { return; }
-      settled = true;
-      pull(rawFiles);
-    }, 6000);
-    navigator.serviceWorker.addEventListener("controllerchange", function () {
-      if (settled) { return; }
-      settled = true;
-      clearTimeout(timer);
-      pull(gzFiles);
-    });
+    setStatus(txt, ratio);
   }
-  prefetchRuntime();
-
-  // 复访：Service Worker 已经接管过，运行时都在本机缓存里，直接说清楚"这次不用下"
-  (function markCached() {
+  function ccPrimeOne(cache, absPath, mime) {
     try {
-      if (!hintEl) { return; }
-      if (!navigator.serviceWorker || !navigator.serviceWorker.controller) { return; }
-      hintEl.textContent = "运行环境已在本机，这次不用下载，直接进入";
-    } catch (e) {}
-  })();
+      // 先看缓存：命中就别再下一遍（复访要快，靠的就是这一步）
+      return cache.match(absPath).then(function (hit) {
+        if (hit) {
+          ccHits += 1;
+          return hit;
+        }
+        var gz = absPath + ".gz";
+        return fetch(gz, { cache: "reload" }).then(function (res) {
+        if (!res.ok || !res.body) { throw new Error("gz " + res.status); }
+        ccTotal += Number(res.headers.get("content-length") || 0);
+        var reader = res.body.getReader();
+        var parts = [];
+        function pump() {
+          return reader.read().then(function (r) {
+            if (r.done) { return parts; }
+            parts.push(r.value);
+            ccLoaded += r.value.length;
+            ccProgress();
+            return pump();
+          });
+        }
+        return pump().then(function (chunks) {
+          if (typeof DecompressionStream === "undefined") { return null; }
+          var blob = new Blob(chunks);
+          return new Response(
+            blob.stream().pipeThrough(new DecompressionStream("gzip"))
+          )
+            .arrayBuffer()
+            .then(function (buf) {
+              return cache.put(
+                absPath,
+                new Response(buf, {
+                  headers: {
+                    "Content-Type": mime,
+                    "Content-Length": String(buf.byteLength)
+                  }
+                })
+              );
+            });
+        });
+        });
+      }).catch(function () { return null; });
+    } catch (e) {
+      return Promise.resolve(null);
+    }
+  }
+  function primeRuntime() {
+    try {
+      if (!window.caches || !("serviceWorker" in navigator)) { return; }
+      var base = window.CC_CDN_BASE || "cdn/0.9.3/";
+      if (base.charAt(base.length - 1) !== "/") { base += "/"; }
+      ccT0 = Date.now();
+      window.__ccPriming = true;
+      setStatus("正在连接服务器…");
+      var ready = navigator.serviceWorker.ready;
+      var guard = new Promise(function (res) { setTimeout(res, 8000); });
+      Promise.race([ready, guard])
+        .then(function () { return caches.open("carbon-chain-runtime-v3"); })
+        .then(function (cache) {
+          return ccPrimeOne(cache, base + "cpython312/main.wasm", "application/wasm")
+            .catch(function () {})
+            .then(function () {
+              return ccPrimeOne(
+                cache,
+                base + "cpython312/main.data",
+                "application/octet-stream"
+              ).catch(function () {});
+            });
+        })
+        .catch(function () {})
+        .then(function () {
+          window.__ccPriming = false;
+          // 运行时已就位（命中缓存或刚下完）：pygbag 自己的进度还会停在 0%，
+          // 这时候不要再把 0% 摆出来，直接说"正在启动运行环境"
+          if (ccHits >= 2) {
+            window.__ccCached = true;
+            if (hintEl) {
+              hintEl.textContent = "运行环境已在本机，这次不用下载，直接进入";
+            }
+            setStatus("正在准备运行环境…", 1);
+          } else if (ccTotal && ccLoaded >= ccTotal) {
+            window.__ccCached = true;
+            setStatus("正在准备运行环境…", 1);
+          }
+        });
+    } catch (e) {
+      window.__ccPriming = false;
+    }
+  }
+  primeRuntime();
 
   // pygbag 的"Ready to start"是挂在 #infobox 这个提示框上的：
   // 点别处不会启动，必须让这个框收到一次 click。我们代劳这一次点击。
@@ -340,9 +407,11 @@ BODY_SCRIPT = """<script id="cc-web-boot">
       if (box) {
         // pygbag 的启动监听挂在 pointerdown 上，只 click 不生效
         try {
-          box.dispatchEvent(new PointerEvent("pointerdown", {
+          var pd = new PointerEvent("pointerdown", {
             bubbles: true, cancelable: true, view: window
-          }));
+          });
+          pd.__ccPoke = true;
+          box.dispatchEvent(pd);
         } catch (e) {}
         try { box.click(); } catch (e) {}
         return true;
@@ -352,11 +421,14 @@ BODY_SCRIPT = """<script id="cc-web-boot">
       try { if (canvas.focus) { canvas.focus(); } } catch (e) {}
       // bubbles:false —— 不能冒泡回本文件的 pointerdown 监听，否则会无限递归
       var r = canvas.getBoundingClientRect();
-      canvas.dispatchEvent(new MouseEvent("click", {
+      var ev = new MouseEvent("click", {
         bubbles: false, cancelable: true, view: window,
         clientX: r.left + Math.max(1, r.width / 2),
         clientY: r.top + Math.max(1, r.height / 2)
-      }));
+      });
+      // 打上标记：这是脚本代点，别让它触发我们自己的 beginBoot（会把提示改回"正在启动引擎…"）
+      ev.__ccPoke = true;
+      canvas.dispatchEvent(ev);
       return true;
     } catch (e) {
       return false;
@@ -395,6 +467,7 @@ BODY_SCRIPT = """<script id="cc-web-boot">
   function beginBoot(ev) {
     if (started || bootClicked) { return; }
     if (ev && ev.target && ev.target.id === "cc-fullscreen") { return; }
+    if (ev && ev.__ccPoke) { return; }
     bootClicked = true;
     markStarting();
     startGame();
@@ -433,6 +506,19 @@ BODY_SCRIPT = """<script id="cc-web-boot">
     if (started) { return; }
     if (window.__ccReady) { finish(); return; }
     var text = pygbagText();
+    // 引擎就绪：pygbag 只认"真实手势"，脚本代点无效，所以必须让用户看见
+    // 明确的"点击屏幕开始游戏"。之前显示"正在启动引擎…"，用户以为不用点。
+    if (text.indexOf("Ready to start") !== -1) {
+      hideSplash();
+      bootClicked = false;
+      var tapEl = document.getElementById("cc-tap");
+      if (tapEl) {
+        tapEl.textContent = "点击屏幕开始游戏";
+        tapEl.style.display = "block";
+      }
+      startGame();
+      return;
+    }
     var ratio = progressRatio();
     var box = document.getElementById("infobox");
     var boxHidden = !box || box.style.display === "none";
@@ -440,18 +526,19 @@ BODY_SCRIPT = """<script id="cc-web-boot">
     if (bootClicked && boxHidden && !seenBox && !text) { return; }
     if (boxHidden && seenBox) {
       if (!bootWaitStart) { bootWaitStart = Date.now(); }
-      setStatus("正在启动游戏…", 1);
+      if (!window.__ccPriming) { setStatus("正在启动游戏…", 1); }
       if (Date.now() - bootWaitStart > BOOT_WAIT_TIMEOUT_MS) { finish(); }
       return;
     }
     if (!boxHidden) { seenBox = true; }
-    var ready = text.indexOf("Ready to start") === 0;
-    if (ready) {
-      hideSplash();
-      // 用户提前点过屏幕：就绪后自动接着启动，不逼他再点第二次
-      if (bootClicked && !started) { startGame(); }
+    // 预取运行时期间进度由 primeRuntime 报真实字节，别被 pygbag 的 0% 盖回去
+    if (window.__ccPriming) { return; }
+    // 运行时已就位：pygbag 还会在 0% 上停一会儿，别让用户再看见那个 0%
+    if (window.__ccCached) {
+      setStatus(mapText(text) || "正在启动运行环境…");
+      return;
     }
-    setStatus(mapText(text) || "正在初始化…", ready ? 1 : ratio);
+    setStatus(mapText(text) || "正在初始化…", ratio);
   }
   setInterval(tick, 150);
 

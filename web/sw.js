@@ -135,6 +135,21 @@
     return task;
   }
 
+  // 页面自己也在预取同一份运行时（为了显示真实字节进度）。
+  // 首访时缓存还没写进去，这里短暂等一下再查，避免 SW 与页面各下一份。
+  function lookup(cache, key, tries) {
+    return cache.match(key).then(function (hit) {
+      if (hit || tries <= 0) {
+        return hit;
+      }
+      return new Promise(function (resolve) {
+        setTimeout(resolve, 700);
+      }).then(function () {
+        return lookup(cache, key, tries - 1);
+      });
+    });
+  }
+
   self.addEventListener("fetch", function (event) {
     var request = event.request;
     if (request.method !== "GET") {
@@ -158,7 +173,7 @@
     var key = url.origin + url.pathname;
     event.respondWith(
       caches.open(CACHE).then(function (cache) {
-        return cache.match(key).then(function (hit) {
+        return lookup(cache, key, 3).then(function (hit) {
           if (hit) {
             return hit;
           }
