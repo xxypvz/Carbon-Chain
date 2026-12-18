@@ -125,6 +125,12 @@ body.cc-running { display: flex; align-items: center; justify-content: center; }
 #cc-splash.cc-ready .cc-status { color: #ffe08a; font-weight: 700; }
 #cc-splash .cc-hint { font-size: clamp(11px, 2.4vw, 13px); color: #8fa6c0;
   text-align: center; padding: 0 22px; max-width: 640px; }
+#cc-splash .cc-pct { font-size: clamp(11px, 2.2vw, 12px); color: #7d93ad;
+  min-height: 1.2em; text-align: center; }
+#cc-splash.cc-starting .cc-bar i { animation: ccFlow 1.05s ease-in-out infinite; }
+#cc-splash.cc-starting .cc-logo { animation: ccPulse 1.6s ease-in-out infinite; }
+@keyframes ccFlow { 0%, 100% { opacity: 0.4; } 50% { opacity: 1; } }
+@keyframes ccPulse { 0%, 100% { opacity: 0.82; } 50% { opacity: 1; } }
 #cc-tap { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
   z-index: 1000001; display: none; padding: 14px 26px; border-radius: 28px;
   background: rgba(10, 18, 32, 0.9); border: 1px solid #3d7ab8; color: #ffe08a;
@@ -152,7 +158,10 @@ BODY_HTML = """<div id="cc-splash">
   <div class="cc-sub">CARBON CHAIN · 化学主题贪吃蛇</div>
   <div class="cc-bar"><i id="cc-bar-fill"></i></div>
   <div class="cc-status" id="cc-status-text">正在初始化…</div>
-  <div class="cc-hint">首次进入要下载运行环境（约 20 MB），之后从缓存几秒即开</div>
+  <div class="cc-pct" id="cc-pct-text"></div>
+  <div class="cc-hint" id="cc-hint-text">
+    首次进入要下载运行环境（约 11 MB），下完就一直留在本机，之后几秒即开
+  </div>
 </div>
 <div id="cc-rotate">建议横屏游玩：旋转手机可获得更宽视野</div>
 <div id="cc-tap">点击屏幕开始游戏</div>
@@ -164,9 +173,12 @@ BODY_SCRIPT = """<script id="cc-web-boot">
   var splash = document.getElementById("cc-splash");
   var statusEl = document.getElementById("cc-status-text");
   var barEl = document.getElementById("cc-bar-fill");
+  var pctEl = document.getElementById("cc-pct-text");
+  var hintEl = document.getElementById("cc-hint-text");
   var fsBtn = document.getElementById("cc-fullscreen");
   var started = false;
   var seenBox = false;
+  var bootClicked = false;
   var bootWaitStart = 0;
 
   window.ccMarkReady = function () {
@@ -181,6 +193,9 @@ BODY_SCRIPT = """<script id="cc-web-boot">
 
   function setStatus(text, ratio) {
     if (text && statusEl) { statusEl.textContent = text; }
+    if (pctEl && typeof ratio === "number") {
+      pctEl.textContent = Math.max(0, Math.min(100, Math.round(ratio * 100))) + "%";
+    }
     if (typeof ratio === "number" && barEl) {
       var pct = Math.max(0, Math.min(100, Math.round(ratio * 100)));
       barEl.style.width = pct + "%";
@@ -202,12 +217,9 @@ BODY_SCRIPT = """<script id="cc-web-boot">
   function hideSplash() {
     // 运行时就绪后立刻让开：加��页不再挡住画布上的点击
     if (!splash || splash.classList.contains("cc-hide")) { return; }
-    splash.classList.add("cc-hide");
-    setTimeout(function () {
-      if (splash) { splash.style.display = "none"; }
-    }, 420);
-    var tap = document.getElementById("cc-tap");
-    if (tap) { tap.style.display = "block"; }
+    splash.classList.add("cc-ready");
+    setStatus("资源已就绪 · 点一下屏幕进入", 1);
+    if (hintEl) { hintEl.textContent = "点完直接进主菜单，不会再重新下载"; }
   }
   function gameCanvas() {
     var c = document.getElementById("canvas");
@@ -296,6 +308,15 @@ BODY_SCRIPT = """<script id="cc-web-boot">
   }
   prefetchRuntime();
 
+  // 复访：Service Worker 已经接管过，运行时都在本机缓存里，直接说清楚"这次不用下"
+  (function markCached() {
+    try {
+      if (!hintEl) { return; }
+      if (!navigator.serviceWorker || !navigator.serviceWorker.controller) { return; }
+      hintEl.textContent = "运行环境已在本机，这次不用下载，直接进入";
+    } catch (e) {}
+  })();
+
   // pygbag 的"Ready to start"是挂在 #infobox 这个提示框上的：
   // 点别处不会启动，必须让这个框收到一次 click。我们代劳这一次点击。
   var poking = false;
@@ -344,20 +365,19 @@ BODY_SCRIPT = """<script id="cc-web-boot">
   // 避免"点了没反应/怎么又重新加载"的错觉。
   function markStarting() {
     var tap = document.getElementById("cc-tap");
-    if (tap) {
-      tap.textContent = "正在进入游戏…";
-      tap.classList.add("cc-waiting");
-    }
+    if (tap) { tap.style.display = "none"; }
+    if (splash) { splash.classList.add("cc-starting"); }
+    setStatus("正在启动引擎…", 1);
+    if (hintEl) { hintEl.textContent = "正在解包并启动 Python 运行时，几秒就好"; }
   }
   function startGame() {
-    markStarting();
     pokeCanvas();
     if (pokeTimer) { return; }
     // 连点几次兜底：启动框偶尔在首帧前一闪而过
     var tries = 0;
     pokeTimer = setInterval(function () {
       tries += 1;
-      if (started || tries > 10) {
+      if (started || tries > 150) {
         clearInterval(pokeTimer);
         pokeTimer = null;
         return;
@@ -365,13 +385,18 @@ BODY_SCRIPT = """<script id="cc-web-boot">
       pokeCanvas();
     }, 400);
   }
-  window.addEventListener("pointerdown", function () {
-    if (poking) { return; }
-    if (!started) { startGame(); }
+  function beginBoot(ev) {
+    if (started || bootClicked) { return; }
+    if (ev && ev.target && ev.target.id === "cc-fullscreen") { return; }
+    bootClicked = true;
+    markStarting();
+    startGame();
+  }
+  window.addEventListener("pointerdown", function (ev) {
+    beginBoot(ev);
   }, true);
   document.addEventListener("keydown", function () {
-    if (poking || started) { return; }
-    startGame();
+    beginBoot(null);
   }, true);
   function mapText(raw) {
     var t = (raw || "").trim();
@@ -382,32 +407,48 @@ BODY_SCRIPT = """<script id="cc-web-boot">
     if (t.indexOf("installing") === 0) { return "正在准备运行环境…"; }
     return t;
   }
-  var BOOT_WAIT_TIMEOUT_MS = 45000;
+  var BOOT_WAIT_TIMEOUT_MS = 22000;
+  function pygbagText() {
+    var box = document.getElementById("infobox");
+    var status = document.getElementById("status");
+    var boxText = box ? (box.innerText || "").trim() : "";
+    if (boxText) { return boxText; }
+    return status ? (status.innerText || "").trim() : "";
+  }
+  function progressRatio() {
+    var bar = document.getElementById("progress");
+    if (bar && Number(bar.max) > 0) {
+      return Number(bar.value) / Number(bar.max);
+    }
+    return null;
+  }
+  // 两段式：点之前只报"下载/准备"；点之后换成"启动引擎/载入主菜单"，
+  // 让画面一直在动，不会出现"点了之后停住不动"的感觉。
   function tick() {
     if (started) { return; }
     if (window.__ccReady) { finish(); return; }
-    var bar = document.getElementById("progress");
-    var status = document.getElementById("status");
-    var box = document.getElementById("infobox");
-    var ratio = null;
-    if (bar && Number(bar.max) > 0) {
-      ratio = Number(bar.value) / Number(bar.max);
-    }
-    var boxText = box ? (box.innerText || "").trim() : "";
-    var statusText = status ? (status.innerText || "").trim() : "";
-    var boxHidden = !box || box.style.display === "none";
-    if (boxHidden && seenBox) {
+    var text = pygbagText();
+    var ratio = progressRatio();
+    var ready = text.indexOf("Ready to start") === 0;
+    if (bootClicked) {
       if (!bootWaitStart) { bootWaitStart = Date.now(); }
-      setStatus("正在启动游戏…", 1);
-      if (Date.now() - bootWaitStart > BOOT_WAIT_TIMEOUT_MS) { finish(); }
+      var waited = Date.now() - bootWaitStart;
+      // 还在下载/安装时点了，也照实显示下载进度，别谎报"正在启动"
+      if (!ready && ratio !== null && ratio < 0.999) {
+        setStatus(mapText(text) || "正在下载运行环境…", ratio);
+        return;
+      }
+      if (waited > BOOT_WAIT_TIMEOUT_MS) {
+        setStatus("正在载入主菜单…", 1);
+        if (hintEl) { hintEl.textContent = "第一次启动会慢一点，之后从本机缓存进入"; }
+      } else {
+        setStatus("正在启动引擎…", 1);
+      }
+      if (waited > BOOT_WAIT_TIMEOUT_MS + 15000) { finish(); }
       return;
     }
-    if (!boxHidden) { seenBox = true; }
-    var ready = boxText.indexOf("Ready to start") === 0;
-    if (splash) { splash.classList.toggle("cc-ready", ready); }
-    if (ready) { hideSplash(); }
-    setStatus(mapText(boxText) || mapText(statusText) || "正在初始化…",
-      ready ? 1 : ratio);
+    if (ready) { hideSplash(); return; }
+    setStatus(mapText(text) || "正在初始化…", ratio);
   }
   setInterval(tick, 150);
 
@@ -794,7 +835,7 @@ def postprocess_index(html: str, relay_url: str = "", self_host: bool = False) -
         "cc_input.js",
         "CC_DEFAULT_RELAY",
         "ccMarkReady",
-        "正在启动游戏",
+        "正在启动引擎",
     ):
         if marker not in out:
             raise ValueError(f"index.html 后处理缺失标记：{marker}")
