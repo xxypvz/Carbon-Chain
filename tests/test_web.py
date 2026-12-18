@@ -1424,6 +1424,19 @@ def test_build_web_postprocess_self_host_cdn_rewrites_runtime() -> None:
         build_web.postprocess_index(SAMPLE_PYGBAG_HTML, "", self_host=True)
 
 
+def test_service_worker_passes_through_script_files() -> None:
+    """SW 只能重建 .wasm/.data；若连 main.js 也重建，MIME 会变 octet-stream，
+    浏览器按 ES module 加载时直接拒绝，游戏永远停在 Downloading 0%。"""
+    sw_path = Path(__file__).resolve().parents[1] / "web" / "sw.js"
+    sw = sw_path.read_text(encoding="utf-8")
+    assert "carbon-chain-runtime-v3" in sw
+    # 非大二进制必须在 fetch 监听里直接放行
+    assert "if (!wantsGz(url)) {" in sw
+    # 重建响应时按扩展名给对 MIME，不能再统一给 octet-stream
+    assert 'return "application/wasm";' in sw
+    assert 'return "text/javascript";' in sw
+
+
 def test_build_web_mirror_and_copy_cdn_files(tmp_path: Path) -> None:
     build_web = load_build_web()
     serve = load_serve_web()
@@ -1496,7 +1509,13 @@ def test_build_web_mirror_and_copy_cdn_files(tmp_path: Path) -> None:
     build_web.copy_cdn(cache, out_dir, files)
     assert not stale.exists()
     for rel in files:
-        copied = (out_dir / "cdn" / rel).read_bytes()
+        # pygbag 以 cdn/<版本>/ 为基址拼索引与轮子，所以不带版本目录的文件要补上
+        target_rel = (
+            rel
+            if rel.startswith(f"{build_web.PYGBAG_VERSION}/")
+            else f"{build_web.PYGBAG_VERSION}/{rel}"
+        )
+        copied = (out_dir / "cdn" / target_rel).read_bytes()
         if rel == build_web.CPYTHONRC_REL:
             copied_text = copied.decode("utf-8")
             assert copied_text.startswith("import os\n")
@@ -1510,6 +1529,12 @@ def test_build_web_mirror_and_copy_cdn_files(tmp_path: Path) -> None:
             assert copied_text != (cache / rel).read_bytes().decode("utf-8")
         else:
             assert copied == (cache / rel).read_bytes()
+
+    # 回归保护：包索引必须落在 cdn/<版本>/ 下，否则 pygbag 会 404 然后
+    # 报 "PyMain: BrowserFS not found"，整个游戏起不来。
+    index_name = f"index-{build_web.PYGBAG_VERSION}-{build_web.PY_ABI}.json"
+    assert (out_dir / "cdn" / build_web.PYGBAG_VERSION / index_name).is_file()
+    assert not (out_dir / "cdn" / index_name).exists()
 
     # 索引缺少 pygame 条目：报错（允许上层回退远程 CDN）
     bad_cache = tmp_path / "bad_cache"

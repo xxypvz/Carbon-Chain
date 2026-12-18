@@ -1,12 +1,15 @@
 /* 《碳链》网页版缓存脚本。
-   目的：① 第一次访问把运行时（cdn/ 下的 wasm、data、pyodide）落到本地缓存，
+   目的：① 第一次访问把运行时（cdn/ 下的 wasm、data）落到本地缓存，
    之后再打开秒进；② GitHub Pages 不压缩 wasm/data，这里改拉构建时生成的
    .gz 副本，用 DecompressionStream 解开，首屏下载量降到约三分之一。
-   策略：同源 cdn/ 走 cache-first（命中直接返回，未命中请求后回填）；
-   其余请求（页面本身、http 接口）原样走网络，避免把旧页面钉死。 */
+
+   注意：只拦 .wasm / .data 这两个大二进制。
+   其它文件（main.js、pythons.js、索引 json、pygame 轮子）一律原样走网络——
+   之前把它们也重建成 Response，MIME 被写成 application/octet-stream，
+   而 main.js 是 ES module，浏览器会直接拒绝加载，游戏卡在 Downloading 0%。 */
 (function () {
   "use strict";
-  var CACHE = "carbon-chain-runtime-v2";
+  var CACHE = "carbon-chain-runtime-v3";
   var PREFIX = "cdn/";
 
   self.addEventListener("install", function (event) {
@@ -34,13 +37,32 @@
     return url.pathname.indexOf(PREFIX) !== -1;
   }
 
-  // 只有这两类大二进制在构建时会额外产出 .gz，其它文件照常直连
+  // 只有这两类大二进制在构建时会额外产出 .gz
   function wantsGz(url) {
     return /\.(wasm|data)$/.test(url.pathname);
   }
 
-  function contentFor(url) {
-    return /\.wasm$/.test(url.pathname) ? "application/wasm" : "application/octet-stream";
+  function mimeFor(url) {
+    var p = url.pathname;
+    if (/\.wasm$/.test(p)) {
+      return "application/wasm";
+    }
+    if (/\.js$/.test(p) || /\.mjs$/.test(p)) {
+      return "text/javascript";
+    }
+    if (/\.json$/.test(p)) {
+      return "application/json";
+    }
+    if (/\.py$/.test(p)) {
+      return "text/plain; charset=utf-8";
+    }
+    if (/\.html$/.test(p)) {
+      return "text/html; charset=utf-8";
+    }
+    if (/\.ogg$/.test(p)) {
+      return "audio/ogg";
+    }
+    return "application/octet-stream";
   }
 
   // 解 gzip：优先 DecompressionStream（Chrome/Edge 80+、Safari 16.4+）
@@ -60,9 +82,6 @@
 
   // 先试 .gz（省流量），失败再退回原文件，保证功能不因压缩缺失而挂掉
   function fetchRuntime(request, url) {
-    if (!wantsGz(url)) {
-      return fetch(request);
-    }
     return fetch(url.pathname + ".gz", { cache: "no-cache" })
       .then(function (response) {
         if (!response || !response.ok) {
@@ -77,7 +96,7 @@
         return new Response(buffer, {
           status: 200,
           headers: {
-            "Content-Type": contentFor(url),
+            "Content-Type": mimeFor(url),
             "Content-Length": String(buffer.byteLength)
           }
         });
@@ -130,6 +149,10 @@
     if (!isRuntime(url)) {
       return;
     }
+    // 小文件交给浏览器自己的 HTTP 缓存：重建响应会把 ES module 的 MIME 弄错
+    if (!wantsGz(url)) {
+      return;
+    }
     // 用「同源 + 路径」当缓存键：预热与 pygbag 的真实请求 header 未必一致，
     // 直接拿 request 当 key 会命中不了，导致同一份又下一次。
     var key = url.origin + url.pathname;
@@ -141,7 +164,7 @@
           }
           return shareRuntime(request, url).then(function (buffer) {
             var headers = {
-              "Content-Type": contentFor(url)
+              "Content-Type": mimeFor(url)
             };
             if (buffer) {
               headers["Content-Length"] = String(buffer.byteLength);

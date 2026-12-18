@@ -149,7 +149,7 @@ body.cc-running { display: flex; align-items: center; justify-content: center; }
   border: 1px solid rgba(140, 196, 246, 0.55); color: #dcecff; display: none;
   font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
   font-size: 13px; cursor: pointer; }
-body.cc-running #cc-fullscreen { display: block; }
+#cc-fullscreen { display: block; }
 #cc-fullscreen.cc-on { opacity: 0.45; }
 </style>"""
 
@@ -217,9 +217,13 @@ BODY_SCRIPT = """<script id="cc-web-boot">
   function hideSplash() {
     // 运行时就绪后立刻让开：加��页不再挡住画布上的点击
     if (!splash || splash.classList.contains("cc-hide")) { return; }
-    splash.classList.add("cc-ready");
-    setStatus("资源已就绪 · 点一下屏幕进入", 1);
-    if (hintEl) { hintEl.textContent = "点完直接进主菜单，不会再重新下载"; }
+    // 让开：启动页不透明会盖住 pygbag 自己的启动进度，必须退出画面
+    splash.classList.add("cc-hide");
+    setTimeout(function () {
+      if (splash) { splash.style.display = "none"; }
+    }, 420);
+    var tap = document.getElementById("cc-tap");
+    if (tap) { tap.style.display = "block"; }
   }
   function gameCanvas() {
     var c = document.getElementById("canvas");
@@ -365,10 +369,10 @@ BODY_SCRIPT = """<script id="cc-web-boot">
   // 避免"点了没反应/怎么又重新加载"的错觉。
   function markStarting() {
     var tap = document.getElementById("cc-tap");
-    if (tap) { tap.style.display = "none"; }
-    if (splash) { splash.classList.add("cc-starting"); }
-    setStatus("正在启动引擎…", 1);
-    if (hintEl) { hintEl.textContent = "正在解包并启动 Python 运行时，几秒就好"; }
+    if (tap) {
+      tap.textContent = "正在启动引擎…";
+      tap.style.display = "block";
+    }
   }
   function startGame() {
     pokeCanvas();
@@ -407,7 +411,7 @@ BODY_SCRIPT = """<script id="cc-web-boot">
     if (t.indexOf("installing") === 0) { return "正在准备运行环境…"; }
     return t;
   }
-  var BOOT_WAIT_TIMEOUT_MS = 22000;
+  var BOOT_WAIT_TIMEOUT_MS = 45000;
   function pygbagText() {
     var box = document.getElementById("infobox");
     var status = document.getElementById("status");
@@ -422,33 +426,25 @@ BODY_SCRIPT = """<script id="cc-web-boot">
     }
     return null;
   }
-  // 两段式：点之前只报"下载/准备"；点之后换成"启动引擎/载入主菜单"，
-  // 让画面一直在动，不会出现"点了之后停住不动"的感觉。
   function tick() {
     if (started) { return; }
     if (window.__ccReady) { finish(); return; }
     var text = pygbagText();
     var ratio = progressRatio();
-    var ready = text.indexOf("Ready to start") === 0;
-    if (bootClicked) {
+    var box = document.getElementById("infobox");
+    var boxHidden = !box || box.style.display === "none";
+    // 刚点完、引擎还没回话：不要显示 0% 这种假进度，容易看成卡死
+    if (bootClicked && boxHidden && !seenBox && !text) { return; }
+    if (boxHidden && seenBox) {
       if (!bootWaitStart) { bootWaitStart = Date.now(); }
-      var waited = Date.now() - bootWaitStart;
-      // 还在下载/安装时点了，也照实显示下载进度，别谎报"正在启动"
-      if (!ready && ratio !== null && ratio < 0.999) {
-        setStatus(mapText(text) || "正在下载运行环境…", ratio);
-        return;
-      }
-      if (waited > BOOT_WAIT_TIMEOUT_MS) {
-        setStatus("正在载入主菜单…", 1);
-        if (hintEl) { hintEl.textContent = "第一次启动会慢一点，之后从本机缓存进入"; }
-      } else {
-        setStatus("正在启动引擎…", 1);
-      }
-      if (waited > BOOT_WAIT_TIMEOUT_MS + 15000) { finish(); }
+      setStatus("正在启动游戏…", 1);
+      if (Date.now() - bootWaitStart > BOOT_WAIT_TIMEOUT_MS) { finish(); }
       return;
     }
-    if (ready) { hideSplash(); return; }
-    setStatus(mapText(text) || "正在初始化…", ratio);
+    if (!boxHidden) { seenBox = true; }
+    var ready = text.indexOf("Ready to start") === 0;
+    if (ready) { hideSplash(); }
+    setStatus(mapText(text) || "正在初始化…", ready ? 1 : ratio);
   }
   setInterval(tick, 150);
 
@@ -735,8 +731,13 @@ def copy_cdn(cache_dir: Path, out_dir: Path, files: list[str]) -> None:
     if root.exists():
         shutil.rmtree(root)
     for rel in files:
+        # pygbag 运行时把基址设成 cdn/<版本>/，再去拼 index-*.json 与 cp312/*.whl。
+        # 官方 CDN 把索引和轮子放在 cdn/ 根，直接照抄会 404，统一补上版本目录。
+        target_rel = (
+            rel if rel.startswith(f"{PYGBAG_VERSION}/") else f"{PYGBAG_VERSION}/{rel}"
+        )
         src = cache_dir / rel
-        dst = root / rel
+        dst = root / target_rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         if rel == CPYTHONRC_REL:
             text = src.read_bytes().decode("utf-8")
