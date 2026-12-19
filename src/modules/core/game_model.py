@@ -3557,6 +3557,10 @@ class GameModel:
         free = self._free_cells()
         head = self.segments[0]
         min_dist = int(op_cfg.get("spawn_distance", 8))
+        if self.online_role is not None:
+            # 联机里敌人蛇更快，出生点要比单机更远，否则一进场就贴脸
+            online_cfg = self.cfg.get("online", {})
+            min_dist = max(min_dist, int(online_cfg.get("opponent_spawn_distance", 12)))
         far = [c for c in free if abs(c[0] - head.x) + abs(c[1] - head.y) >= min_dist]
         far = far or free
         if not far:
@@ -5618,7 +5622,12 @@ class GameModel:
         self.pending_bursts = []
         head = self.segments[0]
         rx = self.cols - 1 - head.x
-        rival_segs = [Segment(rx + i, head.y) for i in range(self.length)]
+        # 对手蛇不要和我在同一水平线上头对头：两人开局都不操作时会在两三秒内
+        # 撞在一起，玩家还没反应过来就进复活考核。放到镜像的另一行，留出反应时间。
+        ry = self.rows - 1 - head.y
+        if ry == head.y:
+            ry = head.y + 4 if head.y + 4 < self.rows else max(0, head.y - 4)
+        rival_segs = [Segment(rx + i, ry) for i in range(self.length)]
         self.rival = RivalSnake(segments=rival_segs, direction=DIR_LEFT)
         mcfg = self.cfg.get("medium", {})
         count = self._scaled_count(mcfg.get("obstacle_count", 12))
@@ -5789,6 +5798,11 @@ class GameModel:
             if self.opponent_respawn_timer <= 0.0:
                 delay = 0.8 if self._spawn_opponent() else 0.5
                 self.opponent_respawn_timer = delay
+        # 开局宽限：敌人蛇移动间隔只有 0.15 秒，比玩家快得多；一进场就扑上来
+        # 会让玩家来不及做任何操作就被判定撞对手。宽限期内它们原地不动。
+        grace = float(cfg.get("opponent_grace_seconds", 2.5))
+        if self.time < grace:
+            return
         interval = self.opponent_interval
         op_cfg = self.cfg["opponent"]
         grow_interval = max(1e-6, float(op_cfg.get("grow_interval", 7.0)))

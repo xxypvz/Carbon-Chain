@@ -302,8 +302,9 @@ def test_r4_online_opponents_are_synced_to_guest_snapshot() -> None:
         mode="online",
         online_role="guest",
     )
-    # 推进一拍，确认敌人蛇会自己移动
+    # 推进一拍，确认敌人蛇会自己移动（开局宽限期内敌人蛇不动，先跳过宽限）
     before = [list(op.cells) for op in host.opponents]
+    host.time = float(settings["online"].get("opponent_grace_seconds", 2.5)) + 0.1
     host.rival.move_acc = -1.0  # type: ignore[union-attr]
     host.update(1.0)
     after = [list(op.cells) for op in host.opponents]

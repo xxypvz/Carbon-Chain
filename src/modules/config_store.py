@@ -1274,6 +1274,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         # 联机里的智能敌人蛇数量（房主端模拟并同步给加入者）
         "opponent_count": 2,
         "opponent_max": 4,
+        # 敌人蛇出生距离（曼哈顿格数）与开局静止宽限（秒）
+        "opponent_spawn_distance": 12,
+        "opponent_grace_seconds": 2.5,
     },
 }
 

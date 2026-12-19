@@ -436,9 +436,11 @@ def test_online_init_is_symmetric_and_has_no_single_player_content() -> None:
     assert (model.cols, model.rows) == (72, 46)
     rival = model.rival
     assert rival is not None
-    # 两条同长蛇对角镜像：房主在左朝右，对手在右朝左
+    # 两条同长蛇镜像：房主在左朝右，对手在右朝左；对手错开一行避免开局对撞
     assert len(rival.segments) == model.length == model._initial_length
-    assert (rival.head.x, rival.head.y) == (model.cols - 1 - model.head.x, model.head.y)
+    assert rival.head.x == model.cols - 1 - model.head.x
+    assert rival.head.y != model.head.y
+    assert 0 <= rival.head.y < model.rows
     assert rival.direction == (-1, 0) and model.direction == (1, 0)
     assert [s.x for s in model.segments] == [
         model.head.x - i for i in range(model.length)
@@ -521,11 +523,11 @@ def test_online_host_steps_and_snapshot_swaps_view() -> None:
     rival = host.rival
     assert rival is not None
     hx, hy = host.head.x, host.head.y
-    rx = rival.head.x
+    rx, ry = rival.head.x, rival.head.y
     for _ in range(3):
         step_both_once(host)
     assert (host.head.x, host.head.y) == (hx + 3, hy)
-    assert (rival.head.x, rival.head.y) == (rx - 3, hy)
+    assert (rival.head.x, rival.head.y) == (rx - 3, ry)
     assert [s.x for s in host.segments] == [hx + 3, hx + 2, hx + 1, hx]
     assert [s.x for s in rival.segments] == [rx - 3, rx - 2, rx - 1, rx]
 
