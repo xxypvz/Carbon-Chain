@@ -1,16 +1,21 @@
 /* 《碳链》网页版缓存脚本。
-   目的：① 第一次访问把运行时（cdn/ 下的 wasm、data）落到本地缓存，
-   之后再打开秒进；② GitHub Pages 不压缩 wasm/data，这里改拉构建时生成的
-   .gz 副本，用 DecompressionStream 解开，首屏下载量降到约三分之一。
+   目的：
+   ① 第一次访问把运行时（cdn/ 下的 wasm、data、引擎 js、pygame 轮子）与游戏包
+      （carbon_chain.tar.gz）落到本地缓存，之后再打开秒进——复访不再重下 3.9 MB；
+   ② GitHub Pages 不压缩任何文件（wasm/data/js 全原样下发），这里改拉构建时
+      生成的 .gz 副本，用 DecompressionStream 解开，首屏下载量降到约三分之一；
+   ③ 页面预热（index.html 的 primeRuntime）与 pygbag 的真实请求共用同一份缓存：
+      预热开始/结束会给 SW 发消息，SW 未命中时等它写完再读，慢网首访不会再出现
+      SW 和页面各下一份 4.5 MB .gz 的重复下载。
 
-   注意：只拦 .wasm / .data 这两个大二进制。
-   其它文件（main.js、pythons.js、索引 json、pygame 轮子）一律原样走网络——
-   之前把它们也重建成 Response，MIME 被写成 application/octet-stream，
-   而 main.js 是 ES module，浏览器会直接拒绝加载，游戏卡在 Downloading 0%。 */
+   注意：重建响应时必须按扩展名给对 MIME——main.js 是 ES module，
+   之前统一给 application/octet-stream 会被浏览器拒绝加载，游戏卡在 Downloading 0%。 */
 (function () {
   "use strict";
-  var CACHE = "carbon-chain-runtime-v3";
+  var CACHE = "carbon-chain-runtime-v4";
   var PREFIX = "cdn/";
+  // 页面预热消息最多等这么久（毫秒）：之后再没动静就自己去下载，别永久卡住
+  var PRIME_WAIT_MS = 120000;
 
   self.addEventListener("install", function (event) {
     self.skipWaiting();
@@ -34,12 +39,36 @@
     if (url.origin !== self.location.origin) {
       return false;
     }
-    return url.pathname.indexOf(PREFIX) !== -1;
+    var p = url.pathname;
+    // 页面预热自己拉的 .gz 直通：不能把它当成运行时文件再套一层缓存
+    if (/\.gz$/.test(p)) {
+      return false;
+    }
+    if (p.indexOf("cdn/") !== -1) {
+      return true;
+    }
+    // 页面桥接脚本带 ?v= 指纹，复访直接吃缓存
+    return /\/cc_(net|input)\.js$/.test(p);
   }
 
-  // 只有这两类大二进制在构建时会额外产出 .gz
-  function wantsGz(url) {
+  // 预热只负责 wasm/data 这两个大文件；.js 不等预热，否则会被拖成串行
+  function isPrimeTarget(url) {
     return /\.(wasm|data)$/.test(url.pathname);
+  }
+
+  // 这几类在构建时会额外产出 .gz：.wasm/.data 是二进制大头，.js 是 pygbag 引擎
+  // （main.js 850 KB、pythons.js 69 KB，GitHub Pages 不压缩 JS）。
+  // 只限 cdn/ 下的文件：cc_net.js/cc_input.js 很小且没有 .gz 副本。
+  function wantsGz(url) {
+    return (
+      url.pathname.indexOf(PREFIX) !== -1 &&
+      /\.(wasm|data|js)$/.test(url.pathname)
+    );
+  }
+
+  // 游戏包：URL 里带构建指纹（carbon_chain.tar.gz?v=xxxx），换包后缓存键自然失效
+  function isGamePackage(url) {
+    return /\/carbon_chain\.tar\.gz$/.test(url.pathname);
   }
 
   function mimeFor(url) {
@@ -106,8 +135,7 @@
       });
   }
 
-  // 同一个运行时文件常被两边同时要（页面预热 + pygbag 启动），合并成一次下载，
-  // 否则首访会白下一份 4 MB 级的 .gz。
+  // 同一个运行时文件常被两边同时要（页面预热 + pygbag 启动），合并成一次下载
   var inflight = Object.create(null);
 
   function shareRuntime(request, url) {
@@ -135,17 +163,150 @@
     return task;
   }
 
-  // 页面自己也在预取同一份运行时（为了显示真实字节进度）。
-  // 首访时缓存还没写进去，这里短暂等一下再查，避免 SW 与页面各下一份。
-  function lookup(cache, key, tries) {
+  // 页面预热（primeRuntime）负责下载 .wasm/.data 的 .gz 并写入本缓存；
+  // 它开始时和结束时各发一条消息。SW 未命中时先等预热结束再查一次，
+  // 避免慢网首访 SW 与页面各下一份 4.5 MB 的 .gz（实测会多下 8.8 MB）。
+  var primeState = 0; // 0=没有预热信号 1=预热中 2=预热结束
+  var primeWaiters = [];
+
+  function primeDone() {
+    return new Promise(function (resolve) {
+      var timer = setTimeout(function () {
+        resolve();
+      }, PRIME_WAIT_MS);
+      primeWaiters.push(function () {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
+
+  self.addEventListener("message", function (event) {
+    var data = event.data || {};
+    if (data.type === "cc-prime-start") {
+      primeState = 1;
+    } else if (data.type === "cc-prime-done") {
+      primeState = 2;
+      primeWaiters.splice(0).forEach(function (fn) {
+        fn();
+      });
+    }
+  });
+
+  // 没有预热信号的旧页面：短暂轮询一会儿缓存再放弃
+  function lookupLegacy(cache, key, tries) {
     return cache.match(key).then(function (hit) {
       if (hit || tries <= 0) {
         return hit;
       }
       return new Promise(function (resolve) {
-        setTimeout(resolve, 700);
+        setTimeout(resolve, 500);
       }).then(function () {
-        return lookup(cache, key, tries - 1);
+        return lookupLegacy(cache, key, tries - 1);
+      });
+    });
+  }
+
+  function waitPrime(cache, key) {
+    if (primeState === 1) {
+      return primeDone().then(function () {
+        return cache.match(key);
+      });
+    }
+    if (primeState === 2) {
+      return cache.match(key);
+    }
+    return lookupLegacy(cache, key, 3);
+  }
+
+  function runtimeResponse(request, url, cache, key) {
+    var headers = { "Content-Type": mimeFor(url) };
+    return shareRuntime(request, url).then(function (buffer) {
+      if (buffer) {
+        headers["Content-Length"] = String(buffer.byteLength);
+      }
+      var response = buffer
+        ? new Response(buffer, { status: 200, headers: headers })
+        : new Response("", { status: 404 });
+      if (response.status === 200) {
+        cache.put(key, response.clone()).catch(function () {});
+      }
+      return response;
+    });
+  }
+
+  // 小文件（pygame 轮子、索引 json、cpythonrc.py 等）直接缓存服务器原始响应，
+  // 保留它自己的 Content-Type / Content-Encoding，不复刻 MIME 陷阱
+  function fetchOriginal(request, cache, key) {
+    return fetch(request)
+      .then(function (response) {
+        if (response && response.ok) {
+          cache.put(key, response.clone()).catch(function () {});
+        }
+        return response;
+      })
+      .catch(function () {
+        return new Response("", { status: 504 });
+      });
+  }
+
+  function handleRuntime(request, url) {
+    // 用「同源 + 路径」当缓存键：预热与 pygbag 的真实请求 header 未必一致，
+    // 直接拿 request 当 key 会命中不了
+    var key = url.origin + url.pathname;
+    return caches.open(CACHE).then(function (cache) {
+      return cache.match(key).then(function (hit) {
+        if (hit) {
+          return hit;
+        }
+        if (wantsGz(url)) {
+          if (!isPrimeTarget(url)) {
+            return runtimeResponse(request, url, cache, key);
+          }
+          return waitPrime(cache, key).then(function (hit2) {
+            // 预热刚写完缓存：直接返回（从缓存里取出来的响应不可直接再用响应体，clone 一次）
+            if (hit2) {
+              return hit2;
+            }
+            return runtimeResponse(request, url, cache, key);
+          });
+        }
+        return fetchOriginal(request, cache, key);
+      });
+    });
+  }
+
+  // 同一路径的旧版本条目（旧构建指纹的 tar / 旧 ?v= 的 cc_*.js）顺手删掉
+  function pruneOld(cache, currentUrl, pathname) {
+    cache
+      .keys()
+      .then(function (keys) {
+        keys.forEach(function (req) {
+          try {
+            var u = new URL(req.url);
+            if (u.pathname === pathname && req.url !== currentUrl) {
+              cache.delete(req).catch(function () {});
+            }
+          } catch (e) {}
+        });
+      })
+      .catch(function () {});
+  }
+
+  function handleGamePackage(request, url) {
+    var full = url.origin + url.pathname + url.search;
+    return caches.open(CACHE).then(function (cache) {
+      return cache.match(full).then(function (hit) {
+        if (hit) {
+          return hit;
+        }
+        return fetch(request).then(function (response) {
+          if (response && response.ok) {
+            cache.put(full, response.clone()).catch(function () {});
+            pruneOld(cache, full, url.pathname);
+          }
+          return response;
+        });
       });
     });
   }
@@ -161,39 +322,15 @@
     } catch (e) {
       return;
     }
-    if (!isRuntime(url)) {
+    if (url.origin !== self.location.origin) {
       return;
     }
-    // 小文件交给浏览器自己的 HTTP 缓存：重建响应会把 ES module 的 MIME 弄错
-    if (!wantsGz(url)) {
+    if (isRuntime(url)) {
+      event.respondWith(handleRuntime(request, url));
       return;
     }
-    // 用「同源 + 路径」当缓存键：预热与 pygbag 的真实请求 header 未必一致，
-    // 直接拿 request 当 key 会命中不了，导致同一份又下一次。
-    var key = url.origin + url.pathname;
-    event.respondWith(
-      caches.open(CACHE).then(function (cache) {
-        return lookup(cache, key, 3).then(function (hit) {
-          if (hit) {
-            return hit;
-          }
-          return shareRuntime(request, url).then(function (buffer) {
-            var headers = {
-              "Content-Type": mimeFor(url)
-            };
-            if (buffer) {
-              headers["Content-Length"] = String(buffer.byteLength);
-            }
-            var response = buffer
-              ? new Response(buffer, { status: 200, headers: headers })
-              : new Response("", { status: 404 });
-            if (response.status === 200) {
-              cache.put(key, response.clone()).catch(function () {});
-            }
-            return response;
-          });
-        });
-      })
-    );
+    if (isGamePackage(url)) {
+      event.respondWith(handleGamePackage(request, url));
+    }
   });
 })();

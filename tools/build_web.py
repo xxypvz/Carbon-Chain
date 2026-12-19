@@ -79,6 +79,23 @@ def web_version() -> str:
     return digest.hexdigest()[:8]
 
 
+def build_version(pygbag_out: Path) -> str:
+    """构建指纹：网页脚本或游戏包任一变化都会换号。
+
+    游戏包 URL 带上它（carbon_chain.tar.gz?v=xxxx），Service Worker 的
+    缓存键随之失效，玩家更新后不会读到上一版的旧包。
+    """
+    digest = hashlib.sha1()
+    digest.update(web_version().encode("ascii"))
+    for name in ("carbon_chain.apk", "carbon_chain.tar.gz"):
+        path = pygbag_out / name
+        try:
+            digest.update(path.read_bytes())
+        except OSError:
+            digest.update(name.encode("ascii"))
+    return digest.hexdigest()[:8]
+
+
 WEB_STYLE = """<style id="cc-web-style">
 html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
   /* 画布按比例居中，两侧多出来的边用游戏同款暗紫 + 星点，避免"黑框"割裂感 */
@@ -422,6 +439,19 @@ BODY_SCRIPT = """<script id="cc-web-boot">
       return Promise.resolve(null);
     }
   }
+  // 告诉 Service Worker 预热开始/结束：SW 缓存未命中时先等这份预热写完再读，
+  // 慢网首访就不会出现"页面下一份、SW 又下一份"的重复流量（实测多下 8.8 MB）。
+  function ccTellSW(type) {
+    try {
+      if (!("serviceWorker" in navigator)) { return; }
+      var msg = { type: type };
+      var ctrl = navigator.serviceWorker.controller;
+      if (ctrl) { ctrl.postMessage(msg); return; }
+      navigator.serviceWorker.ready.then(function (reg) {
+        if (reg.active) { reg.active.postMessage(msg); }
+      }).catch(function () {});
+    } catch (e) {}
+  }
   function primeRuntime() {
     try {
       if (!window.caches || !("serviceWorker" in navigator)) { return; }
@@ -430,10 +460,11 @@ BODY_SCRIPT = """<script id="cc-web-boot">
       ccT0 = Date.now();
       window.__ccPriming = true;
       setStatus("正在连接服务器…");
+      ccTellSW("cc-prime-start");
       var ready = navigator.serviceWorker.ready;
       var guard = new Promise(function (res) { setTimeout(res, 8000); });
       Promise.race([ready, guard])
-        .then(function () { return caches.open("carbon-chain-runtime-v3"); })
+        .then(function () { return caches.open("carbon-chain-runtime-v4"); })
         .then(function (cache) {
           var wasm = base + "cpython312/main.wasm";
           var data = base + "cpython312/main.data";
@@ -461,6 +492,7 @@ BODY_SCRIPT = """<script id="cc-web-boot">
         .catch(function () {})
         .then(function () {
           window.__ccPriming = false;
+          ccTellSW("cc-prime-done");
           // 运行时已就位（命中缓存或刚下完）：pygbag 自己的进度还会停在 0%，
           // 这时候不要再把 0% 摆出来，直接说"正在启动运行环境"
           if (ccHits >= 2) {
@@ -476,6 +508,7 @@ BODY_SCRIPT = """<script id="cc-web-boot">
         });
     } catch (e) {
       window.__ccPriming = false;
+      ccTellSW("cc-prime-done");
     }
   }
   primeRuntime();
@@ -876,6 +909,8 @@ def run_pygbag(stage: Path, icon: Path, title: str = APP_TITLE) -> Path:
     ]
     env = dict(os.environ)
     env.setdefault("PYTHONIOENCODING", "utf-8")
+    # 仓库根的 pygbag.ini 带中文注释；中文 Windows 上 pygbag 默认按 GBK 读它会炸
+    env.setdefault("PYTHONUTF8", "1")
     proc = subprocess.run(
         cmd,
         cwd=str(ROOT),
@@ -1002,15 +1037,23 @@ PYGPI_SNIPPET = """    # cc_self_host_cdn: pep0723 wheels from the same-origin c
 """
 
 
-def postprocess_index(html: str, relay_url: str = "", self_host: bool = False) -> str:
+def postprocess_index(
+    html: str, relay_url: str = "", self_host: bool = False, build_id: str = ""
+) -> str:
     """后处理 pygbag 的 index.html：中文标题、加载页、横屏提示、全屏、中继注入。
 
     self_host=True 时把 pygbag 运行时与 pep0723 依赖改为同源 cdn/ 相对路径，
     去掉未使用的 xterm 终端模块并注入 PYGPI，使首次加载不再依赖外网 CDN。
+    游戏包的引用会带上构建指纹（?v=build_id），Service Worker 换包即失效。
     """
     relay = normalize_relay_url(relay_url)
     out = re.sub(r"<html[^>]*>", '<html lang="zh-CN">', html, count=1)
     out = re.sub(r"<title>.*?</title>", f"<title>{APP_TITLE}</title>", out, count=1)
+    tar_ver = build_id or web_version()
+    if '"carbon_chain.tar.gz"' in out:
+        out = out.replace('"carbon_chain.tar.gz"', f'"carbon_chain.tar.gz?v={tar_ver}"')
+        if f'platform.fopen("carbon_chain.tar.gz?v={tar_ver}", "rb")' not in out:
+            raise ValueError("index.html 的 carbon_chain.tar.gz 引用未能注入版本号")
     viewport_pair = re.compile(
         r'<meta name="viewport"[^>]*>\s*<meta name="viewport"[^>]*>'
     )
@@ -1051,13 +1094,13 @@ def postprocess_index(html: str, relay_url: str = "", self_host: bool = False) -
         # 但"首次安装"（此前页面没有 SW 接管）必须跳过：那一次刷新会让浏览器
         # 把 11 MB 运行时和 WASM 编译重做一遍，手机上白白多等几十秒——
         # 而这正是"点了很久才自己进去"的主要来源。
-        'var ccFirst = !navigator.serviceWorker.controller;'
+        "var ccFirst = !navigator.serviceWorker.controller;"
         'try { if (!sessionStorage.getItem("cc-sw-v")) {'
         'navigator.serviceWorker.addEventListener("controllerchange", function () {'
         'if (sessionStorage.getItem("cc-sw-v")) { return; }'
         'sessionStorage.setItem("cc-sw-v", "1");'
-        'if (ccFirst) { return; }'
-        'location.reload(); }); } }'
+        "if (ccFirst) { return; }"
+        "location.reload(); }); } }"
         "catch (e) {}"
         "}"
         "</script>",
@@ -1120,12 +1163,15 @@ def build_web(
             )
             mirror_files = []
     pygbag_out = run_pygbag(STAGE_DIR, ICON_PATH, title)
+    build_id = build_version(pygbag_out)
     if OUT_DIR.exists():
         shutil.rmtree(OUT_DIR)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     index_html = (pygbag_out / "index.html").read_text(encoding="utf-8")
     (OUT_DIR / "index.html").write_text(
-        postprocess_index(index_html, relay, self_host=bool(mirror_files)),
+        postprocess_index(
+            index_html, relay, self_host=bool(mirror_files), build_id=build_id
+        ),
         encoding="utf-8",
     )
     for item in pygbag_out.iterdir():
@@ -1144,20 +1190,22 @@ def build_web(
 
 
 def gz_runtime(out_dir: Path, min_bytes: int = 512 * 1024) -> list[str]:
-    """给运行时大文件生成 .gz 副本。
+    """给运行时文件生成 .gz 副本。
 
-    GitHub Pages 不会压缩 application/wasm 与二进制数据，12.8 MB 的 cpython wasm
-    原样下发；Service Worker 抓到请求后改拉 .gz 并用 DecompressionStream 解开，
-    首屏下载量大约降到三分之一。
+    GitHub Pages 不会压缩任何文件：12.8 MB 的 cpython wasm、6.7 MB 的 main.data
+    和 850 KB 的 pygbag 引擎 main.js 都原样下发；Service Worker 抓到请求后改拉
+    .gz 并用 DecompressionStream 解开，首屏下载量大约降到三分之一。
+    .js 另设较小门槛（16 KB），只挑 main.js、pythons.js 这类引擎脚本。
     """
     made: list[str] = []
     cdn = out_dir / "cdn"
     if not cdn.is_dir():
         return made
     for path in sorted(cdn.rglob("*")):
-        if not path.is_file() or path.suffix not in (".wasm", ".data"):
+        if not path.is_file() or path.suffix not in (".wasm", ".data", ".js"):
             continue
-        if path.stat().st_size < min_bytes:
+        limit = 16 * 1024 if path.suffix == ".js" else min_bytes
+        if path.stat().st_size < limit:
             continue
         target = path.with_name(path.name + ".gz")
         with (
@@ -1165,7 +1213,7 @@ def gz_runtime(out_dir: Path, min_bytes: int = 512 * 1024) -> list[str]:
             gzip.GzipFile(
                 filename="",
                 mode="wb",
-                compresslevel=6,
+                compresslevel=9,
                 fileobj=target.open("wb"),
                 mtime=0,
             ) as dst,

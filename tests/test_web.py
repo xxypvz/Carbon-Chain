@@ -1428,17 +1428,81 @@ def test_build_web_postprocess_self_host_cdn_rewrites_runtime() -> None:
         build_web.postprocess_index(SAMPLE_PYGBAG_HTML, "", self_host=True)
 
 
-def test_service_worker_passes_through_script_files() -> None:
-    """SW 只能重建 .wasm/.data；若连 main.js 也重建，MIME 会变 octet-stream，
-    浏览器按 ES module 加载时直接拒绝，游戏永远停在 Downloading 0%。"""
+def test_service_worker_caches_runtime_and_game_assets() -> None:
+    """SW 复访缓存：运行时（.wasm/.data/.js 走 .gz，其余原样缓存）与游戏包都命中本地。
+
+    重建响应时必须按扩展名给对 MIME——main.js 是 ES module，之前统一给
+    application/octet-stream 会被浏览器拒绝加载，游戏卡在 Downloading 0%。
+    """
     sw_path = Path(__file__).resolve().parents[1] / "web" / "sw.js"
     sw = sw_path.read_text(encoding="utf-8")
-    assert "carbon-chain-runtime-v3" in sw
-    # 非大二进制必须在 fetch 监听里直接放行
-    assert "if (!wantsGz(url)) {" in sw
+    assert "carbon-chain-runtime-v4" in sw
+    # 引擎脚本也走构建期 .gz（GitHub Pages 不压缩 JS）
+    assert r"/\.(wasm|data|js)$/" in sw
     # 重建响应时按扩展名给对 MIME，不能再统一给 octet-stream
     assert 'return "application/wasm";' in sw
     assert 'return "text/javascript";' in sw
+    # 与页面预热握手：未命中时等预热写完再读，避免两边各下一份 4.5 MB 的 .gz
+    assert '"cc-prime-start"' in sw and '"cc-prime-done"' in sw
+    # 游戏包按带指纹的完整 URL 缓存，换包后缓存键失效并清掉旧条目
+    assert r"/\/carbon_chain\.tar\.gz$/" in sw
+    assert "pruneOld(cache, full, url.pathname)" in sw
+    # 页面预热自己拉的 .gz 必须直通，不能被 SW 套娃缓存
+    assert "if (/\\.gz$/.test(p)) {" in sw
+
+
+def test_build_web_postprocess_versions_game_package_url() -> None:
+    build_web = load_build_web()
+    html = SAMPLE_PYGBAG_CDN_HTML.replace(
+        "import asyncio\n",
+        "import asyncio\n"
+        "async def _load():\n"
+        '    async with platform.fopen("carbon_chain.tar.gz", "rb") as archive:\n'
+        "        pass\n",
+    )
+    out = build_web.postprocess_index(html, "", self_host=True, build_id="abc12345")
+    assert 'platform.fopen("carbon_chain.tar.gz?v=abc12345", "rb")' in out
+    # 没给构建指纹时退回网页脚本版本号
+    out2 = build_web.postprocess_index(html, "", self_host=True)
+    assert f"carbon_chain.tar.gz?v={build_web.web_version()}" in out2
+    assert '"carbon_chain.tar.gz"' not in out2
+
+
+def test_build_web_build_version_tracks_game_package(tmp_path: Path) -> None:
+    build_web = load_build_web()
+    out = tmp_path / "pyg_out"
+    out.mkdir()
+    (out / "carbon_chain.apk").write_bytes(b"apk-v1")
+    (out / "carbon_chain.tar.gz").write_bytes(b"tar-v1")
+    v1 = build_web.build_version(out)
+    assert len(v1) == 8
+    # 游戏包内容变了（脚本没变）版本号也要变，SW 才会换缓存键
+    (out / "carbon_chain.tar.gz").write_bytes(b"tar-v2")
+    assert build_web.build_version(out) != v1
+
+
+def test_gz_runtime_compresses_wasm_data_and_js(tmp_path: Path) -> None:
+    import gzip as _gzip
+
+    build_web = load_build_web()
+    cdn = tmp_path / "cdn" / "0.9.3"
+    cpython = cdn / "cpython312"
+    cpython.mkdir(parents=True)
+    js_payload = b"console.log('cc');\n" * 4000  # ~76 KB，超过 .js 门槛
+    small_js = b"export {};\n"  # 低于门槛的零碎脚本不压
+    wasm_payload = b"\0asm" + b"\0" * (600 * 1024)
+    (cpython / "main.js").write_bytes(js_payload)
+    (cpython / "tiny.js").write_bytes(small_js)
+    (cpython / "main.wasm").write_bytes(wasm_payload)
+    (cdn / "pythons.js").write_bytes(js_payload)
+
+    made = build_web.gz_runtime(tmp_path)
+    assert "cdn/0.9.3/cpython312/main.js.gz" in made
+    assert "cdn/0.9.3/pythons.js.gz" in made
+    assert "cdn/0.9.3/cpython312/main.wasm.gz" in made
+    assert "cdn/0.9.3/cpython312/tiny.js.gz" not in made
+    assert _gzip.decompress((cpython / "main.js.gz").read_bytes()) == js_payload
+    assert _gzip.decompress((cpython / "main.wasm.gz").read_bytes()) == wasm_payload
 
 
 def test_build_web_mirror_and_copy_cdn_files(tmp_path: Path) -> None:
