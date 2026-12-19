@@ -6,7 +6,7 @@
     python tools/build_web.py --no-self-host-cdn   # 回退到远程 CDN 运行时
 
 产物输出到 build/web/（index.html、favicon.png、carbon_chain.apk/.tar.gz、
-cc_net.js、cc_input.js、cdn/、.nojekyll），可直接交给 GitHub Pages 或任意静态服务器。
+cc_net.js、cc_input_v2.js、cdn/、.nojekyll），可直接交给 GitHub Pages 或任意静态服务器。
 自托管 CDN（build/web/cdn/，约 5 MB）由本脚本下载并缓存到 build/cdn-cache/，
 首次加载无需再访问外网 GitHub Pages；下载失败时自动回退远程 CDN。
 """
@@ -70,7 +70,7 @@ VIEWPORT_META = (
 def web_version() -> str:
     """带缓存戳的静态资源版本号：改脚本后手机不会继续用旧缓存。"""
     digest = hashlib.sha1()
-    for name in ("cc_net.js", "cc_input.js", "sw.js"):
+    for name in ("cc_net.js", "cc_input_v2.js", "sw.js"):
         path = WEB_DIR / name
         try:
             digest.update(path.read_bytes())
@@ -219,6 +219,7 @@ BODY_SCRIPT = """<script id="cc-web-boot">
   var started = false;
   var seenBox = false;
   var bootClicked = false;
+  var userClickAt = 0;
   var bootWaitStart = 0;
 
   window.ccMarkReady = function () {
@@ -590,9 +591,11 @@ BODY_SCRIPT = """<script id="cc-web-boot">
     }, 400);
   }
   function beginBoot(ev) {
-    if (started || bootClicked) { return; }
+    if (started) { return; }
     if (ev && ev.target && ev.target.id === "cc-fullscreen") { return; }
     if (ev && ev.__ccPoke) { return; }
+    userClickAt = Date.now();
+    if (bootClicked) { return; }
     bootClicked = true;
     markStarting();
     startGame();
@@ -631,17 +634,27 @@ BODY_SCRIPT = """<script id="cc-web-boot">
     if (started) { return; }
     if (window.__ccReady) { finish(); return; }
     var text = pygbagText();
-    // 引擎就绪：pygbag 只认"真实手势"，脚本代点无效，所以必须让用户看见
-    // 明确的"点击屏幕进入游戏"。之前显示"正在启动引擎…"，用户以为不用点。
+    // 引擎就绪：pygbag 只认"真实手势"（用一次手势解锁音频 window.MM.UME，
+    // 之后它每 2 秒重试一次自动播放），所以必须让用户看见明确的
+    // "点击屏幕进入游戏"。点过之后到解锁最多 2 秒，这段时间要一直显示
+    // "正在启动引擎…"——以前这里每 150ms 把提示刷回"点击屏幕"并清掉
+    // bootClicked，用户看不到任何反馈，只能反复点很多次。
     if (text.indexOf("Ready to start") !== -1) {
       hideSplash(true);
       hideNote();
-      bootClicked = false;
+      var ume = !!(window.MM && window.MM.UME);
+      var pendingClick = userClickAt && (Date.now() - userClickAt) < 3000;
+      var booting = ume || pendingClick;
       var tapEl = document.getElementById("cc-tap");
       if (tapEl) {
-        tapEl.textContent = "点击屏幕进入游戏";
+        tapEl.textContent = booting ? "正在启动引擎…" : "点击屏幕进入游戏";
         tapEl.style.display = "block";
       }
+      if (booting) {
+        bootClicked = true;
+        return;
+      }
+      bootClicked = false;
       startGame();
       return;
     }
@@ -1082,7 +1095,7 @@ def postprocess_index(
         )
     head_parts += [
         f'<script src="cc_net.js?v={web_version()}"></script>',
-        f'<script src="cc_input.js?v={web_version()}"></script>',
+        f'<script src="cc_input_v2.js?v={web_version()}"></script>',
         "<script>" 'if ("serviceWorker" in navigator) {'
         # 立刻注册：越早接管，后续运行时请求才走 .gz，首访不会白下原文件。
         # 文件名带内容指纹：GitHub Pages 给静态文件 10 分钟强缓存，
@@ -1115,7 +1128,7 @@ def postprocess_index(
         "cc-rotate",
         "cc-fullscreen",
         "cc_net.js",
-        "cc_input.js",
+        "cc_input_v2.js",
         "CC_DEFAULT_RELAY",
         "ccMarkReady",
         "正在启动引擎",
@@ -1145,7 +1158,7 @@ def build_web(
     relay = normalize_relay_url(relay_url or DEFAULT_MQTT_RELAY)
     if not (ROOT / "main.py").is_file():
         raise FileNotFoundError("缺少根目录 main.py（pygbag 入口）")
-    for js_name in ("cc_net.js", "cc_input.js", "sw.js"):
+    for js_name in ("cc_net.js", "cc_input_v2.js", "sw.js"):
         if not (WEB_DIR / js_name).is_file():
             raise FileNotFoundError(f"缺少网页桥接脚本：web/{js_name}")
     chars = collect_chars([ROOT / "main.py", ROOT / "src"])
@@ -1178,7 +1191,7 @@ def build_web(
         if item.is_file() and item.name != "index.html":
             shutil.copy2(item, OUT_DIR / item.name)
     shutil.copy2(WEB_DIR / "cc_net.js", OUT_DIR / "cc_net.js")
-    shutil.copy2(WEB_DIR / "cc_input.js", OUT_DIR / "cc_input.js")
+    shutil.copy2(WEB_DIR / "cc_input_v2.js", OUT_DIR / "cc_input_v2.js")
     shutil.copy2(WEB_DIR / "sw.js", OUT_DIR / "sw.js")
     # 带指纹的副本一起产出：index.html 注册的是这个文件名，确保每次都拿到最新 SW
     shutil.copy2(WEB_DIR / "sw.js", OUT_DIR / f"sw-{web_version()}.js")

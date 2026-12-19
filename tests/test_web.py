@@ -1414,7 +1414,7 @@ def test_build_web_postprocess_self_host_cdn_rewrites_runtime() -> None:
     # 注入顺序与脚本标签
     head_end = out.index("</head>")
     assert out.index('src="cc_net.js?') < head_end
-    assert out.index('src="cc_input.js?') < head_end
+    assert out.index('src="cc_input_v2.js?') < head_end
 
     # 默认（不自托管）不改写远端 CDN，也不注入 PYGPI / CC_CDN_BASE
     plain = build_web.postprocess_index(SAMPLE_PYGBAG_CDN_HTML, "")
@@ -1449,6 +1449,23 @@ def test_service_worker_caches_runtime_and_game_assets() -> None:
     assert "pruneOld(cache, full, url.pathname)" in sw
     # 页面预热自己拉的 .gz 必须直通，不能被 SW 套娃缓存
     assert "if (/\\.gz$/.test(p)) {" in sw
+    # 桥接脚本带 ?v= 指纹：缓存键要含查询串，换版本才拿得到新脚本
+    assert 'url.origin + url.pathname + (bridge ? url.search : "")' in sw
+    assert "pruneOld(cache, key, url.pathname)" in sw
+
+
+def test_build_web_boot_tap_waits_for_audio_unlock() -> None:
+    """线上「点击屏幕要很多次」：点过一次后到音频解锁期间必须一直显示正在启动。"""
+    build_script = (ROOT / "tools" / "build_web.py").read_text(encoding="utf-8")
+    assert "var ume = !!(window.MM && window.MM.UME);" in build_script
+    assert "var pendingClick = userClickAt && (Date.now() - userClickAt) < 3000;" in (
+        build_script
+    )
+    assert "userClickAt = Date.now();" in build_script
+    assert "booting = ume || pendingClick" in build_script
+    assert 'tapEl.textContent = booting ? "正在启动引擎…" : "点击屏幕进入游戏";' in (
+        build_script
+    )
 
 
 def test_build_web_postprocess_versions_game_package_url() -> None:
@@ -1682,8 +1699,8 @@ def test_build_web_copies_input_bridge_and_self_hosted_cdn(
     assert (out_dir / "cc_net.js").read_bytes() == (
         ROOT / "web" / "cc_net.js"
     ).read_bytes()
-    assert (out_dir / "cc_input.js").read_bytes() == (
-        ROOT / "web" / "cc_input.js"
+    assert (out_dir / "cc_input_v2.js").read_bytes() == (
+        ROOT / "web" / "cc_input_v2.js"
     ).read_bytes()
     assert (out_dir / "carbon_chain.apk").read_bytes() == b"apk"
     assert (out_dir / "cdn" / rel).read_bytes() == b"runtime"
@@ -1702,7 +1719,7 @@ def test_build_web_copies_input_bridge_and_self_hosted_cdn(
         SAMPLE_PYGBAG_CDN_HTML, relay, self_host=False
     )
     assert not (out_dir2 / "cdn").exists()
-    assert (out_dir2 / "cc_input.js").is_file()
+    assert (out_dir2 / "cc_input_v2.js").is_file()
 
 
 def test_serve_web_serves_build_with_correct_mime_and_no_cache(
@@ -1997,13 +2014,14 @@ def test_start_web_bat_and_bridge_script_markers() -> None:
     assert "build/web" in serve_script and "server/relay.py" in serve_script
     assert "--rebuild" in serve_script and "--no-open" in serve_script
 
-    cc_input = (ROOT / "web" / "cc_input.js").read_text(encoding="utf-8")
+    cc_input = (ROOT / "web" / "cc_input_v2.js").read_text(encoding="utf-8")
     for marker in (
         "ccInput",
         "pointerdown",
         "setHotzones",
         "compositionend",
         "cc-inputbar",
+        "stopPropagation",
         "navigator.clipboard",
         "copyText",
         "粘贴",
@@ -2016,4 +2034,4 @@ def test_start_web_bat_and_bridge_script_markers() -> None:
     ):
         assert marker in cc_input
     build_script = (ROOT / "tools" / "build_web.py").read_text(encoding="utf-8")
-    assert "cc_input.js" in build_script and "CC_CDN_BASE" in build_script
+    assert "cc_input_v2.js" in build_script and "CC_CDN_BASE" in build_script

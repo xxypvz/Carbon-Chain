@@ -35,6 +35,12 @@
     );
   });
 
+  // 桥接脚本（cc_net.js / cc_input*.js）带 ?v= 版本指纹；cc_input 换名为 _v2
+  // 是为了绕开旧 SW 按路径名缓存、忽略查询串而留在用户机上的旧副本。
+  function isBridge(url) {
+    return /\/cc_(?:net|input(?:_v\d+)?)\.js$/.test(url.pathname);
+  }
+
   function isRuntime(url) {
     if (url.origin !== self.location.origin) {
       return false;
@@ -48,7 +54,7 @@
       return true;
     }
     // 页面桥接脚本带 ?v= 指纹，复访直接吃缓存
-    return /\/cc_(net|input)\.js$/.test(p);
+    return isBridge(url);
   }
 
   // 预热只负责 wasm/data 这两个大文件；.js 不等预热，否则会被拖成串行
@@ -58,7 +64,7 @@
 
   // 这几类在构建时会额外产出 .gz：.wasm/.data 是二进制大头，.js 是 pygbag 引擎
   // （main.js 850 KB、pythons.js 69 KB，GitHub Pages 不压缩 JS）。
-  // 只限 cdn/ 下的文件：cc_net.js/cc_input.js 很小且没有 .gz 副本。
+  // 只限 cdn/ 下的文件：cc_net.js/cc_input_v2.js 很小且没有 .gz 副本。
   function wantsGz(url) {
     return (
       url.pathname.indexOf(PREFIX) !== -1 &&
@@ -251,9 +257,11 @@
   }
 
   function handleRuntime(request, url) {
-    // 用「同源 + 路径」当缓存键：预热与 pygbag 的真实请求 header 未必一致，
-    // 直接拿 request 当 key 会命中不了
-    var key = url.origin + url.pathname;
+    // 缓存键：cdn 运行时文件用「同源 + 路径」（预热与 pygbag 的真实请求 header
+    // 未必一致，直接拿 request 当 key 会命中不了）；桥接脚本带 ?v= 指纹，
+    // 键必须包含查询串，否则改了脚本复访还读旧版。
+    var bridge = isBridge(url);
+    var key = url.origin + url.pathname + (bridge ? url.search : "");
     return caches.open(CACHE).then(function (cache) {
       return cache.match(key).then(function (hit) {
         if (hit) {
@@ -271,7 +279,12 @@
             return runtimeResponse(request, url, cache, key);
           });
         }
-        return fetchOriginal(request, cache, key);
+        return fetchOriginal(request, cache, key).then(function (response) {
+          if (bridge) {
+            pruneOld(cache, key, url.pathname);
+          }
+          return response;
+        });
       });
     });
   }

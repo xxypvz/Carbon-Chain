@@ -1,7 +1,8 @@
-/* 《碳链》网页版文本输入桥 v2。
+/* 《碳链》网页版文本输入桥 v3。
    把大厅的「服务器地址 / 房间码」输入接到一个**可见的 HTML 覆盖输入条**上：
    点画布上的输入框会从屏幕底部滑出一条真实 input，自带「粘贴 / 确定 / 取消」
    按钮，手机能正常弹出软键盘、长按粘贴，桌面输入法与 Ctrl+V 也照常工作。
+   文件名带 _v2 是为了绕开旧 Service Worker 按路径名缓存、忽略 ?v= 指纹的旧副本。
    由 tools/build_web.py 注入 index.html，供 src/modules/web_bridge.py 轮询。 */
 (function () {
   "use strict";
@@ -171,6 +172,15 @@
     );
     document.body.appendChild(bar);
     document.body.appendChild(hintEl);
+
+    // 电脑浏览器里 SDL(emscripten) 在 window 上监听 keydown 并 preventDefault，
+    // 会把输入框的字符插入、退格、Ctrl+V 粘贴全部吞掉（手机走软键盘 insertText
+    // 才不受影响）。输入条内的键盘事件到此为止，不再冒泡到 window。
+    ["keydown", "keyup", "keypress"].forEach(function (type) {
+      bar.addEventListener(type, function (ev) {
+        ev.stopPropagation();
+      });
+    });
 
     field.addEventListener("compositionstart", function () {
       composing = true;

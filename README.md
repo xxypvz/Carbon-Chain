@@ -121,9 +121,9 @@ python tools/build_web.py --relay-url wss://relay.example.com/ws  # 或设环境
 python -m http.server 8769 --directory build/web
 ```
 
-- **产物**（`build/web/`）：`index.html`（含加载页/全屏/横屏样式与 `CC_DEFAULT_RELAY`）、`cc_net.js`、`cc_input.js`、`favicon.png`、`carbon_chain.apk`、`carbon_chain.tar.gz`（内含子集化后的中文字体，约 345 KB/个）、`.nojekyll`，可直接交给 GitHub Pages 或任意静态服务器。背景音乐在打包时会用 ffmpeg 转成 22.05 kHz 单声道 ogg（有 ffmpeg 才转，没有则保留 wav），apk 从 4.2 MB 降到约 1.5 MB。
+- **产物**（`build/web/`）：`index.html`（含加载页/全屏/横屏样式与 `CC_DEFAULT_RELAY`）、`cc_net.js`、`cc_input_v2.js`、`favicon.png`、`carbon_chain.apk`、`carbon_chain.tar.gz`（内含子集化后的中文字体，约 345 KB/个）、`.nojekyll`，可直接交给 GitHub Pages 或任意静态服务器。背景音乐在打包时会用 ffmpeg 转成 22.05 kHz 单声道 ogg（有 ffmpeg 才转，没有则保留 wav），apk 从 4.2 MB 降到约 1.5 MB。
 - **首次加载**：页面显示加载页与进度（`正在下载运行环境…` → `正在加载游戏资源…` → `点击或触摸屏幕开始游戏`）；pygbag 会从 CDN 获取 Python 运行时并按 `main.py` 顶部的 PEP 723 声明安装 `pygame-ce` wasm 轮子，首次较慢；进入后先在页面上点一下解锁音频。
-- **手机 / 输入**：点大厅里的服务器地址 / 房间码框，画布底部会滑出一条真实输入条（`web/cc_input.js`），自带「粘贴 / 确定 / 取消」按钮——手机能正常弹软键盘、长按或点「粘贴」贴入房间码，桌面输入法与 `Ctrl+V` 同样可用；房主的「复制房间码」按钮在浏览器里直接走 `navigator.clipboard`（复制动作在点击手势内完成，iOS / Chrome 均允许写入）。
+- **手机 / 输入**：点大厅里的服务器地址 / 房间码框，画布底部会滑出一条真实输入条（`web/cc_input_v2.js`），自带「粘贴 / 确定 / 取消」按钮——手机能正常弹软键盘、长按或点「粘贴」贴入房间码；电脑浏览器里输入条会拦截 SDL 在 window 上的 `keydown.preventDefault`（否则字符、退格与 `Ctrl+V` 都会被吞掉），键盘输入、IME 与 `Ctrl+V` 均可用；房主的「复制房间码」按钮在浏览器里直接走 `navigator.clipboard`（复制动作在点击手势内完成，iOS / Chrome 均允许写入）。
 - **手机 / 触屏**：对局中在场地内滑动转向（超过 26 px），或点左下角虚拟方向键（上/左/右/下）与右上角暂停键；暂停、答题、化学史、升级弹窗时控件隐藏；右上角「全屏」按钮在不支持 Fullscreen API 的浏览器（如 iPhone Safari）自动隐藏；竖屏时底部提示「建议横屏游玩」。
 - **网页版联机**：https 页面必须连接 `wss://` 中继（`ws://` 会被浏览器按混合内容拦截）。把 `server/relay.py` 部署到支持 WebSocket 的主机并配置 TLS 反代（如 nginx / caddy），再把公网 `wss://` 地址通过 `--relay-url` 或 CI 变量注入；网页/手机大厅聚焦输入框时弹出虚拟键盘，地址与房间码可直接键入（自动转大写）。
 - **GitHub Pages 自动部署**：仓库已带 `.github/workflows/pages.yml`——推送到 `main`/`dev`（改动 `main.py`、`pygbag.ini`、`src/**`、`assets/**`、`web/**`、`tools/build_web.py`、workflow 本身）或手动 `workflow_dispatch` 时，自动用 Python 3.12 安装 `pygame-ce`、`pygbag==0.9.3`、`fonttools` 构建并发布 `build/web/`。启用步骤：① 在 GitHub 建仓库并添加远程、推送 `main`（或 `dev`）；② 仓库 Settings → Pages → Build and deployment → Source 选 **GitHub Actions**；③ 仓库 Settings → Variables 添加 `CC_RELAY_URL` = 你的公网 `wss://` 中继地址（可留空，玩家可在大厅手动改地址）。

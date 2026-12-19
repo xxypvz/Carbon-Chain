@@ -1,6 +1,6 @@
 """网页版浏览器桥接（tools/build_web.py 注入的 JS 全局对象）的 Python 端封装。
 
-- window.ccInput（web/cc_input.js）：大厅服务器地址/房间码的 DOM 输入桥，在用户
+- window.ccInput（web/cc_input_v2.js）：大厅服务器地址/房间码的 DOM 输入桥，在用户
   手势里同步聚焦隐藏输入框（手机才会弹出软键盘），中转输入法提交/退格/回车/粘贴；
 - window.ccMarkReady（index.html 内联脚本）：主菜单首帧渲染完成后通知启动页淡出。
 
