@@ -897,6 +897,11 @@ class GameScene(Scene):
             )
 
     def _handle_event_online(self, event: pygame.event.Event, model: GameModel) -> None:
+        if not self.paused and self._quiz_pending():
+            # 联机复活考核期间冻结推进：只响应选项与跳过。
+            # 房主本地判定，加入者把答案发给房主，结果随快照回来。
+            self._handle_quiz_event(event, model)
+            return
         if not self.paused and self._handle_touch_controls(event, model):
             return
         if event.type == pygame.KEYDOWN:
@@ -1158,6 +1163,32 @@ class GameScene(Scene):
             and model.quiz_mode is not None
         )
 
+    def _handle_quiz_event(self, event: pygame.event.Event, model: GameModel) -> None:
+        """答题弹窗的事件处理（单机与联机共用：数字键或点击选项，S 跳过）。"""
+        if event.type == pygame.KEYDOWN:
+            pick = {
+                pygame.K_1: 0,
+                pygame.K_KP1: 0,
+                pygame.K_2: 1,
+                pygame.K_KP2: 1,
+                pygame.K_3: 2,
+                pygame.K_KP3: 2,
+            }.get(event.key)
+            if pick is not None:
+                self._pick_quiz(pick)
+            elif event.key == pygame.K_s:
+                self._skip_quiz("skip")
+            return
+        if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            skip_rect = self.quiz_skip_rect
+            if skip_rect is not None and skip_rect.collidepoint(event.pos):
+                self._skip_quiz("skip")
+                return
+            for index, rect in enumerate(self.quiz_option_rects):
+                if rect.collidepoint(event.pos):
+                    self._pick_quiz(index)
+                    return
+
     def _pick_quiz(self, option_idx: int) -> None:
         model = self.model
         if model is None or not self._quiz_pending():
@@ -1321,28 +1352,7 @@ class GameScene(Scene):
 
         if self._quiz_pending():
             # 答题弹窗期间冻结对局：只响应选项与跳过
-            if event.type == pygame.KEYDOWN:
-                pick = {
-                    pygame.K_1: 0,
-                    pygame.K_KP1: 0,
-                    pygame.K_2: 1,
-                    pygame.K_KP2: 1,
-                    pygame.K_3: 2,
-                    pygame.K_KP3: 2,
-                }.get(event.key)
-                if pick is not None:
-                    self._pick_quiz(pick)
-                elif event.key == pygame.K_s:
-                    self._skip_quiz("skip")
-            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-                skip_rect = self.quiz_skip_rect
-                if skip_rect is not None and skip_rect.collidepoint(event.pos):
-                    self._skip_quiz("skip")
-                    return
-                for index, rect in enumerate(self.quiz_option_rects):
-                    if rect.collidepoint(event.pos):
-                        self._pick_quiz(index)
-                        return
+            self._handle_quiz_event(event, model)
             return
 
         if self._history_pending():

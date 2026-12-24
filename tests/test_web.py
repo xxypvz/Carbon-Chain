@@ -21,7 +21,7 @@ from typing import Any
 import pygame
 import pytest
 import tomllib
-from src.modules import config_store
+from src.modules import config_store, quiz
 from src.modules.app import App
 from src.modules.core.game_model import FieldItem, Segment
 from src.modules.scenes.online_lobby import (
@@ -693,6 +693,99 @@ def test_touch_swipe_online_guest_sends_input_and_host_queues(tmp_path: Path) ->
         assert host_conn.sent == []
     finally:
         host.close()
+
+
+def _fake_revive_quiz(answer: int = 1) -> dict[str, Any]:
+    """构造一份联机复活考核状态（题目走 apply_online_quiz 同一套结构）。"""
+    return {
+        "who": "host",
+        "index": 0,
+        "correct": 0,
+        "wrong": 0,
+        "needed": 1,
+        "total": 1,
+        "time_seconds": 12.0,
+        "reason": "opponent",
+        "timer": 9.5,
+        "questions": [
+            ["q1", False, "乙烯的分子式是？", ["C2H6", "C2H4", "C2H2"], answer]
+        ],
+    }
+
+
+def test_online_revive_quiz_accepts_keyboard_on_host(tmp_path: Path) -> None:
+    """联机房主端：复活考核期间数字键必须能作答（此前联机分支吞掉了答题事件）。"""
+    conn = FakeConn()
+    host = App(data_dir=tmp_path / "quiz_host", settings=quiet_settings())
+    try:
+        host.start_online_game(
+            role="host",
+            environment="classic",
+            difficulty="normal",
+            connection=conn,
+            room="ABC234",
+        )
+        gs = host.scene
+        model = gs.model
+        # 房主端由本地规则直接写入 revive_quiz（加入者才走 apply_online_quiz）
+        model.revive_quiz = {
+            "questions": [
+                quiz.Question(
+                    id="q1",
+                    is_equation=False,
+                    text="乙烯的分子式是？",
+                    options=("C2H6", "C2H4", "C2H2"),
+                    answer=1,
+                )
+            ],
+            "index": 0,
+            "correct": 0,
+            "wrong": 0,
+            "needed": 1,
+            "total": 1,
+            "time_seconds": 12.0,
+            "reason": "opponent",
+            "who": "host",
+            "online": True,
+        }
+        assert gs._quiz_pending() is True
+        host.render()
+        assert len(gs.quiz_option_rects) == 3
+        host.handle_event(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_2))
+        assert model.revive_quiz is None
+    finally:
+        host.close()
+
+
+def test_online_revive_quiz_click_sends_answer_from_guest(tmp_path: Path) -> None:
+    """联机加入者端：点击选项要把答案发给房主，而不是本地判定。"""
+    conn = FakeConn()
+    guest = App(data_dir=tmp_path / "quiz_guest", settings=quiet_settings())
+    try:
+        guest.start_online_game(
+            role="guest",
+            environment="classic",
+            difficulty="normal",
+            connection=conn,
+            room="ABC234",
+        )
+        gs = guest.scene
+        model = gs.model
+        model._apply_online_quiz(_fake_revive_quiz(answer=1))
+        assert gs._quiz_pending() is True
+        guest.render()
+        assert len(gs.quiz_option_rects) == 3
+        guest.handle_event(
+            pygame.event.Event(
+                pygame.MOUSEBUTTONDOWN,
+                pos=gs.quiz_option_rects[1].center,
+                button=1,
+            )
+        )
+        assert conn.sent[-1] == {"type": "answer", "idx": 1}
+        assert model.revive_quiz is not None
+    finally:
+        guest.close()
 
 
 # ------------------------------------------------------------------ 按可视区裁剪绘制
