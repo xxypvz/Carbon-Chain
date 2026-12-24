@@ -3562,6 +3562,13 @@ class GameModel:
             online_cfg = self.cfg.get("online", {})
             min_dist = max(min_dist, int(online_cfg.get("opponent_spawn_distance", 12)))
         far = [c for c in free if abs(c[0] - head.x) + abs(c[1] - head.y) >= min_dist]
+        rival = self.rival
+        if self.online_role is not None and rival is not None:
+            # 对手蛇也在跑：敌人蛇同样要离它远一点，否则它一进场就撞死
+            rhead = rival.head
+            far = [
+                c for c in far if abs(c[0] - rhead.x) + abs(c[1] - rhead.y) >= min_dist
+            ]
         far = far or free
         if not far:
             return False
@@ -5631,7 +5638,8 @@ class GameModel:
         self.rival = RivalSnake(segments=rival_segs, direction=DIR_LEFT)
         mcfg = self.cfg.get("medium", {})
         count = self._scaled_count(mcfg.get("obstacle_count", 12))
-        min_dist = int(mcfg.get("obstacle_min_distance", 4))
+        # 联机蛇一进场就在走，障碍离蛇头至少 6 格，别一开局就撞
+        min_dist = max(6, int(mcfg.get("obstacle_min_distance", 4)))
         spacing = max(1, int(mcfg.get("obstacle_spacing", 2)))
         for _ in range(count):
             self._spawn_online_obstacle(min_dist, spacing)
@@ -5653,17 +5661,48 @@ class GameModel:
                 if not self._spawn_opponent():
                     break
 
+    @staticmethod
+    def _ahead_of(
+        origin: tuple[int, int], direction: tuple[int, int], cell: tuple[int, int]
+    ) -> bool:
+        """cell 是否落在 origin 正前方 8 格、横向 ±2 的开局走廊里。"""
+        dx, dy = direction
+        rx = cell[0] - origin[0]
+        ry = cell[1] - origin[1]
+        span = 8
+        if dx > 0:
+            return 0 < rx <= span and abs(ry) <= 2
+        if dx < 0:
+            return -span <= rx < 0 and abs(ry) <= 2
+        if dy > 0:
+            return 0 < ry <= span and abs(rx) <= 2
+        if dy < 0:
+            return -span <= ry < 0 and abs(rx) <= 2
+        return False
+
     def _spawn_online_obstacle(self, min_dist: int, spacing: int) -> bool:
-        """联机障碍：与两条蛇的蛇头保持 min_dist，障碍之间保持 spacing。"""
+        """联机障碍：与两条蛇的蛇头保持 min_dist，且不挡开局直行走廊。
+
+        蛇一进对局就自动前进，障碍只按曼哈顿距离约束时会正好落在 4 格外，
+        零点几秒后直接撞死，玩家连方向键都来不及按。
+        """
         free = self._free_cells()
         head = self.segments[0]
-        rhead = self.rival.head if self.rival is not None else None
+        head_cell = (head.x, head.y)
+        rival = self.rival
+        rival_cell = (rival.head.x, rival.head.y) if rival is not None else None
         candidates: list[tuple[int, int]] = []
         for c in free:
             if abs(c[0] - head.x) + abs(c[1] - head.y) < min_dist:
                 continue
-            if rhead is not None and (
-                abs(c[0] - rhead.x) + abs(c[1] - rhead.y) < min_dist
+            if rival_cell is not None and (
+                abs(c[0] - rival_cell[0]) + abs(c[1] - rival_cell[1]) < min_dist
+            ):
+                continue
+            if self._ahead_of(head_cell, self.direction, c):
+                continue
+            if rival is not None and self._ahead_of(
+                rival_cell, rival.direction, c  # type: ignore[arg-type]
             ):
                 continue
             if any(
