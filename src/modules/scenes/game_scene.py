@@ -356,6 +356,8 @@ class GameScene(Scene):
         self._cert_current: int | None = None
         self._cert_timer = 0.0
         self.quiz_option_rects: list[pygame.Rect] = []
+        # 门墙光圈的静态层缓存：手机端每帧重建一整张 SRCALPHA 太贵
+        self._halo_cache: dict[tuple[Any, ...], pygame.Surface] = {}
         self.quiz_skip_rect: pygame.Rect | None = None
         self._history_event: dict[str, Any] | None = None
         self._history_timer = 0.0
@@ -3693,24 +3695,23 @@ class GameScene(Scene):
                 continue
             self._draw_gate_halo(field, wall, radius, pulse, base)
 
-    def _draw_gate_halo(
+    def _halo_base_layer(
         self,
-        field: pygame.Surface,
-        wall: GateWall,
+        width: int,
+        height: int,
+        lx0: int,
+        ly0: int,
+        lx1: int,
+        ly1: int,
         radius: float,
-        pulse: float,
         base: RGB,
-    ) -> None:
-        x0, y0 = self._cc(wall.gates[0][0], wall.gates[0][1])
-        x1, y1 = self._cc(wall.gates[-1][0], wall.gates[-1][1])
-        margin = 16
-        left = int(math.floor(min(x0, x1) - radius - margin))
-        top = int(math.floor(min(y0, y1) - radius - margin))
-        width = int(math.ceil(max(x0, x1) + radius + margin)) - left
-        height = int(math.ceil(max(y0, y1) + radius + margin)) - top
+    ) -> pygame.Surface:
+        """光圈底层的静态部分：尺寸与半径不变时复用同一张表面（手机端明显省 CPU）。"""
+        key = (width, height, lx0, ly0, lx1, ly1, int(radius), base)
+        cached = self._halo_cache.get(key)
+        if cached is not None:
+            return cached
         layer = pygame.Surface((width, height), pygame.SRCALPHA)
-        lx0, ly0 = x0 - left, y0 - top
-        lx1, ly1 = x1 - left, y1 - top
 
         def capsule(rad: float) -> pygame.Rect:
             rr = int(round(rad))
@@ -3729,21 +3730,59 @@ class GameScene(Scene):
                 capsule(rad),
                 border_radius=int(round(rad)),
             )
-        pygame.draw.rect(
-            layer,
+        if len(self._halo_cache) >= 8:
+            self._halo_cache.clear()
+        self._halo_cache[key] = layer
+        return layer
+
+    def _draw_gate_halo(
+        self,
+        field: pygame.Surface,
+        wall: GateWall,
+        radius: float,
+        pulse: float,
+        base: RGB,
+    ) -> None:
+        x0, y0 = self._cc(wall.gates[0][0], wall.gates[0][1])
+        x1, y1 = self._cc(wall.gates[-1][0], wall.gates[-1][1])
+        margin = 16
+        left = int(math.floor(min(x0, x1) - radius - margin))
+        top = int(math.floor(min(y0, y1) - radius - margin))
+        width = int(math.ceil(max(x0, x1) + radius + margin)) - left
+        height = int(math.ceil(max(y0, y1) + radius + margin)) - top
+        lx0, ly0 = x0 - left, y0 - top
+        lx1, ly1 = x1 - left, y1 - top
+        layer = self._halo_base_layer(width, height, lx0, ly0, lx1, ly1, radius, base)
+        field.blit(layer, (left, top))
+
+        def capsule(rad: float) -> pygame.Rect:
+            rr = int(round(rad))
+            return pygame.Rect(
+                int(round(min(lx0, lx1))) - rr,
+                int(round(min(ly0, ly1))) - rr,
+                int(round(abs(lx1 - lx0))) + 2 * rr,
+                int(round(abs(ly1 - ly0))) + 2 * rr,
+            )
+
+        # 只有脉冲描边逐帧变化，直接画在场地表面（按底色预混，省一张全层表面）
+        self._fdraw(
+            field,
+            "rect",
             (*base, int(round(96 + 44 * pulse))),
-            capsule(radius),
+            capsule(radius).move(left, top),
             width=2,
             border_radius=int(round(radius)),
+            sample=(left + width * 0.5, top + height * 0.5),
         )
-        pygame.draw.rect(
-            layer,
+        self._fdraw(
+            field,
+            "rect",
             (*base, int(round(34 + 16 * pulse))),
-            capsule(radius - 6.0),
+            capsule(radius - 6.0).move(left, top),
             width=1,
             border_radius=max(4, int(round(radius - 6.0))),
+            sample=(left + width * 0.5, top + height * 0.5),
         )
-        field.blit(layer, (left, top))
 
     def _draw_gate_walls(self, field: pygame.Surface, model: GameModel) -> None:
         """三扉门答题墙：两端晶块间的连轨 + 三扇门格（A/B/C），近身时金色脉冲。"""
