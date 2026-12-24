@@ -69,6 +69,14 @@ CDN_MIRROR_BASE = (
     "https://cdn.jsdelivr.net/gh/xxypvz/Carbon-Chain-Runtime@v0.9.3-r1/cdn/"
 )
 
+# 游戏包镜像：每次构建的包各不相同，所以路径里带构建指纹、按 tag 精确命中
+# （tag 不可变，jsDelivr 不会返回上一版；@branch 有缓存延迟，不能用来发新包）。
+# 每次部署后要把该指纹的包推到镜像仓库并打 pkg-<指纹> 标签，见 tools/publish_pkg.py。
+# 镜像暂时取不到时，Service Worker 会回退到同源 carbon_chain.tar.gz。
+PKG_MIRROR_BASE = (
+    "https://cdn.jsdelivr.net/gh/xxypvz/Carbon-Chain-Runtime@pkg-{build_id}/game/"
+)
+
 VIEWPORT_META = (
     '<meta name="viewport" content="width=device-width, initial-scale=1.0, '
     'maximum-scale=1.0, user-scalable=no, viewport-fit=cover">'
@@ -1071,6 +1079,7 @@ def postprocess_index(
     self_host: bool = False,
     build_id: str = "",
     cdn_base: str = "",
+    pkg_mirror: str = "",
 ) -> str:
     """后处理 pygbag 的 index.html：中文标题、加载页、横屏提示、全屏、中继注入。
 
@@ -1086,6 +1095,15 @@ def postprocess_index(
         out = out.replace('"carbon_chain.tar.gz"', f'"carbon_chain.tar.gz?v={tar_ver}"')
         if f'platform.fopen("carbon_chain.tar.gz?v={tar_ver}", "rb")' not in out:
             raise ValueError("index.html 的 carbon_chain.tar.gz 引用未能注入版本号")
+    if pkg_mirror:
+        local_ref = f'platform.fopen("carbon_chain.tar.gz?v={tar_ver}", "rb")'
+        mirror_ref = (
+            f'platform.fopen("{pkg_mirror.format(build_id=tar_ver)}'
+            'carbon_chain.tar.gz", "rb")'
+        )
+        if local_ref not in out:
+            raise ValueError("index.html 的 fopen 包引用无法改写到镜像")
+        out = out.replace(local_ref, mirror_ref)
     viewport_pair = re.compile(
         r'<meta name="viewport"[^>]*>\s*<meta name="viewport"[^>]*>'
     )
@@ -1180,6 +1198,7 @@ def build_web(
     self_host_cdn: bool = True,
     cdn_cache: Path | None = None,
     cdn_base: str = "",
+    pkg_mirror: str = "",
 ) -> Path:
     """完整构建流程；返回产物目录 build/web。"""
     relay = normalize_relay_url(relay_url or DEFAULT_MQTT_RELAY)
@@ -1215,6 +1234,7 @@ def build_web(
             self_host=bool(mirror_files),
             build_id=build_id,
             cdn_base=cdn_base,
+            pkg_mirror=pkg_mirror,
         ),
         encoding="utf-8",
     )
@@ -1285,12 +1305,18 @@ def main(argv: list[str] | None = None) -> int:
         default=CDN_MIRROR_BASE,
         help="运行时 CDN 基址（默认 jsDelivr 镜像；传空串回到同源 cdn/）",
     )
+    parser.add_argument(
+        "--pkg-mirror",
+        default=PKG_MIRROR_BASE,
+        help="游戏包镜像基址模板（含 {build_id}；传空串则包留在同源）",
+    )
     args = parser.parse_args(argv)
     try:
         out_dir = build_web(
             args.relay_url,
             self_host_cdn=not args.no_self_host_cdn,
             cdn_base="" if args.no_self_host_cdn else args.cdn_base,
+            pkg_mirror="" if args.no_self_host_cdn else args.pkg_mirror,
         )
     except Exception as exc:
         print(f"[build_web] 构建失败：{exc}", file=sys.stderr)

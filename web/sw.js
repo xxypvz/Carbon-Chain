@@ -77,6 +77,43 @@
     return /\/carbon_chain\.tar\.gz$/.test(url.pathname);
   }
 
+  // 游戏包镜像（jsDelivr 上按 pkg-<指纹> 标签存放）：跨域请求以前一律放行，
+  // 现在也要接管——一是缓存复用（复访不再跨境下一份），二是镜像不可用时
+  // 能悄悄回退到同源包，避免"镜像没推上去就永远停在启动页"。
+  function isMirroredPackage(url) {
+    return (
+      /(^|\.)jsdelivr\.net$/.test(url.hostname) &&
+      /\/game\/carbon_chain\.tar\.gz$/.test(url.pathname)
+    );
+  }
+
+  function fetchLocalPackage() {
+    var fallback = new URL("carbon_chain.tar.gz", self.registration.scope).href;
+    return fetch(fallback, { cache: "no-cache" }).catch(function () {
+      return new Response("", { status: 504 });
+    });
+  }
+
+  function handleMirroredPackage(request, url) {
+    var key = url.origin + url.pathname;
+    return caches.open(CACHE).then(function (cache) {
+      return cache.match(key).then(function (hit) {
+        if (hit) {
+          return hit;
+        }
+        return fetch(request)
+          .then(function (response) {
+            if (response && response.ok && response.type !== "opaque") {
+              cache.put(key, response.clone()).catch(function () {});
+              return response;
+            }
+            return fetchLocalPackage();
+          })
+          .catch(fetchLocalPackage);
+      });
+    });
+  }
+
   function mimeFor(url) {
     var p = url.pathname;
     if (/\.wasm$/.test(p)) {
@@ -333,6 +370,10 @@
     try {
       url = new URL(request.url);
     } catch (e) {
+      return;
+    }
+    if (isMirroredPackage(url)) {
+      event.respondWith(handleMirroredPackage(request, url));
       return;
     }
     if (url.origin !== self.location.origin) {
