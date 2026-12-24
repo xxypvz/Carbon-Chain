@@ -61,6 +61,14 @@ CDN_MIRROR_FILES = (
 )
 CDN_CACHE_DIR = BUILD_ROOT / "cdn-cache"
 
+# jsDelivr 镜像基址（末尾带 /）：把 pygbag 运行时改到国内访问速度稳定的公共 CDN，
+# 手机/公网首访不再从 GitHub Pages 跨境慢速下载（实测 30 KB/s → 0.8~1.1 MB/s）。
+# 必须用 tag 或 commit 引用：jsDelivr 对 @main 分支实测 404，只有 sha/tag 可靠。
+# 传空串则回到同源 cdn/（镜像不可用时用 --cdn-base "" 重建即可回退）。
+CDN_MIRROR_BASE = (
+    "https://cdn.jsdelivr.net/gh/xxypvz/Carbon-Chain-Runtime@v0.9.3-r1/cdn/"
+)
+
 VIEWPORT_META = (
     '<meta name="viewport" content="width=device-width, initial-scale=1.0, '
     'maximum-scale=1.0, user-scalable=no, viewport-fit=cover">'
@@ -457,6 +465,13 @@ BODY_SCRIPT = """<script id="cc-web-boot">
     try {
       if (!window.caches || !("serviceWorker" in navigator)) { return; }
       var base = window.CC_CDN_BASE || "cdn/0.9.3/";
+      // 跨域 CDN（jsDelivr 等）：不预取。预热只对「同源 + SW 拦截」有效，
+      // 跨域请求 SW 不接管，预热反而会与 pygbag 各下一份（实测多下 8.8 MB）。
+      // 跨域由浏览器直连 CDN，jsDelivr 自带 immutable 长缓存，二次打开零流量。
+      if (base.indexOf(location.origin + "/") !== 0) {
+        setStatus("正在连接加速节点…");
+        return;
+      }
       if (base.charAt(base.length - 1) !== "/") { base += "/"; }
       ccT0 = Date.now();
       window.__ccPriming = true;
@@ -1051,7 +1066,11 @@ PYGPI_SNIPPET = """    # cc_self_host_cdn: pep0723 wheels from the same-origin c
 
 
 def postprocess_index(
-    html: str, relay_url: str = "", self_host: bool = False, build_id: str = ""
+    html: str,
+    relay_url: str = "",
+    self_host: bool = False,
+    build_id: str = "",
+    cdn_base: str = "",
 ) -> str:
     """后处理 pygbag 的 index.html：中文标题、加载页、横屏提示、全屏、中继注入。
 
@@ -1075,8 +1094,12 @@ def postprocess_index(
     else:
         out = out.replace("</head>", VIEWPORT_META + "\n</head>", 1)
     if self_host:
-        out = out.replace("https://pygame-web.github.io/cdn/", "cdn/")
-        out = re.sub(r'<script src="cdn/[^"]*browserfs\.min\.js"></script>\s*', "", out)
+        target = cdn_base or "cdn/"
+        out = out.replace("https://pygame-web.github.io/cdn/", target)
+        # browserfs 不在镜像清单里，无论同源还是镜像都删掉这条引用
+        out = re.sub(
+            r'<script src="[^"]*browserfs\.min\.js"></script>\s*', "", out, count=1
+        )
         out = out.replace('data-os="vtx,snd,gui"', 'data-os="snd,gui"')
         source_line = "    await shell.source(main, callback=ui_callback)"
         if source_line not in out:
@@ -1089,8 +1112,11 @@ def postprocess_index(
         f"<script>window.CC_DEFAULT_RELAY = {json.dumps(relay)};</script>",
     ]
     if self_host:
+        page_cdn = (
+            f"{cdn_base}{PYGBAG_VERSION}/" if cdn_base else f"cdn/{PYGBAG_VERSION}/"
+        )
         head_parts.append(
-            f'<script>window.CC_CDN_BASE = new URL("cdn/{PYGBAG_VERSION}/", '
+            f"<script>window.CC_CDN_BASE = new URL({json.dumps(page_cdn)}, "
             "document.baseURI).href;</script>"
         )
     head_parts += [
@@ -1137,8 +1163,8 @@ def postprocess_index(
             raise ValueError(f"index.html 后处理缺失标记：{marker}")
     if self_host:
         for marker in (
-            'src="cdn/0.9.3/pythons.js"',
-            'cdn : "cdn/0.9.3/"',
+            f'src="{target}{PYGBAG_VERSION}/pythons.js"',
+            f'cdn : "{target}{PYGBAG_VERSION}/"',
             'data-os="snd,gui"',
             "CC_CDN_BASE",
             "cc_self_host_cdn",
@@ -1153,6 +1179,7 @@ def build_web(
     title: str = APP_TITLE,
     self_host_cdn: bool = True,
     cdn_cache: Path | None = None,
+    cdn_base: str = "",
 ) -> Path:
     """完整构建流程；返回产物目录 build/web。"""
     relay = normalize_relay_url(relay_url or DEFAULT_MQTT_RELAY)
@@ -1183,7 +1210,11 @@ def build_web(
     index_html = (pygbag_out / "index.html").read_text(encoding="utf-8")
     (OUT_DIR / "index.html").write_text(
         postprocess_index(
-            index_html, relay, self_host=bool(mirror_files), build_id=build_id
+            index_html,
+            relay,
+            self_host=bool(mirror_files),
+            build_id=build_id,
+            cdn_base=cdn_base,
         ),
         encoding="utf-8",
     )
@@ -1249,9 +1280,18 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="不镜像 pygbag 运行时与 pygame-ce 轮子，回退为远程 CDN",
     )
+    parser.add_argument(
+        "--cdn-base",
+        default=CDN_MIRROR_BASE,
+        help="运行时 CDN 基址（默认 jsDelivr 镜像；传空串回到同源 cdn/）",
+    )
     args = parser.parse_args(argv)
     try:
-        out_dir = build_web(args.relay_url, self_host_cdn=not args.no_self_host_cdn)
+        out_dir = build_web(
+            args.relay_url,
+            self_host_cdn=not args.no_self_host_cdn,
+            cdn_base="" if args.no_self_host_cdn else args.cdn_base,
+        )
     except Exception as exc:
         print(f"[build_web] 构建失败：{exc}", file=sys.stderr)
         return 1
