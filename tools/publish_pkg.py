@@ -18,6 +18,7 @@ Service Worker 里有同源回退：即使这一步忘了跑，玩家也能从 G
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import re
 import subprocess
@@ -86,6 +87,11 @@ def git(*args: str) -> None:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="推送游戏包到 jsDelivr 镜像仓库")
     ap.add_argument("--build-id", default="", help="构建指纹（默认读线上 index.html）")
+    ap.add_argument(
+        "--from-local",
+        action="store_true",
+        help="用本机 build/web 的包（默认从线上抓，保证与线上完全一致）",
+    )
     ap.add_argument("--dry-run", action="store_true", help="只打印计划，不推送")
     args = ap.parse_args(argv)
 
@@ -99,12 +105,16 @@ def main(argv: list[str] | None = None) -> int:
 
     local = Path(__file__).resolve().parents[1] / "build" / "web" / PKG_NAME
     data: bytes
-    if local.is_file():
+    if args.from_local and local.is_file():
         data = local.read_bytes()
-        print(f"[publish] 用本地构建产物：{local} （{len(data) / 1024:.0f} KB）")
+        print(f"[publish] 用本地构建产物：{local}（{len(data) / 1024:.0f} KB）")
     else:
         data = fetch_bytes(f"{SITE}/{PKG_NAME}?v={build_id}")
-        print(f"[publish] 已从线上取包：（{len(data) / 1024:.0f} KB）")
+        print(f"[publish] 已从线上取包（{len(data) / 1024:.0f} KB）")
+        if local.is_file() and local.read_bytes() != data:
+            print("[publish] 提示：本地包与线上包字节不同（构建环境差异），以线上为准")
+    digest = hashlib.sha256(data).hexdigest()
+    print(f"[publish] SHA256 {digest}")
     target.write_bytes(data)
 
     if args.dry_run:
