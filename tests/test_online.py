@@ -1364,6 +1364,9 @@ def test_online_match_pause_forfeit_and_result(
         assert host_game.online_role == "host"
         assert guest_game.online_role == "guest"
         assert host_game.model is not None and guest_game.model is not None
+        # 本用例验暂停/投降/结算，跳过开赛准备（真实开赛会先站定 1.5 秒）
+        host_game.model.start_grace_remaining = 0.0
+        guest_game.model.start_grace_remaining = 0.0
 
         # 房主暂停：只冻结输入，联机对局本身继续推进；方向键不生效
         key(host, pygame.K_SPACE)

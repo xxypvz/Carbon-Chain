@@ -6403,6 +6403,24 @@ class GameScene(Scene):
             self._render_pause(surface)
         elif model.state == "win_pending":
             self._render_win(surface)
+        if model.start_grace_remaining > 0.0 and not self._quiz_pending():
+            self._render_start_grace(surface, model)
+
+    def _render_start_grace(self, surface: pygame.Surface, model: GameModel) -> None:
+        """开赛准备提示：蛇先站定，让玩家看清场地再起跑。"""
+        left = max(0.0, float(model.start_grace_remaining))
+        label = "准备出发" if self.app.tr.lang == "zh" else "Ready"
+        cx = surface.get_width() // 2
+        cy = surface.get_height() // 2 - 40
+        ui.draw_text(
+            surface,
+            f"{label}  {left:.1f}s",
+            34,
+            (236, 246, 255),
+            (cx, cy),
+            anchor="center",
+            bold=True,
+        )
 
     def _render_toxicity_overlay(self, surface: pygame.Surface, level: int) -> None:
         """中毒边缘暗角：轻度泛绿、重度泛紫并随脉动加深。"""

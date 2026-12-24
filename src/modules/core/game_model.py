@@ -403,6 +403,8 @@ class GameModel:
         self.online_revive_queue: list[str] = []
         self.online_crash_pending: dict[str, str] = {}
         self.online_dead_now: dict[str, str] = {}
+        # 开局准备时间：>0 时双方蛇原地不动（由大厅在真正开赛时设置）
+        self.start_grace_remaining = 0.0
         display = settings["display"]
         self.cols = int(display["cols"])
         self.rows = int(display["rows"])
@@ -5791,6 +5793,12 @@ class GameModel:
                 self.skip_quiz("timeout")
             return
         self.time += dt
+        if self.start_grace_remaining > 0.0:
+            # 开局准备：两条蛇先站定，玩家看清场地、手指放好再起跑
+            self.start_grace_remaining = max(0.0, self.start_grace_remaining - dt)
+            self.move_acc = 0.0
+            rival.move_acc = 0.0
+            return
         hz_cfg = self.cfg["hazards"]
         max_active = max(0, int(hz_cfg.get("max_active", 2)))
         interval = float(hz_cfg.get("spawn_interval", 7.0))

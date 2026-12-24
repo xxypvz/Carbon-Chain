@@ -1277,6 +1277,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         # 敌人蛇出生距离（曼哈顿格数）与开局静止宽限（秒）
         "opponent_spawn_distance": 12,
         "opponent_grace_seconds": 2.5,
+        # 开赛时双方蛇原地站定的准备时间（秒），只由大厅开赛时设置
+        "start_grace_seconds": 1.5,
     },
 }
 

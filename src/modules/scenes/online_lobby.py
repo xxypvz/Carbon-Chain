@@ -240,6 +240,11 @@ class OnlineLobbyScene(Scene):
             connection=self.client,
             room=self.room_code,
         )
+        # 房主本地开赛：给对方 1.5 秒准备，避免蛇一进场就撞死
+        model = getattr(getattr(self.app, "scene", None), "model", None)
+        if model is not None:
+            grace = float(model.cfg.get("online", {}).get("start_grace_seconds", 1.5))
+            model.start_grace_remaining = grace
 
     def _copy_code(self) -> None:
         if not self.room_code:
