@@ -122,7 +122,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     git("add", "-A")
-    git("commit", "-q", "-m", f"pkg: {build_id} 游戏包镜像")
+    changed = subprocess.run(
+        [str(GIT), "diff", "--cached", "--quiet"], cwd=str(MIRROR_DIR), check=False
+    ).returncode
+    if changed:
+        git("commit", "-q", "-m", f"pkg: {build_id} 游戏包镜像")
+    else:
+        print("[publish] 包内容与仓库一致，跳过 commit（只补标签）")
     git("tag", "-f", tag)
     tok = token()
     subprocess.run(
