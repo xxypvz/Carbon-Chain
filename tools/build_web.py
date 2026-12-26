@@ -65,8 +65,20 @@ CDN_CACHE_DIR = BUILD_ROOT / "cdn-cache"
 # 手机/公网首访不再从 GitHub Pages 跨境慢速下载（实测 30 KB/s → 0.8~1.1 MB/s）。
 # 必须用 tag 或 commit 引用：jsDelivr 对 @main 分支实测 404，只有 sha/tag 可靠。
 # 传空串则回到同源 cdn/（镜像不可用时用 --cdn-base "" 重建即可回退）。
+# 主域名用国内 jsDelivr 镜像 cdn.jsdmirror.com：实测同一份 main.js（830 KB）
+# 1162 KB/s，onmicrosoft 416、fastly 281、testingcf 141，而 cdn.jsdelivr.net
+# 在国内校园网被 SSL 阻断（0/3，ERR_CONNECTION_RESET）——会出现"停在 0% 不动"。
 CDN_MIRROR_BASE = (
-    "https://cdn.jsdelivr.net/gh/xxypvz/Carbon-Chain-Runtime@v0.9.3-r1/cdn/"
+    "https://cdn.jsdmirror.com/gh/xxypvz/Carbon-Chain-Runtime@v0.9.3-r1/cdn/"
+)
+
+# 备用域名（同路径）：pythons.js 加载失败时按顺序重载，全挂了回同源 cdn/。
+# 顺序按国内实测吞吐排；cdn.jsdelivr.net 留在最后（海外网络下它本身最快）。
+CDN_FALLBACK_HOSTS = (
+    "jsd.onmicrosoft.cn",
+    "fastly.jsdelivr.net",
+    "testingcf.jsdelivr.net",
+    "cdn.jsdelivr.net",
 )
 
 # 游戏包镜像：每次构建的包各不相同，所以路径里带构建指纹、按 tag 精确命中
@@ -74,7 +86,7 @@ CDN_MIRROR_BASE = (
 # 每次部署后要把该指纹的包推到镜像仓库并打 pkg-<指纹> 标签，见 tools/publish_pkg.py。
 # 镜像暂时取不到时，Service Worker 会回退到同源 carbon_chain.tar.gz。
 PKG_MIRROR_BASE = (
-    "https://cdn.jsdelivr.net/gh/xxypvz/Carbon-Chain-Runtime@pkg-{build_id}/game/"
+    "https://cdn.jsdmirror.com/gh/xxypvz/Carbon-Chain-Runtime@pkg-{build_id}/game/"
 )
 
 VIEWPORT_META = (
@@ -1129,14 +1141,35 @@ def postprocess_index(
         WEB_STYLE,
         f"<script>window.CC_DEFAULT_RELAY = {json.dumps(relay)};</script>",
     ]
+    cdn_lines: list[str] = []
     if self_host:
         page_cdn = (
             f"{cdn_base}{PYGBAG_VERSION}/" if cdn_base else f"cdn/{PYGBAG_VERSION}/"
         )
-        head_parts.append(
-            f"<script>window.CC_CDN_BASE = new URL({json.dumps(page_cdn)}, "
-            "document.baseURI).href;</script>"
-        )
+        # 线路表：主域名在最前，后面是同路径的备用域名，最后一定是同源 cdn/
+        # （GitHub Pages 上有一份完整副本），保证任何网络下都能启动。
+        if cdn_base and "/gh/" in cdn_base:
+            cdn_lines.append(f"{cdn_base}{PYGBAG_VERSION}/")
+            tail = cdn_base.split("/gh/", 1)[1]
+            for host in CDN_FALLBACK_HOSTS:
+                if f"//{host}/" in cdn_base:
+                    continue
+                # cdn_base 只到 .../cdn/，实际资源在 .../cdn/<版本>/ 下
+                cdn_lines.append(f"https://{host}/gh/{tail}{PYGBAG_VERSION}/")
+        cdn_lines.append(f"cdn/{PYGBAG_VERSION}/")
+        if len(cdn_lines) == 1:
+            # 只有一条线路（同源）：老写法就够，不需要选线
+            head_parts.append(
+                f"<script>window.CC_CDN_BASE = new URL({json.dumps(page_cdn)}, "
+                "document.baseURI).href;</script>"
+            )
+        else:
+            # 多线路：pygbag 的 boot 脚本在 <html> 之后、<head> 之前执行，
+            # 所以选线逻辑必须写在 pythons.js 那一段里（见下方替换），
+            # head 里只放线路表数据。
+            head_parts.append(
+                f"<script>window.CC_CDN_LINES = {json.dumps(cdn_lines)};</script>"
+            )
     head_parts += [
         f'<script src="cc_net.js?v={web_version()}"></script>',
         f'<script src="cc_input_v2.js?v={web_version()}"></script>',
@@ -1179,14 +1212,76 @@ def postprocess_index(
     ):
         if marker not in out:
             raise ValueError(f"index.html 后处理缺失标记：{marker}")
+    if self_host and target.startswith("http"):
+        cdn_literal = f'cdn : "{target}{PYGBAG_VERSION}/"'
+        if cdn_literal not in out:
+            raise ValueError("index.html 缺少 pygbag 的 cdn 配置行，无法改为可切换")
+        # pygbag 的 boot 里硬编码了 cdn 基址：改成读 window.CC_CDN_BASE，
+        # 切换线路后 wasm/data 才跟着走新域名，而不是死守失败的那个。
+        out = out.replace(cdn_literal, "cdn : window.CC_CDN_BASE", 1)
+        # pythons.js 的 <script> 改成解析期 document.write，src 读 window.CC_CDN_BASE：
+        # 换线路是整页重载 + ?cc=序号，重载后这段才跟着换域名。
+        py_src = f"{target}{PYGBAG_VERSION}/pythons.js"
+        tag_re = re.compile(
+            r'<script src="'
+            + re.escape(py_src)
+            + r'"(?P<rest>[^>]*)>(?P<inline>.*?)</script>',
+            re.S,
+        )
+        hit = tag_re.search(out)
+        if not hit:
+            raise ValueError("index.html 缺少 pythons.js 的 script 标签")
+        # pygbag 把启动用的 Python 代码内联在这个 script 标签的文本里，
+        # 由 pythons.js 读 textContent 当 site.py 执行。一旦丢了这段，页面
+        # 会打 "code : 0 as site.py" → "404: embed=" 掉进交互提示符，
+        # 永远停在 0%（就是手机端"加载漫长"的真相）。所以必须原样搬过去。
+        inline_code = hit.group("inline")
+        if "#<!--" not in inline_code:
+            raise ValueError("pythons.js 的 script 标签内没有内联启动代码")
+        rest = hit.group("rest").replace("async defer", "").strip()
+        primary = json.dumps(f"{target}{PYGBAG_VERSION}/")
+        # pythons.js 必须是静态标签，且标签里要带上 pygbag 的内联启动代码：
+        # 换成 document.write 动态插入后实测启动链会断（"code : 0 as site.py"
+        # → "404: embed=" → 掉进交互提示符，页面永远 0%）；静态标签 4.7 秒进主菜单。
+        boot_js = (
+            "<script>(function(){"
+            f"var lines = {json.dumps(cdn_lines)};"
+            f"window.CC_CDN_BASE = new URL({primary}, document.baseURI).href;"
+            "window.CC_CDN_LINES = lines;"
+            "window.__ccFallback = function () {"
+            "if (window.__ccTried) { return; }"
+            "window.__ccTried = 1;"
+            "try { console.log('[cc] 镜像线路不可用，切同源'); } catch (e) {}"
+            "location.replace('index-fallback.html');"
+            "};"
+            "})();</script>"
+        )
+        tag_rest = (" " + rest if rest else "") + " async defer"
+        static_tag = (
+            f'<script src="{py_src}"{tag_rest} '
+            'onerror="window.__ccFallback()">' + inline_code + "</script>"
+        )
+        out = out[: hit.start()] + boot_js + static_tag + out[hit.end() :]
     if self_host:
-        for marker in (
-            f'src="{target}{PYGBAG_VERSION}/pythons.js"',
-            f'cdn : "{target}{PYGBAG_VERSION}/"',
-            'data-os="snd,gui"',
+        markers = [
+            "window.CC_CDN_BASE",
             "CC_CDN_BASE",
             "cc_self_host_cdn",
-        ):
+        ]
+        if target.startswith("http"):
+            # 跨域镜像才做「线路可切换」；属性里的引号已转义，这里只查内容
+            markers += [
+                "cdn : window.CC_CDN_BASE",
+                "CC_CDN_LINES",
+                "__ccFallback",
+                "index-fallback.html",
+                "snd,gui",
+            ]
+        else:
+            markers.append(f'cdn : "{target}{PYGBAG_VERSION}/"')
+            markers.append(f'src="{target}{PYGBAG_VERSION}/pythons.js"')
+            markers.append('data-os="snd,gui"')
+        for marker in markers:
             if marker not in out:
                 raise ValueError(f"index.html 自托管 CDN 改写缺失标记：{marker}")
     return out
@@ -1227,17 +1322,19 @@ def build_web(
         shutil.rmtree(OUT_DIR)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     index_html = (pygbag_out / "index.html").read_text(encoding="utf-8")
-    (OUT_DIR / "index.html").write_text(
-        postprocess_index(
-            index_html,
-            relay,
-            self_host=bool(mirror_files),
-            build_id=build_id,
-            cdn_base=cdn_base,
-            pkg_mirror=pkg_mirror,
-        ),
-        encoding="utf-8",
+    processed = postprocess_index(
+        index_html,
+        relay,
+        self_host=bool(mirror_files),
+        build_id=build_id,
+        cdn_base=cdn_base,
+        pkg_mirror=pkg_mirror,
     )
+    (OUT_DIR / "index.html").write_text(processed, encoding="utf-8")
+    # 镜像域名连不上时（校园网 SSL 阻断）整页跳到这份同源副本
+    fallback = make_fallback_html(processed, cdn_base)
+    if fallback:
+        (OUT_DIR / "index-fallback.html").write_text(fallback, encoding="utf-8")
     for item in pygbag_out.iterdir():
         if item.is_file() and item.name != "index.html":
             shutil.copy2(item, OUT_DIR / item.name)
@@ -1251,6 +1348,28 @@ def build_web(
         gz_runtime(OUT_DIR)
     (OUT_DIR / ".nojekyll").write_text("", encoding="utf-8")
     return OUT_DIR
+
+
+def make_fallback_html(html: str, target: str) -> str:
+    """把已后处理的 index.html 复制成"全部同源"的备用页。
+
+    镜像域名（cdn.jsdmirror.com 等）在部分校园网会被 SSL 阻断，pythons.js 一
+    下载失败 `onerror` 就整页跳到这里：运行时改从仓库自带的 cdn/0.9.3/ 取，
+    慢但一定可用，用户不会停在 0%。
+    """
+    if not target.startswith("http"):
+        return ""
+    src = f'src="{target}{PYGBAG_VERSION}/pythons.js"'
+    if src not in html:
+        return ""
+    out = html.replace(src, f'src="cdn/{PYGBAG_VERSION}/pythons.js"', 1)
+    primary = json.dumps(f"{target}{PYGBAG_VERSION}/")
+    base_literal = f"new URL({primary}, document.baseURI).href"
+    out = out.replace(base_literal, f'"cdn/{PYGBAG_VERSION}/"', 1)
+    # 备用页自己别再往外跳，否则失败会来回重载
+    out = out.replace("location.replace('index-fallback.html');", "void 0;", 1)
+    out = out.replace("<title>", "<title>备用 ", 1)
+    return out
 
 
 def gz_runtime(out_dir: Path, min_bytes: int = 512 * 1024) -> list[str]:

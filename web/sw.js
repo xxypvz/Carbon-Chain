@@ -82,7 +82,7 @@
   // 能悄悄回退到同源包，避免"镜像没推上去就永远停在启动页"。
   function isMirroredPackage(url) {
     return (
-      /(^|\.)jsdelivr\.net$/.test(url.hostname) &&
+      /(^|\.)(jsdelivr\.net|jsdmirror\.com|onmicrosoft\.cn)$/.test(url.hostname) &&
       /\/game\/carbon_chain\.tar\.gz$/.test(url.pathname)
     );
   }

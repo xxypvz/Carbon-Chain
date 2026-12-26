@@ -1516,6 +1516,38 @@ def test_build_web_postprocess_self_host_cdn_rewrites_runtime() -> None:
     assert "cc_self_host_cdn" not in plain
     assert "window.CC_CDN_BASE = new URL(" not in plain
 
+
+def test_build_web_mirror_has_switchable_lines() -> None:
+    """跨域镜像时：cdn 变量化 + pythons.js 静态标签带内联代码 + 失败跳同源。"""
+    build_web = load_build_web()
+    base = build_web.CDN_MIRROR_BASE
+    assert base.endswith("/") and "/gh/" in base
+    # 国内可达性实测：默认域名 cdn.jsdelivr.net 会被 SSL 阻断，主域名不能是它
+    assert "//cdn.jsdelivr.net/" not in base
+    out = build_web.postprocess_index(
+        SAMPLE_PYGBAG_CDN_HTML, "", self_host=True, cdn_base=base
+    )
+    # pygbag 的 cdn 改成读变量，切线路后 wasm/data 才跟着换域名
+    assert "cdn : window.CC_CDN_BASE" in out
+    assert f'cdn : "{base}0.9.3/"' not in out
+    # pythons.js 必须是静态标签：document.write 动态插入会打断 pygbag 启动链，
+    # 页面打 "code : 0 as site.py" 后掉进交互提示符，永远停在 0%
+    assert f'src="{base}0.9.3/pythons.js"' in out
+    assert "document.write" not in out
+    # 标签里必须留着 pygbag 的内联启动代码（custom_site 那段）
+    assert "#<!--" in out
+    assert "async def custom_site():" in out
+    # 镜像域名下载失败 → 整页跳同源备用页，而不是停在 0%
+    assert "window.__ccFallback" in out
+    assert "index-fallback.html" in out
+
+    # 备用页：运行时与游戏包都改回同源，且不再自己往外跳
+    fallback = build_web.make_fallback_html(out, base)
+    assert fallback
+    assert 'src="cdn/0.9.3/pythons.js"' in fallback
+    assert f'src="{base}0.9.3/pythons.js"' not in fallback
+    assert "location.replace('index-fallback.html')" not in fallback
+
     # 缺少 shell.source 注入点：自托管后处理直接报错
     with pytest.raises(ValueError):
         build_web.postprocess_index(SAMPLE_PYGBAG_HTML, "", self_host=True)
